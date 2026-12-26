@@ -13,14 +13,14 @@ checks:
     - name: build
       run: pnpm build
 limits:
-  # The independent review is strict: security changes needed more than three rounds.
-  fixAttempts: 6
-  minutesPerChange: 90
-  # Effectively unlimited: the maintainer runs on subscriptions. Time and fix attempts still apply.
+  # Effectively unlimited, on purpose: the maintainer runs on subscriptions and watches the runs.
+  # Only the time limit of a single step stays, so a stuck agent cannot hang a run.
   # Using an API key? Lower these first.
-  costUsdPerChange: 1000
+  fixAttempts: 100
+  minutesPerChange: 1440
+  costUsdPerChange: 10000
   # Each running change reserves its whole limit, so this must be at least concurrency x costUsdPerChange.
-  costUsdPerRun: 10000
+  costUsdPerRun: 100000
 run:
   concurrency: 4
   dependencies: stack
