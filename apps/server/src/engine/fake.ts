@@ -8,14 +8,18 @@ import {
   type GatewayContainer,
   type ImageSummary,
   type InspectOptions,
+  type LogOptions,
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
+  type StartOptions,
   type StopOptions,
 } from './engine.js';
 import {
   EngineError,
+  engineSettled,
   joinFailure,
+  leaveFailure,
   notGateway,
   notOwned,
   notUpstreamNetwork,
@@ -42,7 +46,7 @@ import {
   type ContainerDefinition,
   type PolicyOptions,
 } from './policy.js';
-import { checkStopTimeout, parseNetworkScope } from './spec.js';
+import { checkStopTimeout, parseNetworkScope, type ResourceLimits } from './spec.js';
 
 interface FakeObject {
   id: string;
@@ -59,6 +63,8 @@ interface FakeContainer extends FakeObject {
   /** Restarts by the restart policy. Tests may raise it to stand for a crash loop. */
   restartCount: number;
   definition: ContainerDefinition | null;
+  /** What the container has printed. */
+  output: string;
   /** Addresses on its networks, as the deploy file fixes them for the gateway. */
   addresses: string[];
   /** Ids of the networks joined after creation, as the gateway joins release networks. */
@@ -107,6 +113,7 @@ export class FakeDockerHost {
       exitCode: null,
       restartCount: 0,
       definition: null,
+      output: '',
       addresses: [...(input.addresses ?? [])],
       joined: new Set(),
     });
@@ -142,6 +149,13 @@ export class FakeDockerHost {
       labels: { ...input.labels },
     });
     return id;
+  }
+
+  /** Makes a container print text, as if its process had. */
+  print(idOrName: string, text: string): void {
+    const container = findIn(this.containers, idOrName);
+    if (container === undefined) throw new Error('There is no such container.');
+    container.output += text;
   }
 
   hasContainer(idOrName: string): boolean {
@@ -193,6 +207,7 @@ export class FakeContainerEngine implements ContainerEngine {
   readonly instanceId: string;
   readonly host: FakeDockerHost;
   readonly policy: ContainerPolicy;
+  private settling = false;
 
   constructor(options: FakeEngineOptions) {
     assertValidInstanceId(options.instanceId);
@@ -201,7 +216,13 @@ export class FakeContainerEngine implements ContainerEngine {
     this.policy = new ContainerPolicy(options.instanceId, options);
   }
 
+  /** Every change of the fake is made at once, so there is none to wait for. */
+  async settle(): Promise<void> {
+    this.settling = true;
+  }
+
   async createNetwork(scope: NetworkScope): Promise<NetworkSummary> {
+    this.assertNotSettled();
     const { app, release } = parseNetworkScope(scope);
     const name = networkName(this.instanceId, app, release);
     if (findIn(this.host.networks, name)) {
@@ -220,6 +241,7 @@ export class FakeContainerEngine implements ContainerEngine {
   }
 
   async removeNetwork(idOrName: string): Promise<void> {
+    this.assertNotSettled();
     const network = this.owned(this.host.networks, idOrName, 'Network');
     const inUse = [...this.host.containers.values()].some(
       (container) =>
@@ -238,6 +260,7 @@ export class FakeContainerEngine implements ContainerEngine {
     networks: readonly ReleaseNetworkRef[],
     options: InspectOptions = {},
   ): Promise<void> {
+    this.assertNotSettled();
     const wanted = releaseNetworkRefs(networks);
     options.signal?.throwIfAborted();
     const container = findIn(this.host.containers, gateway.container);
@@ -263,7 +286,39 @@ export class FakeContainerEngine implements ContainerEngine {
     if (failure !== undefined) throw failure;
   }
 
+  async detachGateway(
+    gateway: GatewayContainer,
+    networks: readonly ReleaseNetworkRef[],
+    options: InspectOptions = {},
+  ): Promise<void> {
+    this.assertNotSettled();
+    const wanted = releaseNetworkRefs(networks);
+    options.signal?.throwIfAborted();
+    const container = findIn(this.host.containers, gateway.container);
+    if (container === undefined) return;
+    if (!gateway.addresses.every((address) => container.addresses.includes(address))) {
+      throw notGateway();
+    }
+    const failures: unknown[] = [];
+    for (const scope of wanted) {
+      const network = this.host.networks.get(scope.id);
+      if (network === undefined || !container.joined.has(scope.id)) continue;
+      if (isReleaseNetwork(this.instanceId, scope, network.name, network.labels)) {
+        container.joined.delete(scope.id);
+      } else {
+        failures.push(notUpstreamNetwork(scope.id));
+      }
+    }
+    const failure = leaveFailure(failures);
+    if (failure !== undefined) throw failure;
+  }
+
+  checkService(spec: Parameters<ContainerEngine['checkService']>[0]): ResourceLimits {
+    return this.policy.check(spec);
+  }
+
   async createService(input: Parameters<ContainerEngine['createService']>[0]) {
+    this.assertNotSettled();
     const unbound = this.policy.build(input);
     const name = unbound.HostConfig.NetworkMode;
     const app = unbound.Labels[LABELS.app] ?? '';
@@ -287,6 +342,7 @@ export class FakeContainerEngine implements ContainerEngine {
       exitCode: null,
       restartCount: 0,
       definition: structuredClone(definition),
+      output: '',
       addresses: [],
       joined: new Set(),
     };
@@ -320,7 +376,8 @@ export class FakeContainerEngine implements ContainerEngine {
       .map(toContainerSummary);
   }
 
-  async startContainer(idOrName: string): Promise<void> {
+  async startContainer(idOrName: string, options: StartOptions = {}): Promise<void> {
+    this.assertNotSettled();
     const container = this.owned(this.host.containers, idOrName, 'Container');
     // Like the Docker engine, which checks the stored options: only containers the policy defined are started.
     if (!container.definition) {
@@ -331,7 +388,7 @@ export class FakeContainerEngine implements ContainerEngine {
       );
     }
     const stored = inspectView(container.id, container.definition);
-    this.policy.assertStartable(stored, idOrName);
+    this.policy.assertStartable(stored, idOrName, options.limits);
     // Like Docker, a container stays bound to the network id it was created on, never to a later one of that name.
     const networkId = container.labels[LABELS.network];
     const network = networkId ? this.host.networks.get(networkId) : undefined;
@@ -350,6 +407,7 @@ export class FakeContainerEngine implements ContainerEngine {
   }
 
   async stopContainer(idOrName: string, options: StopOptions = {}): Promise<void> {
+    this.assertNotSettled();
     checkStopTimeout(options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS);
     const container = this.owned(this.host.containers, idOrName, 'Container');
     if (container.state === 'running' || container.state === 'restarting') {
@@ -359,6 +417,7 @@ export class FakeContainerEngine implements ContainerEngine {
   }
 
   async removeContainer(idOrName: string, options: RemoveOptions = {}): Promise<void> {
+    this.assertNotSettled();
     const container = this.owned(this.host.containers, idOrName, 'Container');
     if (container.state === 'running' && !options.force) {
       throw new EngineError(
@@ -370,6 +429,16 @@ export class FakeContainerEngine implements ContainerEngine {
     this.host.containers.delete(container.id);
   }
 
+  async containerLogs(idOrName: string, options: LogOptions): Promise<void> {
+    options.signal?.throwIfAborted();
+    const { output } = this.owned(this.host.containers, idOrName, 'Container');
+    if (output === '') return;
+    const lines = output.split('\n');
+    const ended = lines.at(-1) === '';
+    if (ended) lines.pop();
+    options.onOutput(Buffer.from(lines.slice(-options.tail).join('\n') + (ended ? '\n' : '')));
+  }
+
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {
     return [...this.host.images.values()]
       .filter((image) => matchesFilter(image.labels, this.instanceId, filter))
@@ -377,6 +446,7 @@ export class FakeContainerEngine implements ContainerEngine {
   }
 
   async removeImage(idOrName: string): Promise<void> {
+    this.assertNotSettled();
     const image = findImage(this.host.images, idOrName);
     if (!image) throw new EngineError('not_found', `Image ${idOrName} does not exist.`);
     if (!isOwned(image.labels, this.instanceId)) throw notOwned('Image', idOrName);
@@ -385,6 +455,10 @@ export class FakeContainerEngine implements ContainerEngine {
     );
     if (inUse) throw new EngineError('conflict', `Image ${idOrName} is used by a container.`);
     this.host.images.delete(image.id);
+  }
+
+  private assertNotSettled(): void {
+    if (this.settling) throw engineSettled();
   }
 
   private owned<T extends FakeObject>(map: Map<string, T>, idOrName: string, kind: string): T {

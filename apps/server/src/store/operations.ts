@@ -63,6 +63,46 @@ export class OperationRepository {
     return row === undefined ? undefined : toRecord(row);
   }
 
+  /** Moves a queued operation to `running`. Returns false if it was no longer queued. */
+  claim(id: string, time: string): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE operations SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'`,
+      )
+      .run(time, id);
+    return Number(result.changes) === 1;
+  }
+
+  /** Fails an operation that nobody has started. Returns false if it was no longer queued. */
+  withdraw(id: string, message: string, time: string): boolean {
+    const result = this.#db
+      .prepare(
+        `UPDATE operations SET status = 'failed', updated_at = ?, error_code = 'interrupted', error_message = ?
+         WHERE id = ? AND status = 'queued'`,
+      )
+      .run(time, message, id);
+    return Number(result.changes) === 1;
+  }
+
+  /** The queued or running operation that changes an app, if there is one. Their kinds start with `app.`. */
+  activeForApp(app: string): OperationRecord | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM operations
+         WHERE status IN ('queued', 'running') AND kind LIKE 'app.%' AND target = ? LIMIT 1`,
+      )
+      .get(app) as unknown as OperationRow | undefined;
+    return row === undefined ? undefined : toRecord(row);
+  }
+
+  /** Queued operations of one kind, oldest first. */
+  listQueued(kind: string): OperationRecord[] {
+    const rows = this.#db
+      .prepare(`SELECT * FROM operations WHERE status = 'queued' AND kind = ? ORDER BY rowid`)
+      .all(kind) as unknown as OperationRow[];
+    return rows.map(toRecord);
+  }
+
   update(id: string, update: OperationUpdate): void {
     this.#db
       .prepare(

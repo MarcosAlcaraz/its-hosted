@@ -81,6 +81,11 @@ describe('deploy/compose.yaml', () => {
       (model) => delete model.services['server']?.environment?.['ITS_HOSTED_GATEWAY_CONTAINER'],
       'the server must name the gateway container',
     ],
+    [
+      'a server that Docker kills after its default time',
+      (model) => delete model.services['server']?.stop_grace_period,
+      'the server needs time to wait for Docker when it stops',
+    ],
   ])('finds %s', (_name, change, problem) => {
     const model = structuredClone(fixture.config);
     change(model);

@@ -7,18 +7,39 @@ export class ApiError extends Error {
   readonly statusCode: number;
   readonly code: ErrorCode;
   readonly hint: string | undefined;
+  /** With `app_busy`: the operation that is changing the app. */
+  readonly operationId: string | undefined;
 
-  constructor(statusCode: number, code: ErrorCode, message: string, hint?: string) {
+  constructor(
+    statusCode: number,
+    code: ErrorCode,
+    message: string,
+    hint?: string,
+    operationId?: string,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.statusCode = statusCode;
     this.code = code;
     this.hint = hint;
+    this.operationId = operationId;
   }
 }
 
-export function errorBody(code: ErrorCode, message: string, hint?: string): ErrorBody {
-  return { error: hint === undefined ? { code, message } : { code, message, hint } };
+export function errorBody(
+  code: ErrorCode,
+  message: string,
+  hint?: string,
+  operationId?: string,
+): ErrorBody {
+  return {
+    error: {
+      code,
+      message,
+      ...(hint === undefined ? {} : { hint }),
+      ...(operationId === undefined ? {} : { operationId }),
+    },
+  };
 }
 
 // Framework errors can quote the request (a JSON parse error, for example), so only fixed texts are sent.
@@ -41,7 +62,9 @@ export function installErrorHandlers(app: FastifyInstance): void {
 
   app.setErrorHandler((error: FastifyError | ApiError, request, reply) => {
     if (error instanceof ApiError) {
-      return reply.code(error.statusCode).send(errorBody(error.code, error.message, error.hint));
+      return reply
+        .code(error.statusCode)
+        .send(errorBody(error.code, error.message, error.hint, error.operationId));
     }
     const status = error.statusCode ?? 500;
     const known = BY_STATUS[status];

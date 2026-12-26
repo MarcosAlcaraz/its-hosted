@@ -16,6 +16,7 @@ describe('loadConfig', () => {
       logLevel: 'info',
       privatePorts: { first: 20000, last: 20099 },
       gateway: null,
+      appsMemoryMiB: null,
       sources: { maxUploadBytes: 524_288_000, maxExtractedBytes: 2_147_483_648, maxFiles: 50_000 },
       builds: {
         concurrency: 1,
@@ -45,9 +46,19 @@ describe('loadConfig', () => {
       logLevel: 'warn',
       privatePorts: { first: 20000, last: 20099 },
       gateway: null,
+      appsMemoryMiB: null,
       sources: { ...DEFAULT_SOURCE_LIMITS, maxFiles: 100 },
       builds: { ...DEFAULT_BUILD_SETTINGS, cpus: 1.5, concurrency: 2 },
     });
+  });
+
+  it('takes the memory for apps as a positive number of MiB', () => {
+    expect(loadConfig({ ITS_HOSTED_APPS_MEMORY_MIB: '2048' }).appsMemoryMiB).toBe(2048);
+    // As the deploy file passes it when it is not set.
+    expect(loadConfig({ ITS_HOSTED_APPS_MEMORY_MIB: '' }).appsMemoryMiB).toBeNull();
+    expect(() => loadConfig({ ITS_HOSTED_APPS_MEMORY_MIB: '0' })).toThrow(
+      'ITS_HOSTED_APPS_MEMORY_MIB',
+    );
   });
 
   it('accepts only build time limits that a Node timer can keep', () => {

@@ -1,0 +1,132 @@
+-- The schema of a database of version 6 with releases.checked and builds.image_digest, as a server of that
+-- version created it. Never change it: databases like it exist.
+CREATE TABLE tokens (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('read', 'deploy')),
+  hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+) STRICT;
+CREATE UNIQUE INDEX tokens_active_name ON tokens (name) WHERE revoked_at IS NULL;
+CREATE TABLE audit_log (
+  id INTEGER PRIMARY KEY,
+  time TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('api', 'cli')),
+  token_name TEXT,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('succeeded', 'accepted', 'denied', 'failed')),
+  status INTEGER,
+  input TEXT
+) STRICT;
+CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+  BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TABLE operations (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  target TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+  error_code TEXT,
+  error_message TEXT,
+  result TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX operations_unfinished ON operations (status)
+  WHERE status IN ('queued', 'running');
+CREATE TABLE sources (
+  id TEXT PRIMARY KEY,
+  digest TEXT NOT NULL,
+  file_count INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX sources_last_used ON sources (last_used_at);
+CREATE TABLE app_ports (
+  app TEXT PRIMARY KEY,
+  port INTEGER NOT NULL UNIQUE CHECK (port BETWEEN 1 AND 65535),
+  assigned_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE gateway_routes (
+  app TEXT NOT NULL REFERENCES app_ports (app) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  upstream_release TEXT NOT NULL,
+  upstream_service TEXT NOT NULL,
+  upstream_port INTEGER NOT NULL CHECK (upstream_port BETWEEN 1 AND 65535),
+  upstream_network TEXT NOT NULL,
+  PRIMARY KEY (app, path)
+) STRICT;
+CREATE TABLE installation (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  instance_id TEXT NOT NULL
+) STRICT;
+CREATE TABLE builds (
+  id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL UNIQUE,
+  app TEXT NOT NULL,
+  release TEXT NOT NULL,
+  service TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  context TEXT NOT NULL,
+  dockerfile TEXT NOT NULL,
+  image TEXT NOT NULL,
+  status TEXT NOT NULL
+    CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+  image_id TEXT,
+  cancel_requested INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT,
+  error_message TEXT,
+  failure TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT
+, image_digest TEXT) STRICT;
+CREATE INDEX builds_unfinished ON builds (status, seq)
+  WHERE status IN ('queued', 'running');
+CREATE INDEX builds_release ON builds (app, release);
+CREATE TABLE build_logs (
+  build_id TEXT PRIMARY KEY REFERENCES builds (id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  omitted_bytes INTEGER NOT NULL
+) STRICT;
+CREATE TABLE apps (
+  name TEXT PRIMARY KEY,
+  state TEXT NOT NULL CHECK (state IN ('running', 'stopped', 'deleting')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE releases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app TEXT NOT NULL REFERENCES apps (name),
+  state TEXT NOT NULL CHECK (state IN
+    ('building', 'starting', 'probing', 'switching', 'live', 'retired', 'failed')),
+  source_id TEXT NOT NULL,
+  rollback_of INTEGER,
+  services TEXT NOT NULL,
+  images TEXT NOT NULL DEFAULT '{}',
+  network_id TEXT,
+  containers TEXT NOT NULL DEFAULT '{}',
+  -- 1 once this network and these containers passed their checks. Recording others sets it back to 0.
+  checked INTEGER NOT NULL DEFAULT 0,
+  -- Memory its containers may use. Counted against the budget until they are stopped or removed.
+  reserved_mib INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT,
+  error_message TEXT,
+  failure TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX releases_app ON releases (app, id);
+CREATE UNIQUE INDEX releases_live ON releases (app) WHERE state = 'live';
+CREATE UNIQUE INDEX releases_unfinished ON releases (app)
+  WHERE state IN ('building', 'starting', 'probing', 'switching');
+PRAGMA user_version = 6;

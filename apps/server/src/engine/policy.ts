@@ -29,6 +29,8 @@ export const LOG_DRIVER = 'local';
 export const LOG_MAX_SIZE = '10m';
 export const LOG_MAX_FILES = '3';
 
+const RESTART_POLICY = Object.freeze({ Name: 'on-failure', MaximumRetryCount: 5 } as const);
+
 const MIB = 1024 * 1024;
 const NANO = 1_000_000_000;
 
@@ -55,7 +57,7 @@ export interface ContainerDefinition {
     SecurityOpt: [typeof NO_NEW_PRIVILEGES];
     NetworkMode: string;
     LogConfig: { Type: typeof LOG_DRIVER; Config: { 'max-size': string; 'max-file': string } };
-    RestartPolicy: { Name: 'on-failure'; MaximumRetryCount: number };
+    RestartPolicy: { Name: typeof RESTART_POLICY.Name; MaximumRetryCount: number };
   };
   NetworkingConfig: {
     /** After binding, the endpoint names the network id, which Docker resolves at start instead of the name. */
@@ -193,6 +195,13 @@ export class ContainerPolicy {
     return resolved;
   }
 
+  /** Checks an untrusted service description as `build` does, and returns the limits its container would have. */
+  check(input: unknown): ResourceLimits {
+    this.build(input);
+    const spec = parseServiceSpec(input);
+    return this.resolveResources(spec.service, spec.resources);
+  }
+
   /** Validates an untrusted service description and returns the container definition for it. */
   build(input: unknown): ContainerDefinition {
     const spec = parseServiceSpec(input);
@@ -223,7 +232,7 @@ export class ContainerPolicy {
           Type: LOG_DRIVER,
           Config: { 'max-size': LOG_MAX_SIZE, 'max-file': LOG_MAX_FILES },
         },
-        RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 5 },
+        RestartPolicy: { ...RESTART_POLICY },
       },
       NetworkingConfig: {
         EndpointsConfig: {
@@ -264,11 +273,13 @@ export class ContainerPolicy {
   /**
    * Checks a container as Docker reports it (`docker inspect`) before it is started, and refuses it with
    * `unsafe_definition` unless it runs as the policy would have created it. The release network is checked apart,
-   * with `assertBoundToNetwork`.
+   * with `assertBoundToNetwork`. With `limits`, it must also have exactly those limits and the restart policy of the
+   * policy: `docker update` can change both later, within the maximums.
    */
-  assertStartable(info: unknown, idOrName: string): void {
+  assertStartable(info: unknown, idOrName: string, limits?: Readonly<ResourceLimits>): void {
     assertSafeContainer(info, idOrName, this.maximums);
     assertServiceIdentity(info, this.instanceId, idOrName);
+    if (limits !== undefined) assertUnchanged(info, limits, idOrName);
   }
 }
 
@@ -567,6 +578,27 @@ export function assertSafeContainer(
     }
   }
   checkHostConfig(host, maximums, refuse);
+}
+
+/** Checks what can be changed on an existing container against how it was created. */
+function assertUnchanged(info: unknown, limits: Readonly<ResourceLimits>, idOrName: string): void {
+  const host = isRecord(info) ? info['HostConfig'] : undefined;
+  const restart = isRecord(host) ? host['RestartPolicy'] : undefined;
+  if (
+    !isRecord(host) ||
+    host['Memory'] !== limits.memoryMiB * MIB ||
+    host['NanoCpus'] !== Math.round(limits.cpus * NANO) ||
+    host['PidsLimit'] !== limits.pids ||
+    !isRecord(restart) ||
+    restart['Name'] !== RESTART_POLICY.Name ||
+    restart['MaximumRetryCount'] !== RESTART_POLICY.MaximumRetryCount
+  ) {
+    throw new EngineError(
+      'unsafe_definition',
+      `Refused to start container ${idOrName}: its limits or restart policy were changed after it was created.`,
+      'Remove the container and create the service again.',
+    );
+  }
 }
 
 /** Docker's short container id: the first 12 characters of the id. */

@@ -19,17 +19,28 @@ export const ERROR_CODES = [
   'build_timeout',
   'low_disk',
   'builder_conflict',
+  'app_busy',
+  'insufficient_memory',
+  'limit_exceeded',
+  'release_unavailable',
+  'unhealthy',
+  'engine_failed',
+  'gateway_failed',
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 
-/** Body of every error response: `{ error: { code, message, hint? } }`. */
+/**
+ * Body of every error response: `{ error: { code, message, hint? } }`. With `app_busy`, `operationId` is the operation
+ * that is changing the app.
+ */
 export const ErrorBodySchema = z.object({
   error: z.object({
     code: ErrorCodeSchema,
     message: z.string(),
     hint: z.string().optional(),
+    operationId: z.string().optional(),
   }),
 });
 export type ErrorBody = z.infer<typeof ErrorBodySchema>;

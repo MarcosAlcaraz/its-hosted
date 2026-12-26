@@ -57,6 +57,14 @@ export function releaseNetworkReplaced(container: string): EngineError {
   );
 }
 
+export function engineSettled(): EngineError {
+  return new EngineError(
+    'engine_failed',
+    'Docker was not asked to change anything: the server is stopping.',
+    'Try again once the server has started.',
+  );
+}
+
 export function notGateway(): EngineError {
   return new EngineError(
     'conflict',
@@ -71,5 +79,14 @@ export function joinFailure(failures: readonly unknown[]): unknown {
   return new EngineError(
     'engine_failed',
     `The gateway could not join ${failures.length} release networks.`,
+  );
+}
+
+/** The error for networks the gateway could not leave, like `joinFailure`. */
+export function leaveFailure(failures: readonly unknown[]): unknown {
+  if (failures.length <= 1) return failures[0];
+  return new EngineError(
+    'engine_failed',
+    `The gateway could not leave ${failures.length} release networks.`,
   );
 }

@@ -44,8 +44,12 @@ export default tseslint.config(
     rules: { '@typescript-eslint/no-restricted-imports': restrictDocker(true) },
   },
   {
-    // The engine itself, and Docker tests that create objects the engine does not own.
-    files: ['apps/server/src/engine/**/*.ts', 'apps/server/test/**/*.docker.test.ts'],
+    // The engine itself, and Docker tests and their helpers, which create objects the engine does not own.
+    files: [
+      'apps/server/src/engine/**/*.ts',
+      'apps/server/test/**/*.docker.test.ts',
+      'apps/server/test/**/*.docker.ts',
+    ],
     rules: { '@typescript-eslint/no-restricted-imports': 'off', 'no-restricted-syntax': 'off' },
   },
 );

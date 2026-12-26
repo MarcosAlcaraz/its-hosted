@@ -26,13 +26,16 @@ describe('Store', () => {
     store.close();
     expect(tables(path)).toEqual([
       'app_ports',
+      'apps',
       'audit_log',
       'build_logs',
       'builds',
       'gateway_routes',
       'installation',
       'operations',
+      'releases',
       'sources',
+      'sqlite_sequence',
       'tokens',
     ]);
     const db = new DatabaseSync(path, { readOnly: true });

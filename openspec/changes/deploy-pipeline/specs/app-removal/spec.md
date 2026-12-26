@@ -10,3 +10,7 @@ Deleting an app MUST NOT be possible with a client token. The admin CLI SHALL re
 #### Scenario: Deletion
 - **WHEN** the confirmation matches
 - **THEN** its containers, networks, images and route are removed and the audit log keeps the record
+
+#### Scenario: Build still ending
+- **WHEN** an app is deleted while a cancelled build of it may still load its image
+- **THEN** the deletion waits until that build has ended and removes the image as well

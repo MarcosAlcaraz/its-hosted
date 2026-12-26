@@ -182,6 +182,8 @@ describe('docker buildx', () => {
       expect(built.status).toBe('succeeded');
       expect(built.imageId).toMatch(/^sha256:[0-9a-f]{64}$/);
       const image = await docker.getImage(built.image).inspect();
+      // One of the two digests the builder reports is the id Docker gives the image, whatever its image store.
+      expect([built.imageId, store.builds.get(web.id)?.imageDigest]).toContain(image.Id);
       expect(image.RepoTags).toEqual([built.image]);
       expect(built.image).toMatch(
         new RegExp(`^its-hosted-${instanceId}/shop_web:r1-[0-9a-f]{32}$`),

@@ -18,6 +18,16 @@ export function replaceTokenValues(text: string): string {
   return text.replace(TOKEN_VALUES, REDACTED);
 }
 
+/** Whether a text has a client token value somewhere in it. */
+export function hasTokenValue(text: string): boolean {
+  return replaceTokenValues(text) !== text;
+}
+
+/** A text without the end that could be the start of a token value, for a text that was cut there. */
+export function dropTokenStart(text: string): string {
+  return text.replace(TOKEN_START, '');
+}
+
 /** Drops token values and shortens the text for the audit log. */
 export function redactTokens(text: string): string {
   const clean = replaceTokenValues(text);

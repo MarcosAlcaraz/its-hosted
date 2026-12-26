@@ -9,6 +9,9 @@ services:
     # Built and published by the installer (milestone 2). Until then, build it and set ITS_HOSTED_SERVER_IMAGE.
     image: ${ITS_HOSTED_SERVER_IMAGE:-its-hosted/server:dev}
     restart: unless-stopped
+    # The server ends its work within 8 seconds, but waits longer for a change that Docker is still making. Killing it
+    # earlier would let the next server start while Docker still changes something.
+    stop_grace_period: 2m
     environment:
       # Inside the container. The API is published on the host's loopback only (see `ports`).
       ITS_HOSTED_API_HOST: 0.0.0.0
@@ -25,6 +28,8 @@ services:
       # The gateway closes connections that reach a LAN or Tailscale bind through Docker's NAT, as apps' do.
       ITS_HOSTED_PRIVATE_BIND: ${ITS_HOSTED_PRIVATE_BIND:-127.0.0.1}
       ITS_HOSTED_EDGE_SUBNET: ${ITS_HOSTED_EDGE_SUBNET:-10.237.10.0/24}
+      # Memory for all apps together. Empty: three quarters of the memory of the machine.
+      ITS_HOSTED_APPS_MEMORY_MIB: ${ITS_HOSTED_APPS_MEMORY_MIB:-}
     ports:
       - 127.0.0.1:${ITS_HOSTED_API_PORT:-8470}:8470
     volumes:

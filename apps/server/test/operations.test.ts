@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ServerContext } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { ApiError } from '../src/errors.js';
-import { OperationRunner } from '../src/operations.js';
+import { OperationFailedError, OperationRunner } from '../src/operations.js';
 import { prepareServer, startServer } from '../src/start.js';
 import { TokenService } from '../src/tokens.js';
 import { fakeClock, fakeSystem, tempDir, testServer } from './helpers.js';
@@ -159,6 +159,76 @@ describe('operations', () => {
     expect(runner.get(unexpected.operation.id)?.error).toEqual({
       code: 'internal',
       message: 'The operation failed.',
+    });
+  });
+
+  it('keeps the result of work that failed with one', async () => {
+    const { store, clock } = testServer();
+    const runner = new OperationRunner(store, clock);
+    const { operation, done } = runner.start(
+      { kind: 'a', target: 't', createdBy: null },
+      async () => {
+        throw new OperationFailedError('unhealthy', 'It did not start.', { lines: ['x'] });
+      },
+    );
+    await done;
+    expect(runner.get(operation.id)).toMatchObject({
+      status: 'failed',
+      error: { code: 'unhealthy', message: 'It did not start.' },
+      result: { lines: ['x'] },
+    });
+  });
+
+  it('keeps trying to store how work ended, and does not run it again', async () => {
+    const { store, clock } = testServer();
+    const reported: unknown[] = [];
+    const runner = new OperationRunner(store, clock, (error) => reported.push(error));
+    const update = store.operations.update.bind(store.operations);
+    store.operations.update = () => {
+      throw new Error('The disk is full.');
+    };
+    let runs = 0;
+    const work = async () => ({ run: ++runs });
+    const { operation, done } = runner.start({ kind: 'a', target: 't', createdBy: null }, work);
+    await done;
+    runner.storeEnds();
+    expect(runner.get(operation.id)?.status).toBe('running');
+    expect(reported).toHaveLength(1);
+
+    store.operations.update = update;
+    await runner.adopt(operation.id, work);
+    clock.advance(1_000);
+    runner.storeEnds();
+    expect(runner.get(operation.id)).toMatchObject({
+      status: 'succeeded',
+      result: { run: 1 },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+  });
+
+  it('runs work another process queued once, and never after it was withdrawn', async () => {
+    const { store, clock } = testServer();
+    const runner = new OperationRunner(store, clock);
+    const time = clock.now().toISOString();
+    const queue = (id: string): string => {
+      store.operations.insert({ id, kind: 'a', target: 't', createdBy: null, createdAt: time });
+      return id;
+    };
+    let runs = 0;
+    const work = async (): Promise<void> => void (runs += 1);
+    const id = queue('op_1');
+    await Promise.all([runner.adopt(id, work), runner.adopt(id, work)]);
+    expect(runs).toBe(1);
+    expect(runner.get(id)?.status).toBe('succeeded');
+    expect(store.operations.withdraw(id, 'Too late.', time)).toBe(false);
+
+    const withdrawn = queue('op_2');
+    expect(store.operations.withdraw(withdrawn, 'Nobody started it.', time)).toBe(true);
+    await runner.adopt(withdrawn, work);
+    expect(runs).toBe(1);
+    expect(runner.get(withdrawn)?.error).toEqual({
+      code: 'interrupted',
+      message: 'Nobody started it.',
     });
   });
 

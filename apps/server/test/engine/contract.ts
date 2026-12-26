@@ -70,6 +70,22 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
       ...overrides,
     });
 
+    it('changes nothing any more once settled, and still reads', async () => {
+      const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+      const { id } = await engine.createService(service());
+
+      await engine.settle();
+
+      await expectEngineError(engine.startContainer(id), 'engine_failed');
+      await expectEngineError(engine.removeContainer(id), 'engine_failed');
+      await expectEngineError(
+        engine.createNetwork({ app: 'shop', release: 'r2' }),
+        'engine_failed',
+      );
+      expect(await engine.inspectContainer(id)).toMatchObject({ state: 'created' });
+      expect((await engine.listNetworks()).map((n) => n.id)).toEqual([network.id]);
+    });
+
     describe('networks', () => {
       it('creates, lists and removes a release network', async () => {
         const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
@@ -165,6 +181,20 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         expect(await engine.listContainers()).toEqual([]);
       });
 
+      it('checks a service like a creation would, without creating it', async () => {
+        const resources = { memoryMiB: 256 };
+        expect(engine.checkService(service({ resources }))).toEqual({
+          memoryMiB: 256,
+          cpus: 1,
+          pids: 256,
+        });
+        const tooLarge = service({ resources: { memoryMiB: 1_000_000 } });
+        await expectEngineError((async () => engine.checkService(tooLarge))(), 'limit_exceeded');
+        const unsafe = { ...service(), privileged: true } as unknown as ServiceSpec;
+        await expectEngineError((async () => engine.checkService(unsafe))(), 'invalid_spec');
+        expect(await engine.listContainers()).toEqual([]);
+      });
+
       it('needs an existing release network', async () => {
         await expectEngineError(engine.createService(service({ release: 'r9' })), 'not_found');
       });
@@ -246,6 +276,10 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         await expectEngineError(engine.stopContainer(foreign), 'not_owned');
         await expectEngineError(engine.startContainer(foreign), 'not_owned');
         await expectEngineError(engine.inspectContainer(foreign), 'not_owned');
+        await expectEngineError(
+          engine.containerLogs(foreign, { tail: 10, onOutput: () => {} }),
+          'not_owned',
+        );
         expect(await f.containerExists(foreign)).toBe(true);
       });
 

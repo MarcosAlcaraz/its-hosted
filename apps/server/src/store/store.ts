@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { AppRepository } from './apps.js';
 import { AuditRepository } from './audit.js';
 import { BuildRepository } from './builds.js';
 import { InstallationRepository } from './installation.js';
@@ -35,6 +36,7 @@ export class Store {
   readonly installation: InstallationRepository;
   readonly sources: SourceRepository;
   readonly builds: BuildRepository;
+  readonly apps: AppRepository;
   readonly #db: DatabaseSync;
 
   private constructor(db: DatabaseSync) {
@@ -46,6 +48,7 @@ export class Store {
     this.installation = new InstallationRepository(db);
     this.sources = new SourceRepository(db);
     this.builds = new BuildRepository(db);
+    this.apps = new AppRepository(db);
   }
 
   /** Opens or creates the database at `path` (or `:memory:`) and applies pending migrations. */
@@ -128,6 +131,7 @@ function migrate(db: DatabaseSync, migrations: readonly Migration[]): void {
   for (const migration of migrations.slice(current)) {
     try {
       inTransaction(db, () => {
+        addMissingColumns(db, migration.columns ?? []);
         db.exec(migration.sql);
         db.exec(`PRAGMA user_version = ${migration.version}`);
       });
@@ -136,6 +140,14 @@ function migrate(db: DatabaseSync, migrations: readonly Migration[]): void {
         cause: error,
       });
     }
+  }
+}
+
+function addMissingColumns(db: DatabaseSync, columns: NonNullable<Migration['columns']>): void {
+  for (const { table, name, definition } of columns) {
+    const present = db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?');
+    if (present.get(table, name) !== undefined) continue;
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }
 }
 

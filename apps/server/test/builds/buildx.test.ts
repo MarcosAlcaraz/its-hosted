@@ -106,6 +106,8 @@ interface Behaviour {
   container?: unknown;
 }
 
+const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
+
 /** Quotes a value for a POSIX shell script. */
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
@@ -221,6 +223,8 @@ if (behaviour === 'hang') {
   require('node:child_process').execFileSync('mkfifo', [args[args.indexOf('--iidfile') + 1]]);
 } else {
   fs.writeFileSync(args[args.indexOf('--iidfile') + 1], ${JSON.stringify(IMAGE_ID)} + '\\n');
+  const metadata = { 'containerimage.digest': ${JSON.stringify(IMAGE_DIGEST)} };
+  fs.writeFileSync(args[args.indexOf('--metadata-file') + 1], JSON.stringify(metadata));
 }
 `;
   writeFileSync(buildScript, build);
@@ -545,7 +549,7 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       options((chunk) => output.push(chunk)),
     );
 
-    expect(result).toEqual({ imageId: IMAGE_ID });
+    expect(result).toEqual({ imageId: IMAGE_ID, imageDigest: IMAGE_DIGEST });
     const call = recorded().at(-1);
     const iidFile = call?.args[call.args.indexOf('--iidfile') + 1] ?? '';
     expect(call?.args).toEqual([
@@ -566,6 +570,8 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       'plain',
       '--iidfile',
       iidFile,
+      '--metadata-file',
+      join(dirname(iidFile), 'metadata.json'),
       JOB.context,
     ]);
     expect(existsSync(iidFile)).toBe(false);

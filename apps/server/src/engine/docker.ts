@@ -1,4 +1,6 @@
+import { addAbortSignal, type Readable } from 'node:stream';
 import Docker from 'dockerode';
+import { untilAborted } from '../abort.js';
 import {
   DEFAULT_STOP_TIMEOUT_SECONDS,
   type ContainerDetails,
@@ -8,15 +10,19 @@ import {
   type GatewayContainer,
   type ImageSummary,
   type InspectOptions,
+  type LogOptions,
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
+  type StartOptions,
   type StopOptions,
 } from './engine.js';
 import {
   EngineError,
+  engineSettled,
   isEngineError,
   joinFailure,
+  leaveFailure,
   notGateway,
   notOwned,
   notUpstreamNetwork,
@@ -45,7 +51,12 @@ import {
   type ReleaseNetworkRef,
   type PolicyOptions,
 } from './policy.js';
-import { checkStopTimeout, parseNetworkScope, type ServiceSpec } from './spec.js';
+import {
+  checkStopTimeout,
+  parseNetworkScope,
+  type ResourceLimits,
+  type ServiceSpec,
+} from './spec.js';
 
 /**
  * The part of the dockerode client the engine uses. Keeping it narrow lets unit tests stub Docker, and keeps every
@@ -62,13 +73,23 @@ export interface DockerClient {
   };
   listContainers(options?: Docker.ContainerListOptions): Promise<Docker.ContainerInfo[]>;
 
+  /**
+   * Only to read the log of a container as a stream. dockerode's own `logs` streams only a log it follows without end,
+   * and otherwise returns the whole answer in one buffer, whatever its size.
+   */
+  modem: {
+    dial(request: LogRequest, callback: (error: unknown, answer: unknown) => void): void;
+  };
+
   createNetwork(options: Docker.NetworkCreateOptions): Promise<{ id: string }>;
   getNetwork(id: string): {
     /** dockerode ignores `abortSignal` here, so the engine also stops waiting when it aborts. */
     inspect(options?: { abortSignal?: AbortSignal }): Promise<Docker.NetworkInspectInfo>;
     remove(): Promise<unknown>;
-    /** Only to join the gateway container to a release network. `abortSignal` cancels the HTTP request to Docker. */
-    connect(options: { Container: string; abortSignal?: AbortSignal }): Promise<unknown>;
+    /** Only to join the gateway container to a release network. */
+    connect(options: { Container: string }): Promise<unknown>;
+    /** Only to take the gateway container out of a release network that is being removed. */
+    disconnect(options: { Container: string }): Promise<unknown>;
   };
   listNetworks(options?: Docker.NetworkListOptions): Promise<Docker.NetworkInspectInfo[]>;
 
@@ -83,6 +104,16 @@ export interface DockerClient {
     remove(options: { noprune: true }): Promise<unknown>;
   };
   listImages(options?: Docker.ListImagesOptions): Promise<Docker.ImageInfo[]>;
+}
+
+/** A request for the log of a container, as docker-modem takes it. With `isStream`, the answer is a `Readable`. */
+export interface LogRequest {
+  path: `/containers/${string}/logs?`;
+  method: 'GET';
+  isStream: true;
+  statusCodes: Readonly<Record<number, true | string>>;
+  options: { stdout: true; stderr: true; tail: number; follow: false };
+  abortSignal?: AbortSignal;
 }
 
 export interface DockerEngineOptions extends PolicyOptions {
@@ -109,12 +140,20 @@ export class DockerContainerEngine implements ContainerEngine {
   readonly instanceId: string;
   readonly policy: ContainerPolicy;
   private readonly docker: DockerClient;
+  /** The changes that Docker has not answered yet. */
+  private readonly changes = new Set<Promise<unknown>>();
+  private settling = false;
 
   constructor(options: DockerEngineOptions) {
     assertValidInstanceId(options.instanceId);
     this.instanceId = options.instanceId;
     this.policy = new ContainerPolicy(options.instanceId, options);
     this.docker = options.client ?? new Docker();
+  }
+
+  async settle(): Promise<void> {
+    this.settling = true;
+    await Promise.allSettled(this.changes);
   }
 
   async createNetwork(scope: NetworkScope): Promise<NetworkSummary> {
@@ -127,7 +166,7 @@ export class DockerContainerEngine implements ContainerEngine {
       throw new EngineError('conflict', `Network ${name} already exists.`);
     }
     const labels = ownLabels(this.instanceId, { app, release });
-    const created = await this.run(`create network ${name}`, () =>
+    const created = await this.change(`create network ${name}`, () =>
       this.docker.createNetwork({
         Name: name,
         Driver: 'bridge',
@@ -170,7 +209,7 @@ export class DockerContainerEngine implements ContainerEngine {
     if (attached || Object.keys(network.Containers ?? {}).length > 0) {
       throw new EngineError('conflict', `Network ${network.Name} still has containers attached.`);
     }
-    await this.run(`remove network ${network.Name}`, () =>
+    await this.change(`remove network ${network.Name}`, () =>
       this.docker.getNetwork(network.Id).remove(),
     );
   }
@@ -179,8 +218,8 @@ export class DockerContainerEngine implements ContainerEngine {
    * The gateway container is found by name and proves it is the gateway by holding its fixed addresses. Each network
    * is inspected by id and must be a release network of this installation; Docker then gets the inspected ids, so a
    * container or network that is replaced in between is never joined: the call fails, and the next one tries again.
-   * Every request gets `signal`, and the call rejects with its reason as soon as it aborts, also while Docker has not
-   * answered, so a stalled request cannot hold up the server's shutdown. No network is joined once it has aborted.
+   * When `signal` aborts, an inspection is given up at once. A join that was already sent is waited for, because Docker
+   * may still make it after the server has given its lock away. No other is sent, and the call rejects with the reason.
    */
   async attachGateway(
     gateway: GatewayContainer,
@@ -214,8 +253,9 @@ export class DockerContainerEngine implements ContainerEngine {
           throw notUpstreamNetwork(id);
         }
         if (joined.has(id)) continue;
-        await this.cancellable('join the gateway to a release network', signal, () =>
-          this.docker.getNetwork(id).connect({ Container: info.Id, ...request() }),
+        signal?.throwIfAborted();
+        await this.change('join the gateway to a release network', () =>
+          this.docker.getNetwork(id).connect({ Container: info.Id }),
         );
         joined.add(id);
       } catch (error) {
@@ -223,8 +263,67 @@ export class DockerContainerEngine implements ContainerEngine {
         failures.push(error);
       }
     }
+    signal?.throwIfAborted();
     const failure = joinFailure(failures);
     if (failure !== undefined) throw failure;
+  }
+
+  /**
+   * The gateway container and each network are checked as in `attachGateway`, Docker gets the inspected ids, and `signal`
+   * does the same. A network that cannot be left does not hold back the others.
+   */
+  async detachGateway(
+    gateway: GatewayContainer,
+    networks: readonly ReleaseNetworkRef[],
+    options: InspectOptions = {},
+  ): Promise<void> {
+    const { signal } = options;
+    const wanted = releaseNetworkRefs(networks);
+    if (wanted.length === 0) return;
+    const request = () => (signal === undefined ? undefined : { abortSignal: signal });
+    let info: Docker.ContainerInspectInfo;
+    try {
+      info = await this.cancellable('inspect the gateway container', signal, () =>
+        this.docker.getContainer(gateway.container).inspect(request()),
+      );
+    } catch (error) {
+      if (isEngineError(error, 'not_found')) return;
+      throw error;
+    }
+    const endpoints = Object.values(info.NetworkSettings?.Networks ?? {});
+    const addresses = new Set(endpoints.map((endpoint) => endpoint.IPAddress));
+    if (!gateway.addresses.every((address) => addresses.has(address))) throw notGateway();
+    const joined = new Set(endpoints.map((endpoint) => endpoint.NetworkID));
+    const failures: unknown[] = [];
+    for (const scope of wanted) {
+      const { id } = scope;
+      if (!joined.has(id)) continue;
+      try {
+        const network = await this.cancellable('inspect a release network', signal, () =>
+          this.docker.getNetwork(id).inspect(request()),
+        );
+        if (
+          network.Id !== id ||
+          !isReleaseNetwork(this.instanceId, scope, network.Name, network.Labels)
+        ) {
+          throw notUpstreamNetwork(id);
+        }
+        signal?.throwIfAborted();
+        await this.change('take the gateway out of a release network', () =>
+          this.docker.getNetwork(id).disconnect({ Container: info.Id }),
+        );
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!isEngineError(error, 'not_found')) failures.push(error);
+      }
+    }
+    signal?.throwIfAborted();
+    const failure = leaveFailure(failures);
+    if (failure !== undefined) throw failure;
+  }
+
+  checkService(spec: ServiceSpec): ResourceLimits {
+    return this.policy.check(spec);
   }
 
   async createService(spec: ServiceSpec): Promise<ContainerSummary> {
@@ -238,7 +337,7 @@ export class DockerContainerEngine implements ContainerEngine {
     }
     // Docker gets the inspected id, not the reusable name: if the network is replaced after the check, creation fails.
     const definition = this.policy.bindNetwork(unbound, network.Id);
-    const created = await this.run(
+    const created = await this.change(
       `create container ${definition.name}`,
       () => this.docker.createContainer(definition),
       {
@@ -303,24 +402,28 @@ export class DockerContainerEngine implements ContainerEngine {
       }));
   }
 
-  async startContainer(idOrName: string): Promise<void> {
+  async startContainer(idOrName: string, options: StartOptions = {}): Promise<void> {
     const info = await this.ownedContainer(idOrName);
     // The labels say who owns the container, not how it runs: someone with Docker access can create a container with
     // this installation's labels and unsafe options. Docker starts what it stored, so the stored options are checked.
-    this.policy.assertStartable(info, idOrName);
+    this.policy.assertStartable(info, idOrName, options.limits);
     await this.assertPlainVolumes(info, idOrName);
     await this.assertOnReleaseNetwork(info, idOrName);
-    await this.run(`start container ${idOrName}`, () => this.docker.getContainer(info.Id).start(), {
-      alreadyDone: true,
-      notFound: `Container ${idOrName} or its release network no longer exists.`,
-    });
+    await this.change(
+      `start container ${idOrName}`,
+      () => this.docker.getContainer(info.Id).start(),
+      {
+        alreadyDone: true,
+        notFound: `Container ${idOrName} or its release network no longer exists.`,
+      },
+    );
   }
 
   async stopContainer(idOrName: string, options: StopOptions = {}): Promise<void> {
     const timeout = options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS;
     checkStopTimeout(timeout);
     const info = await this.ownedContainer(idOrName);
-    await this.run(
+    await this.change(
       `stop container ${idOrName}`,
       () => this.docker.getContainer(info.Id).stop({ t: timeout }),
       { alreadyDone: true },
@@ -332,11 +435,41 @@ export class DockerContainerEngine implements ContainerEngine {
     if (info.State.Running && !options.force) {
       throw runningConflict(idOrName);
     }
-    await this.run(
+    await this.change(
       `remove container ${idOrName}`,
       () => this.docker.getContainer(info.Id).remove({ force: options.force ?? false }),
       { conflict: runningConflict(idOrName) },
     );
+  }
+
+  async containerLogs(idOrName: string, options: LogOptions): Promise<void> {
+    const { onOutput, signal, tail } = options;
+    if (!Number.isInteger(tail) || tail < 1) {
+      throw new EngineError('invalid_spec', 'The number of log lines must be a positive integer.');
+    }
+    const info = await this.ownedContainer(idOrName, signal);
+    await this.cancellable(`read the log of container ${idOrName}`, signal, async () => {
+      const answer = await this.openLog(info.Id, tail, signal);
+      if (signal !== undefined) addAbortSignal(signal, answer);
+      const frames = new LogFrames(onOutput);
+      for await (const chunk of answer) frames.write(chunk as Buffer);
+    });
+  }
+
+  private openLog(id: string, tail: number, signal: AbortSignal | undefined): Promise<Readable> {
+    return new Promise((resolve, reject) => {
+      this.docker.modem.dial(
+        {
+          path: `/containers/${id}/logs?`,
+          method: 'GET',
+          isStream: true,
+          statusCodes: { 200: true, 404: 'no such container', 500: 'server error' },
+          options: { stdout: true, stderr: true, tail, follow: false },
+          ...(signal === undefined ? {} : { abortSignal: signal }),
+        },
+        (error, answer) => (error ? reject(error) : resolve(answer as Readable)),
+      );
+    });
   }
 
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {
@@ -360,7 +493,7 @@ export class DockerContainerEngine implements ContainerEngine {
     );
     this.assertOwned(image.Config?.Labels, 'Image', idOrName);
     // Without `noprune`, Docker also deletes untagged parent images, whose labels were never checked.
-    await this.run(
+    await this.change(
       `remove image ${idOrName}`,
       () => this.docker.getImage(image.Id).remove({ noprune: true }),
       { conflict: `Image ${idOrName} is used by a container or has several tags.` },
@@ -446,8 +579,9 @@ export class DockerContainerEngine implements ContainerEngine {
   }
 
   /**
-   * Runs a Docker call that `signal` cancels: it is not sent once the signal has aborted, and the call rejects with the
-   * signal's reason as soon as it aborts, even when the client keeps waiting for Docker.
+   * Runs a Docker call that only reads and that `signal` cancels: it is not sent once the signal has aborted, and the
+   * call rejects with the signal's reason as soon as it aborts, even when the client keeps waiting for Docker. Never use
+   * it for a change: Docker may still make one that nobody waits for.
    */
   private async cancellable<T>(
     action: string,
@@ -462,6 +596,31 @@ export class DockerContainerEngine implements ContainerEngine {
       signal?.throwIfAborted();
       throw error;
     }
+  }
+
+  /**
+   * Sends a change to Docker. Every call that changes something goes through here, so `settle` knows it. Its checks have
+   * been made by then: after `settle` began, nothing is sent any more, however late Docker answers a check.
+   */
+  private change<T>(
+    action: string,
+    call: () => Promise<T>,
+    on?: { notFound?: string; conflict?: string | EngineError; alreadyDone?: boolean },
+  ): Promise<T> {
+    return this.run(
+      action,
+      async () => {
+        if (this.settling) throw engineSettled();
+        const sent = call();
+        this.changes.add(sent);
+        try {
+          return await sent;
+        } finally {
+          this.changes.delete(sent);
+        }
+      },
+      on,
+    );
   }
 
   /** Runs a Docker call and turns its failures into engine errors without passing Docker's text through. */
@@ -480,15 +639,43 @@ export class DockerContainerEngine implements ContainerEngine {
   }
 }
 
-/** Settles as `call` does, or rejects with the signal's reason as soon as the signal aborts. */
-function untilAborted<T>(call: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (signal === undefined) return call;
-  return new Promise<T>((resolve, reject) => {
-    const abort = (): void => reject(signal.reason);
-    if (signal.aborted) abort();
-    signal.addEventListener('abort', abort, { once: true });
-    call.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
+/** Bytes before each part of a container's log: the stream, three zeros and the length of the part. */
+const LOG_HEADER_BYTES = 8;
+
+/**
+ * Takes the output out of a container's log as it comes. App containers have no terminal, so Docker sends their output
+ * in frames, each with a header. Headers and frames can be split anywhere between two chunks, and a frame can say it is
+ * 4 GiB long, so only the current header is held.
+ */
+class LogFrames {
+  readonly #onOutput: (chunk: Buffer) => void;
+  readonly #header = Buffer.alloc(LOG_HEADER_BYTES);
+  #headerBytes = 0;
+  /** Bytes of the current frame that are still to come. */
+  #left = 0;
+
+  constructor(onOutput: (chunk: Buffer) => void) {
+    this.#onOutput = onOutput;
+  }
+
+  write(chunk: Buffer): void {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.#left > 0) {
+        const part = chunk.subarray(offset, offset + this.#left);
+        this.#onOutput(part);
+        this.#left -= part.length;
+        offset += part.length;
+        continue;
+      }
+      const copied = chunk.copy(this.#header, this.#headerBytes, offset);
+      this.#headerBytes += copied;
+      offset += copied;
+      if (this.#headerBytes < LOG_HEADER_BYTES) return;
+      this.#headerBytes = 0;
+      this.#left = this.#header.readUInt32BE(4);
+    }
+  }
 }
 
 function runningConflict(idOrName: string): EngineError {

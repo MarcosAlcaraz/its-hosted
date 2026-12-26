@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import { loadConfig } from '../../src/config.js';
+import { STOP_TIMEOUT_MS } from '../../src/start.js';
 
 /** The parts of `docker compose config --format json` that the checks read. */
 export interface ComposeModel {
@@ -24,6 +25,8 @@ export interface ComposeService {
   cap_drop?: string[];
   security_opt?: string[];
   read_only?: boolean;
+  /** Go duration, such as `2m0s`. */
+  stop_grace_period?: string;
 }
 
 export interface ComposeNetwork {
@@ -52,6 +55,13 @@ export function checkCompose(model: ComposeModel): string[] {
     if (service.pid === 'host' || service.ipc === 'host') fail(`${name} shares a host namespace`);
     const socket = (service.volumes ?? []).some((volume) => volume.source === DOCKER_SOCKET);
     if (socket && name !== 'server') fail(`${name} mounts the Docker socket`);
+  }
+
+  // Docker kills a container that has not ended by then, and with it the lock that waits for changes in Docker.
+  const [, minutes = '0', seconds = '0'] =
+    /^(?:(\d+)m)?(?:(\d+)s)?$/.exec(server.stop_grace_period ?? '') ?? [];
+  if (Number(minutes) * 60 + Number(seconds) < (2 * STOP_TIMEOUT_MS) / 1000) {
+    fail('the server needs time to wait for Docker when it stops');
   }
 
   // Networks: the gateway has a fixed address on each of its two, and control has no outside access.

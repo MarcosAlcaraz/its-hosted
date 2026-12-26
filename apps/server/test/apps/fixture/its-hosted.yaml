@@ -1,0 +1,15 @@
+name: shop
+services:
+  web:
+    path: web
+    dockerfile: Dockerfile
+    port: 8080
+    route: /
+    resources: { memoryMiB: 64 }
+  api:
+    path: api
+    dockerfile: Dockerfile
+    port: 8080
+    route: /api
+    health: /api/version
+    resources: { memoryMiB: 64 }
