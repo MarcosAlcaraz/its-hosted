@@ -1,5 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
+import { isAdminSocketPath, type GatewaySettings } from './gateway/config.js';
+import { PORT_RANGE_MESSAGE, parsePortRange, type PortRange } from './gateway/ports.js';
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 
@@ -13,16 +15,37 @@ const port = z
   .transform(Number)
   .refine((value) => value >= 1 && value <= 65535, { error: PORT_MESSAGE });
 
+const absolutePath = z
+  .string()
+  .refine((value) => isAbsolute(value), { error: 'expected an absolute path' });
+
+const portRange = z.string().transform((value, context) => {
+  const range = parsePortRange(value);
+  if (range === undefined) {
+    context.addIssue({ code: 'custom', message: PORT_RANGE_MESSAGE });
+    return z.NEVER;
+  }
+  return range;
+});
+
 const ConfigSchema = z.object({
   ITS_HOSTED_API_HOST: ip.default('127.0.0.1'),
   ITS_HOSTED_API_PORT: port.default(8470),
-  ITS_HOSTED_DATA_DIR: z
-    .string()
-    .refine((value) => isAbsolute(value), { error: 'expected an absolute path' })
-    .default('/var/lib/its-hosted'),
+  ITS_HOSTED_DATA_DIR: absolutePath.default('/var/lib/its-hosted'),
   ITS_HOSTED_LOG_LEVEL: z
     .enum(LOG_LEVELS, { error: `expected one of ${LOG_LEVELS.join(', ')}` })
     .default('info'),
+  ITS_HOSTED_PRIVATE_PORTS: portRange.default({ first: 20_000, last: 20_099 }),
+  // The gateway is used only when its admin socket is set, as `deploy/compose.yaml` does.
+  ITS_HOSTED_GATEWAY_SOCKET: z
+    .string()
+    .refine(isAdminSocketPath, {
+      error: 'expected an absolute path of letters, digits, dots, dashes and underscores',
+    })
+    .optional(),
+  ITS_HOSTED_GATEWAY_EDGE_ADDRESS: ip.default('10.237.10.2'),
+  ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: ip.default('10.237.11.2'),
+  ITS_HOSTED_GATEWAY_PROBE_PORT: port.default(8480),
 });
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -31,6 +54,9 @@ export interface Config {
   api: { host: string; port: number };
   dataDir: string;
   logLevel: LogLevel;
+  privatePorts: PortRange;
+  /** `null` when no gateway is configured. */
+  gateway: GatewaySettings | null;
 }
 
 export interface ConfigIssue {
@@ -72,5 +98,15 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
     api: { host: values.ITS_HOSTED_API_HOST, port: values.ITS_HOSTED_API_PORT },
     dataDir: values.ITS_HOSTED_DATA_DIR,
     logLevel: values.ITS_HOSTED_LOG_LEVEL,
+    privatePorts: values.ITS_HOSTED_PRIVATE_PORTS,
+    gateway:
+      values.ITS_HOSTED_GATEWAY_SOCKET === undefined
+        ? null
+        : {
+            adminSocket: values.ITS_HOSTED_GATEWAY_SOCKET,
+            edgeAddress: values.ITS_HOSTED_GATEWAY_EDGE_ADDRESS,
+            controlAddress: values.ITS_HOSTED_GATEWAY_CONTROL_ADDRESS,
+            probePort: values.ITS_HOSTED_GATEWAY_PROBE_PORT,
+          },
   };
 }

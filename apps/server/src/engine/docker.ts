@@ -212,6 +212,7 @@ export class DockerContainerEngine implements ContainerEngine {
       },
       exitCode: state === 'exited' || state === 'dead' ? info.State.ExitCode : null,
       oomKilled: info.State.OOMKilled,
+      restartCount: info.RestartCount,
     };
   }
 

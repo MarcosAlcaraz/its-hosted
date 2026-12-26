@@ -19,6 +19,8 @@ export interface ContainerDetails extends ContainerSummary {
   resources: ResourceLimits;
   exitCode: number | null;
   oomKilled: boolean;
+  /** How often Docker restarted the container after it exited, under its restart policy. */
+  restartCount: number;
 }
 
 export interface NetworkScope {

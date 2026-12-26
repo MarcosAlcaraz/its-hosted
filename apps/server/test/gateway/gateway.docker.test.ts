@@ -1,0 +1,333 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import Docker from 'dockerode';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { loadConfig } from '../../src/config.js';
+import {
+  DockerContainerEngine,
+  LABELS,
+  generateInstanceId,
+  type ContainerSummary,
+  type NetworkSummary,
+} from '../../src/engine/index.js';
+import {
+  GATEWAY_HEADER,
+  GATEWAY_NO_ROUTE,
+  buildCaddyConfig,
+  type CaddyConfig,
+  type GatewaySettings,
+} from '../../src/gateway/config.js';
+import { checkCompose, type ComposeModel } from './compose-model.js';
+
+// Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts). It starts the gateway from
+// deploy/compose.yaml, as an installation would, and checks it with real Docker networking and a real Caddy.
+const COMPOSE = fileURLToPath(new URL('../../../../deploy/compose.yaml', import.meta.url));
+const PROJECT = `its-hosted-test-${randomBytes(4).toString('hex')}`;
+const PRIVATE_PORTS = '20000-20004';
+const APP_PORT = 20000;
+const NODE = 'node:24-alpine';
+const BUSYBOX = 'busybox:1.37';
+const HELPER_LABEL = 'its-hosted.test';
+const docker = new Docker();
+const run = promisify(execFile);
+
+function compose(...args: string[]): Promise<{ stdout: string }> {
+  return run(
+    'docker',
+    ['compose', '--env-file', '/dev/null', '-p', PROJECT, '-f', COMPOSE, ...args],
+    {
+      env: { ...process.env, ITS_HOSTED_PRIVATE_PORTS: PRIVATE_PORTS },
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+}
+
+async function ensureImage(image: string): Promise<void> {
+  try {
+    await docker.getImage(image).inspect();
+  } catch {
+    const stream = await docker.pull(image);
+    await new Promise<void>((resolve, reject) => {
+      docker.modem.followProgress(stream, (error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
+
+/** Container logs without a TTY come in frames with an 8-byte header. */
+function demux(buffer: Buffer): string {
+  let text = '';
+  for (let offset = 0; offset + 8 <= buffer.length;) {
+    const size = buffer.readUInt32BE(offset + 4);
+    text += buffer.subarray(offset + 8, offset + 8 + size).toString('utf8');
+    offset += 8 + size;
+  }
+  return text;
+}
+
+/** Runs a Node script in a throwaway container and returns what it printed. */
+async function runHelper(options: {
+  script: string;
+  args?: string[];
+  network: string;
+  binds?: string[];
+  env?: string[];
+}): Promise<string> {
+  const container = await docker.createContainer({
+    Image: NODE,
+    Cmd: ['node', '-e', options.script, ...(options.args ?? [])],
+    Env: options.env ?? [],
+    Tty: true,
+    Labels: { [HELPER_LABEL]: PROJECT },
+    HostConfig: { NetworkMode: options.network, Binds: options.binds ?? [] },
+  });
+  try {
+    await container.start();
+    await container.wait();
+    return (await container.logs({ stdout: true, stderr: true })).toString('utf8').trim();
+  } finally {
+    await container.remove({ force: true });
+  }
+}
+
+/** Calls the admin API through its socket, retrying while Caddy starts. Prints `{ status, body }`. */
+const ADMIN_SCRIPT = `
+const http = require('node:http');
+const [socketPath, method, path] = process.argv.slice(1);
+const attempt = (left) => {
+  const request = http.request(
+    { socketPath, method, path, headers: { host: 'localhost', 'content-type': 'application/json' } },
+    (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => (body += chunk));
+      response.on('end', () => process.stdout.write(JSON.stringify({ status: response.statusCode, body })));
+    },
+  );
+  request.on('error', (error) => {
+    if (left > 0) setTimeout(() => attempt(left - 1), 500);
+    else process.stdout.write(JSON.stringify({ status: 0, body: String(error.code) }));
+  });
+  request.end(process.env.BODY ?? '');
+};
+attempt(60);
+`;
+
+/** Prints `<target> open` or `<target> closed` for each `host:port` argument. */
+const CONNECT_SCRIPT = `
+const net = require('node:net');
+const check = (target) => new Promise((resolve) => {
+  const at = target.lastIndexOf(':');
+  const socket = net.connect({ host: target.slice(0, at), port: Number(target.slice(at + 1)) });
+  const done = (open) => { socket.destroy(); resolve(target + (open ? ' open' : ' closed')); };
+  socket.setTimeout(3000, () => done(false));
+  socket.once('connect', () => done(true));
+  socket.once('error', () => done(false));
+});
+Promise.all(process.argv.slice(1).map(check)).then((lines) => console.log(lines.join('\\n')));
+`;
+
+/** Prints `{ status, gateway, body }` for a GET request. */
+const GET_SCRIPT = `
+const http = require('node:http');
+http.get(process.argv[1], (response) => {
+  let body = '';
+  response.setEncoding('utf8');
+  response.on('data', (chunk) => (body += chunk));
+  response.on('end', () => process.stdout.write(JSON.stringify({
+    status: response.statusCode,
+    gateway: response.headers['${GATEWAY_HEADER.toLowerCase()}'] ?? null,
+    body: body.trim(),
+  })));
+}).on('error', (error) => process.stdout.write(JSON.stringify({ error: String(error.code) })));
+`;
+
+function connectResults(output: string): Record<string, string> {
+  return Object.fromEntries(
+    output
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== '')
+      .map((line) => {
+        const [target = '', state = ''] = line.trim().split(' ');
+        return [target, state];
+      }),
+  );
+}
+
+describe('gateway from deploy/compose.yaml', () => {
+  const engine = new DockerContainerEngine({ instanceId: generateInstanceId() });
+  let model: ComposeModel;
+  let settings: GatewaySettings;
+  let adminVolume: string;
+  let network: NetworkSummary;
+  let web: ContainerSummary;
+  let api: ContainerSummary;
+  let caddyId: string;
+  let config: CaddyConfig;
+
+  async function admin(
+    method: string,
+    path: string,
+    body?: string,
+  ): Promise<{ status: number; body: string }> {
+    const output = await runHelper({
+      script: ADMIN_SCRIPT,
+      args: [settings.adminSocket, method, path],
+      network: 'none',
+      binds: [`${adminVolume}:${dirname(settings.adminSocket)}`],
+      env: body === undefined ? [] : [`BODY=${body}`],
+    });
+    return JSON.parse(output) as { status: number; body: string };
+  }
+
+  beforeAll(async () => {
+    model = JSON.parse((await compose('config', '--format', 'json')).stdout) as ComposeModel;
+    expect(checkCompose(model)).toEqual([]);
+    const gateway = loadConfig(
+      model.services['server']?.environment as Record<string, string>,
+    ).gateway;
+    if (gateway === null) throw new Error('The compose file does not configure the gateway.');
+    settings = gateway;
+    adminVolume = `${PROJECT}_gateway-admin`;
+
+    await Promise.all([ensureImage(NODE), ensureImage(BUSYBOX)]);
+    await compose('up', '--detach', 'gateway');
+    const [caddy] = await docker.listContainers({
+      filters: {
+        label: [`com.docker.compose.project=${PROJECT}`, 'com.docker.compose.service=gateway'],
+      },
+    });
+    if (caddy === undefined) throw new Error('The gateway did not start.');
+    caddyId = caddy.Id;
+
+    // A release with a front end and a back end, joined by the gateway as a deploy does.
+    network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const serve = (files: string): string[] => [
+      'sh',
+      '-c',
+      `mkdir -p /www/api && ${files} && exec httpd -f -p 8080 -h /www`,
+    ];
+    const base = { app: 'shop', release: 'r1', image: BUSYBOX, port: 8080 };
+    web = await engine.createService({
+      ...base,
+      service: 'web',
+      command: serve('echo web > /www/index.html'),
+    });
+    api = await engine.createService({
+      ...base,
+      service: 'api',
+      command: serve('echo api-users > /www/api/users'),
+    });
+    await engine.startContainer(web.id);
+    await engine.startContainer(api.id);
+    await docker.getNetwork(network.id).connect({ Container: caddyId });
+
+    config = buildCaddyConfig(settings, {
+      apps: [
+        {
+          app: 'shop',
+          port: APP_PORT,
+          routes: [
+            { path: '/', upstream: { host: web.name, port: 8080 } },
+            { path: '/api', upstream: { host: api.name, port: 8080 } },
+          ],
+        },
+      ],
+      probes: [{ release: 'r1', service: 'api', upstream: { host: api.name, port: 8080 } }],
+    });
+  });
+
+  afterAll(async () => {
+    const owned = await docker.listContainers({
+      all: true,
+      filters: { label: [`${LABELS.instance}=${engine.instanceId}`] },
+    });
+    for (const container of owned) await docker.getContainer(container.Id).remove({ force: true });
+    await compose('down', '--volumes', '--timeout', '1');
+    if (network !== undefined) await engine.removeNetwork(network.id);
+  });
+
+  it('accepts the generated configuration and reports it back unchanged', async () => {
+    expect(await admin('POST', '/load', JSON.stringify(config))).toEqual({ status: 200, body: '' });
+
+    const running = await admin('GET', '/config/');
+
+    expect(running.status).toBe(200);
+    // Equal, so the server's periodic check does not load it again.
+    expect(JSON.parse(running.body)).toEqual(config);
+  });
+
+  it('serves the private port on 127.0.0.1 and sends /api/users to the /api service with its path', async () => {
+    const base = `http://127.0.0.1:${APP_PORT}`;
+
+    expect(await (await fetch(`${base}/api/users`)).text()).toBe('api-users\n');
+    expect(await (await fetch(`${base}/`)).text()).toBe('web\n');
+  });
+
+  it('probes a release through the control listener', async () => {
+    const probe = (path: string): Promise<string> =>
+      runHelper({
+        script: GET_SCRIPT,
+        args: [`http://${settings.controlAddress}:${settings.probePort}${path}`],
+        network: `${PROJECT}_control`,
+      });
+
+    expect(JSON.parse(await probe('/probe/r1/api/api/users'))).toEqual({
+      status: 200,
+      gateway: null,
+      body: 'api-users',
+    });
+    expect(JSON.parse(await probe('/probe/r9/api/'))).toMatchObject({
+      status: 404,
+      gateway: GATEWAY_NO_ROUTE,
+    });
+  });
+
+  it('cannot be reached from an app network on any private, probe or admin port', async () => {
+    const caddy = await docker.getContainer(caddyId).inspect();
+    const onRelease = caddy.NetworkSettings.Networks[network.name]?.IPAddress;
+    const releaseGateway = (await docker.getNetwork(network.id).inspect()).IPAM?.Config?.[0]
+      ?.Gateway;
+    if (!onRelease || !releaseGateway) throw new Error('The release network has no addresses.');
+    const edge = `${settings.edgeAddress}:${APP_PORT}`;
+    const probe = `${settings.controlAddress}:${settings.probePort}`;
+    const closed = [
+      edge,
+      probe,
+      `${onRelease}:${APP_PORT}`,
+      `${onRelease}:${settings.probePort}`,
+      `${onRelease}:2019`,
+      `${onRelease}:80`,
+      `${onRelease}:443`,
+      `${releaseGateway}:${APP_PORT}`,
+    ];
+    // An app container, created by the engine with the app policy, on the release network the gateway joined.
+    const intruder = await engine.createService({
+      app: 'shop',
+      release: 'r1',
+      service: 'intruder',
+      image: NODE,
+      command: ['node', '-e', CONNECT_SCRIPT, 'api:8080', ...closed],
+    });
+    await engine.startContainer(intruder.id);
+    await docker.getContainer(intruder.id).wait();
+    const fromApp = connectResults(
+      demux(await docker.getContainer(intruder.id).logs({ stdout: true, stderr: true })),
+    );
+
+    // The check works: the app reaches its own service, and the trusted networks reach the gateway.
+    expect(fromApp['api:8080']).toBe('open');
+    for (const [network, target] of [
+      [`${PROJECT}_edge`, edge],
+      [`${PROJECT}_control`, probe],
+    ] as const) {
+      const output = await runHelper({ script: CONNECT_SCRIPT, args: [target], network });
+      expect(connectResults(output)[target]).toBe('open');
+    }
+    expect(Object.fromEntries(closed.map((target) => [target, fromApp[target]]))).toEqual(
+      Object.fromEntries(closed.map((target) => [target, 'closed'])),
+    );
+  });
+});

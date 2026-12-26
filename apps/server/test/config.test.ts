@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { ConfigError, loadConfig } from '../src/config.js';
 import { startServer } from '../src/start.js';
 
 describe('loadConfig', () => {
@@ -8,6 +8,8 @@ describe('loadConfig', () => {
       api: { host: '127.0.0.1', port: 8470 },
       dataDir: '/var/lib/its-hosted',
       logLevel: 'info',
+      privatePorts: { first: 20000, last: 20099 },
+      gateway: null,
     });
   });
 
@@ -19,7 +21,48 @@ describe('loadConfig', () => {
         ITS_HOSTED_DATA_DIR: '/srv/data',
         ITS_HOSTED_LOG_LEVEL: 'warn',
       }),
-    ).toEqual({ api: { host: '::1', port: 9000 }, dataDir: '/srv/data', logLevel: 'warn' });
+    ).toEqual({
+      api: { host: '::1', port: 9000 },
+      dataDir: '/srv/data',
+      logLevel: 'warn',
+      privatePorts: { first: 20000, last: 20099 },
+      gateway: null,
+    });
+  });
+
+  it('uses the gateway when its admin socket is set', () => {
+    const config = loadConfig({
+      ITS_HOSTED_PRIVATE_PORTS: '21000-21009',
+      ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock',
+      ITS_HOSTED_GATEWAY_EDGE_ADDRESS: '10.1.0.2',
+    });
+
+    expect(config.privatePorts).toEqual({ first: 21000, last: 21009 });
+    expect(config.gateway).toEqual({
+      adminSocket: '/run/its-hosted-gateway/admin.sock',
+      edgeAddress: '10.1.0.2',
+      controlAddress: '10.237.11.2',
+      probePort: 8480,
+    });
+  });
+
+  it('refuses a private port range or admin socket it cannot use, without repeating them', () => {
+    let caught: unknown;
+    try {
+      loadConfig({
+        ITS_HOSTED_PRIVATE_PORTS: '80-90',
+        ITS_HOSTED_GATEWAY_SOCKET: '/run/admin.sock|0777',
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ConfigError);
+    const message = (caught as ConfigError).message;
+    expect(message).toContain('ITS_HOSTED_PRIVATE_PORTS');
+    expect(message).toContain('ITS_HOSTED_GATEWAY_SOCKET');
+    expect(message).not.toContain('80-90');
+    expect(message).not.toContain('|0777');
   });
 });
 

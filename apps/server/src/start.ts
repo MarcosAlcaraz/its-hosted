@@ -2,10 +2,12 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, type RouteModule } from './app.js';
-import { systemClock, type Clock } from './clock.js';
+import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
+import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
+import { Gateway } from './gateway/gateway.js';
 import { ServerLock, ServerLockedError } from './lock.js';
-import { unexpectedFailure, type LogStream } from './logging.js';
+import { describeError, unexpectedFailure, type LogStream } from './logging.js';
 import { Store } from './store/store.js';
 import { hostSystem, type SystemInfo } from './system.js';
 import { readVersion } from './version.js';
@@ -25,6 +27,10 @@ export function openDataStore(dataDir: string): Store {
 
 export interface PrepareOptions {
   clock?: Clock;
+  /** Waits between gateway checks. Defaults to real time. */
+  timer?: Timer;
+  /** Talks to Caddy. Defaults to its admin socket from the configuration. */
+  gatewayAdmin?: GatewayAdmin;
   system?: SystemInfo;
   routes?: readonly RouteModule[];
   /** Enables logging. Off in tests. */
@@ -36,6 +42,8 @@ export interface PrepareOptions {
 export interface PreparedServer {
   app: FastifyInstance;
   store: Store;
+  /** `null` when no gateway is configured. Started by `startServer`. */
+  gateway: Gateway | null;
   close(): Promise<void>;
 }
 
@@ -45,13 +53,26 @@ export interface PreparedServer {
  * state, if another server owns the data directory.
  */
 export function prepareServer(config: Config, options: PrepareOptions = {}): PreparedServer {
-  const clock = options.clock ?? systemClock;
+  const timer = options.timer ?? systemTimer;
+  const clock = options.clock ?? timer;
   ensureDataDir(config.dataDir);
   const lock = ServerLock.acquire(config.dataDir);
   let store: Store | undefined;
   try {
     store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
+    const gateway =
+      config.gateway === null
+        ? null
+        : new Gateway({
+            settings: config.gateway,
+            admin: options.gatewayAdmin ?? CaddyAdminClient.overSocket(config.gateway.adminSocket),
+            store,
+            timer,
+            // Called only once the gateway is started, after the app exists.
+            onError: (error) =>
+              app.log.error({ error: describeError(error) }, 'gateway check failed'),
+          });
     const app = buildApp({
       store,
       clock,
@@ -66,11 +87,14 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
           }
         : {}),
       ...(options.routes === undefined ? {} : { routes: options.routes }),
+      privatePorts: config.privatePorts,
+      gateway,
     });
     const opened = store;
     return {
       app,
       store: opened,
+      gateway,
       close: async () => {
         try {
           await app.close();
@@ -104,6 +128,8 @@ export async function startServer(options: StartOptions): Promise<StartResult> {
     const config = loadConfig(options.env);
     server = prepareServer(config, options);
     await server.app.listen({ host: config.api.host, port: config.api.port });
+    // Loads the routes of every running app, also when Caddy started empty, and keeps checking in the background.
+    void server.gateway?.start();
     return { ok: true, server };
   } catch (error) {
     const known = error instanceof ConfigError || error instanceof ServerLockedError;

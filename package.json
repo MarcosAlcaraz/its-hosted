@@ -16,7 +16,8 @@
     "lint": "eslint . --max-warnings=0 && prettier --check .",
     "format": "prettier --write .",
     "test": "vitest run",
-    "test:docker": "vitest run --config vitest.docker.config.ts"
+    "test:docker": "vitest run --config vitest.docker.config.ts",
+    "compose:fixture": "node scripts/compose-fixture.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

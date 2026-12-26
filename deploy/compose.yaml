@@ -1,0 +1,87 @@
+# It's Hosted: the server and its Caddy gateway. See deploy/README.md.
+#
+# Settings come from the environment or from an `.env` file next to this one. Every value has a default.
+# After changing this file, run `pnpm compose:fixture` so the unit tests check the new version.
+name: its-hosted
+
+services:
+  server:
+    # Built and published by the installer (milestone 2). Until then, build it and set ITS_HOSTED_SERVER_IMAGE.
+    image: ${ITS_HOSTED_SERVER_IMAGE:-its-hosted/server:dev}
+    restart: unless-stopped
+    environment:
+      # Inside the container. The API is published on the host's loopback only (see `ports`).
+      ITS_HOSTED_API_HOST: 0.0.0.0
+      ITS_HOSTED_API_PORT: '8470'
+      ITS_HOSTED_DATA_DIR: /var/lib/its-hosted
+      ITS_HOSTED_PRIVATE_PORTS: ${ITS_HOSTED_PRIVATE_PORTS:-20000-20099}
+      ITS_HOSTED_GATEWAY_SOCKET: /run/its-hosted-gateway/admin.sock
+      ITS_HOSTED_GATEWAY_EDGE_ADDRESS: ${ITS_HOSTED_GATEWAY_EDGE_ADDRESS:-10.237.10.2}
+      ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: ${ITS_HOSTED_GATEWAY_CONTROL_ADDRESS:-10.237.11.2}
+      ITS_HOSTED_GATEWAY_PROBE_PORT: '8480'
+    ports:
+      - 127.0.0.1:${ITS_HOSTED_API_PORT:-8470}:8470
+    volumes:
+      - server-data:/var/lib/its-hosted
+      # The gateway's admin API. Only the server and the gateway mount it.
+      - gateway-admin:/run/its-hosted-gateway
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      api: {}
+      control: {}
+    depends_on:
+      - gateway
+
+  gateway:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    # Starts empty, with its admin API on a Unix socket only. The server loads the whole configuration.
+    command: [caddy, run]
+    environment:
+      CADDY_ADMIN: unix//run/its-hosted-gateway/admin.sock
+    read_only: true
+    tmpfs:
+      - /config
+      - /data
+    cap_drop: [ALL]
+    # The image gives the caddy binary this file capability; without it in the bounding set, it cannot start.
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # Private addresses: one port per app, only on ITS_HOSTED_PRIVATE_BIND (a LAN or Tailscale address).
+      - ${ITS_HOSTED_PRIVATE_BIND:-127.0.0.1}:${ITS_HOSTED_PRIVATE_PORTS:-20000-20099}:${ITS_HOSTED_PRIVATE_PORTS:-20000-20099}
+    volumes:
+      - gateway-admin:/run/its-hosted-gateway
+    networks:
+      edge:
+        ipv4_address: ${ITS_HOSTED_GATEWAY_EDGE_ADDRESS:-10.237.10.2}
+        # Published ports follow the network that gives the default route. The gateway later joins release
+        # networks, so edge keeps that role.
+        gw_priority: 100
+      control:
+        ipv4_address: ${ITS_HOSTED_GATEWAY_CONTROL_ADDRESS:-10.237.11.2}
+
+networks:
+  # Lets the server publish its API on the host's loopback.
+  api: {}
+  # The gateway's published listeners.
+  edge:
+    ipam:
+      config:
+        - subnet: ${ITS_HOSTED_EDGE_SUBNET:-10.237.10.0/24}
+  # The server and the gateway's probe listener. No outside access.
+  control:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${ITS_HOSTED_CONTROL_SUBNET:-10.237.11.0/24}
+
+volumes:
+  server-data: {}
+  # In memory, so no stale socket survives the containers.
+  gateway-admin:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: mode=0700,size=1m

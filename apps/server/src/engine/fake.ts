@@ -43,6 +43,8 @@ interface FakeContainer extends FakeObject {
   network: string | null;
   state: ContainerState;
   exitCode: number | null;
+  /** Restarts by the restart policy. Tests may raise it to stand for a crash loop. */
+  restartCount: number;
   definition: ContainerDefinition | null;
 }
 
@@ -81,6 +83,7 @@ export class FakeDockerHost {
       network: input.network ?? null,
       state: input.state ?? 'running',
       exitCode: null,
+      restartCount: 0,
       definition: null,
     });
     return id;
@@ -215,6 +218,7 @@ export class FakeContainerEngine implements ContainerEngine {
       network: network.id,
       state: 'created',
       exitCode: null,
+      restartCount: 0,
       definition: structuredClone(definition),
     };
     this.host.containers.set(id, container);
@@ -233,6 +237,7 @@ export class FakeContainerEngine implements ContainerEngine {
       },
       exitCode: container.exitCode,
       oomKilled: false,
+      restartCount: container.restartCount,
     };
   }
 

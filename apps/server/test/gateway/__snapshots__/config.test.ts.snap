@@ -1,0 +1,456 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`buildCaddyConfig > gives several apps their own listeners, in a stable order, and skips apps without routes 1`] = `
+{
+  "admin": {
+    "config": {
+      "persist": false,
+    },
+    "listen": "unix//run/its-hosted-gateway/admin.sock",
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "app-blog": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "listen": [
+            "10.237.10.2:20000",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_blog_b1_web:8080",
+                    },
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+        "app-wiki": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "listen": [
+            "10.237.10.2:20002",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_wiki_w1_web:80",
+                    },
+                  ],
+                },
+              ],
+              "match": [
+                {
+                  "path": [
+                    "/docs",
+                    "/docs/*",
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404,
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+        "probe": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "errors": {
+            "routes": [
+              {
+                "handle": [
+                  {
+                    "handler": "static_response",
+                    "headers": {
+                      "X-Its-Hosted-Gateway": [
+                        "failed",
+                      ],
+                    },
+                    "status_code": "{http.error.status_code}",
+                  },
+                ],
+              },
+            ],
+          },
+          "listen": [
+            "10.237.11.2:8480",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "rewrite",
+                  "strip_path_prefix": "/probe/b2/web",
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "headers": {
+                    "response": {
+                      "delete": [
+                        "X-Its-Hosted-Gateway",
+                      ],
+                    },
+                  },
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_blog_b2_web:8080",
+                    },
+                  ],
+                },
+              ],
+              "match": [
+                {
+                  "path": [
+                    "/probe/b2/web/*",
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+            {
+              "handle": [
+                {
+                  "handler": "rewrite",
+                  "strip_path_prefix": "/probe/w2/web",
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "headers": {
+                    "response": {
+                      "delete": [
+                        "X-Its-Hosted-Gateway",
+                      ],
+                    },
+                  },
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_wiki_w2_web:80",
+                    },
+                  ],
+                },
+              ],
+              "match": [
+                {
+                  "path": [
+                    "/probe/w2/web/*",
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "headers": {
+                    "X-Its-Hosted-Gateway": [
+                      "no-route",
+                    ],
+                  },
+                  "status_code": 404,
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+      },
+    },
+  },
+}
+`;
+
+exports[`buildCaddyConfig > keeps the admin API on its socket and the probe listener on the control address when empty 1`] = `
+{
+  "admin": {
+    "config": {
+      "persist": false,
+    },
+    "listen": "unix//run/its-hosted-gateway/admin.sock",
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "probe": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "errors": {
+            "routes": [
+              {
+                "handle": [
+                  {
+                    "handler": "static_response",
+                    "headers": {
+                      "X-Its-Hosted-Gateway": [
+                        "failed",
+                      ],
+                    },
+                    "status_code": "{http.error.status_code}",
+                  },
+                ],
+              },
+            ],
+          },
+          "listen": [
+            "10.237.11.2:8480",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "headers": {
+                    "X-Its-Hosted-Gateway": [
+                      "no-route",
+                    ],
+                  },
+                  "status_code": 404,
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+      },
+    },
+  },
+}
+`;
+
+exports[`buildCaddyConfig > routes one service on its private port, bound to the edge address 1`] = `
+{
+  "admin": {
+    "config": {
+      "persist": false,
+    },
+    "listen": "unix//run/its-hosted-gateway/admin.sock",
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "app-blog": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "listen": [
+            "10.237.10.2:20000",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_blog_r1_web:8080",
+                    },
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+        "probe": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "errors": {
+            "routes": [
+              {
+                "handle": [
+                  {
+                    "handler": "static_response",
+                    "headers": {
+                      "X-Its-Hosted-Gateway": [
+                        "failed",
+                      ],
+                    },
+                    "status_code": "{http.error.status_code}",
+                  },
+                ],
+              },
+            ],
+          },
+          "listen": [
+            "10.237.11.2:8480",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "headers": {
+                    "X-Its-Hosted-Gateway": [
+                      "no-route",
+                    ],
+                  },
+                  "status_code": 404,
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+      },
+    },
+  },
+}
+`;
+
+exports[`buildCaddyConfig > tries the longest of two routes first and keeps the path 1`] = `
+{
+  "admin": {
+    "config": {
+      "persist": false,
+    },
+    "listen": "unix//run/its-hosted-gateway/admin.sock",
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "app-shop": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "listen": [
+            "10.237.10.2:20001",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_shop_r2_api:8000",
+                    },
+                  ],
+                },
+              ],
+              "match": [
+                {
+                  "path": [
+                    "/api",
+                    "/api/*",
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+            {
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_shop_r2_web:3000",
+                    },
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+        "probe": {
+          "automatic_https": {
+            "disable": true,
+          },
+          "errors": {
+            "routes": [
+              {
+                "handle": [
+                  {
+                    "handler": "static_response",
+                    "headers": {
+                      "X-Its-Hosted-Gateway": [
+                        "failed",
+                      ],
+                    },
+                    "status_code": "{http.error.status_code}",
+                  },
+                ],
+              },
+            ],
+          },
+          "listen": [
+            "10.237.11.2:8480",
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "rewrite",
+                  "strip_path_prefix": "/probe/r3/api",
+                },
+                {
+                  "handler": "reverse_proxy",
+                  "headers": {
+                    "response": {
+                      "delete": [
+                        "X-Its-Hosted-Gateway",
+                      ],
+                    },
+                  },
+                  "upstreams": [
+                    {
+                      "dial": "its-hosted-0123456789abcdef_shop_r3_api:8000",
+                    },
+                  ],
+                },
+              ],
+              "match": [
+                {
+                  "path": [
+                    "/probe/r3/api/*",
+                  ],
+                },
+              ],
+              "terminal": true,
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "headers": {
+                    "X-Its-Hosted-Gateway": [
+                      "no-route",
+                    ],
+                  },
+                  "status_code": 404,
+                },
+              ],
+              "terminal": true,
+            },
+          ],
+        },
+      },
+    },
+  },
+}
+`;

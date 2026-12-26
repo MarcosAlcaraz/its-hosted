@@ -10,6 +10,7 @@ export const ERROR_CODES = [
   'payload_too_large',
   'unsupported_media_type',
   'interrupted',
+  'no_free_port',
   'internal',
 ] as const;
 

@@ -54,4 +54,25 @@ export const MIGRATIONS: readonly Migration[] = [
         WHERE status IN ('queued', 'running');
     `,
   },
+  {
+    version: 2,
+    name: 'gateway routing',
+    sql: `
+      -- A private port belongs to its app until the app is deleted.
+      CREATE TABLE app_ports (
+        app TEXT PRIMARY KEY,
+        port INTEGER NOT NULL UNIQUE CHECK (port BETWEEN 1 AND 65535),
+        assigned_at TEXT NOT NULL
+      ) STRICT;
+
+      -- The routes the gateway serves now. A stopped app keeps its port and has none.
+      CREATE TABLE gateway_routes (
+        app TEXT NOT NULL REFERENCES app_ports (app) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        upstream_host TEXT NOT NULL,
+        upstream_port INTEGER NOT NULL CHECK (upstream_port BETWEEN 1 AND 65535),
+        PRIMARY KEY (app, path)
+      ) STRICT;
+    `,
+  },
 ];

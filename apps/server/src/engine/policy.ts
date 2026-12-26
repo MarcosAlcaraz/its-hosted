@@ -6,6 +6,7 @@ import {
   MIN_CPUS,
   MIN_MEMORY_MIB,
   MIN_PIDS,
+  NAME_PATTERN,
   parseServiceSpec,
   type ResourceLimits,
   type ServiceResources,
@@ -80,6 +81,13 @@ export function containerName(
 ): string {
   return ['its-hosted-' + instanceId, app, release, service].join(NAME_SEPARATOR);
 }
+
+const NAME_PART = NAME_PATTERN.source.slice(1, -1);
+
+/** Names `containerName` produces. Docker's DNS resolves them on every network the container joins. */
+export const CONTAINER_NAME_PATTERN = new RegExp(
+  `^its-hosted-[a-f0-9]{16}${NAME_SEPARATOR}${NAME_PART}${NAME_SEPARATOR}${NAME_PART}${NAME_SEPARATOR}${NAME_PART}$`,
+);
 
 /** Ids of local Docker networks: 64 lowercase hex characters. Names such as `host` or `bridge` never match. */
 export const NETWORK_ID_PATTERN = /^[a-f0-9]{64}$/;
