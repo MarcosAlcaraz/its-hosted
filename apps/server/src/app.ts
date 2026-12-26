@@ -18,7 +18,7 @@ declare module 'fastify' {
     scope?: Scope;
     /** Audit action name, such as `app.deploy`. Defaults to the method and route. */
     action?: string;
-    /** Audit target, such as an app name. Defaults to the request path. */
+    /** Audit target, such as an app name. Defaults to the route pattern. */
     target?: (request: FastifyRequest) => string;
     /** Body schema. Validates the body and tells the audit log which fields are secret. */
     body?: z.ZodType;

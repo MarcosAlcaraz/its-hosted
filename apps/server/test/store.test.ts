@@ -65,6 +65,19 @@ describe('Store', () => {
     store.close();
   });
 
+  it('rolls back work that returns a promise', () => {
+    const store = Store.open(':memory:');
+    const insert = () => {
+      store.tokens.insert({ name: 'late', scope: 'read', hash: 'a'.repeat(64), createdAt: TIME });
+      return Promise.reject(new Error('later failure'));
+    };
+
+    // @ts-expect-error Asynchronous work does not type-check.
+    expect(() => store.transaction(insert)).toThrow(/must be synchronous/);
+    expect(store.tokens.list()).toEqual([]);
+    store.close();
+  });
+
   it('refuses a database written by a newer server', () => {
     const path = join(tempDir(), 'newer.db');
     const db = new DatabaseSync(path);

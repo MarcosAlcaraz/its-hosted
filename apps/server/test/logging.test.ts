@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RouteModule } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
-import { prepareServer } from '../src/start.js';
+import { prepareServer, startServer } from '../src/start.js';
 import { generateToken, TokenService } from '../src/tokens.js';
 import { fakeClock, fakeSystem, logCapture, tempDir } from './helpers.js';
 
@@ -95,6 +95,25 @@ describe('logs', () => {
         error: { type: 'Error', code: 'ERR_SQLITE_ERROR' },
       }),
     );
+  });
+
+  it('report an unexpected startup failure by type and code only', async () => {
+    let stderr = '';
+    const result = await startServer({
+      env: { ITS_HOSTED_DATA_DIR: tempDir() },
+      stderr: (text) => {
+        stderr += text;
+      },
+      system: fakeSystem,
+      routes: [
+        () => {
+          throw Object.assign(new Error(`cannot open ${SECRET}`), { code: 'EACCES' });
+        },
+      ],
+    });
+
+    expect(result).toEqual({ ok: false, exitCode: 1 });
+    expect(stderr).toBe('The server could not start: unexpected Error (EACCES).\n');
   });
 
   it('record the route pattern of a request, never its path values, query or headers', async () => {

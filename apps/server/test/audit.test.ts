@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { RouteModule } from '../src/app.js';
 import { REDACTED, redact } from '../src/redact.js';
 import { Store } from '../src/store/store.js';
+import { generateToken } from '../src/tokens.js';
 import { tempDir, testServer } from './helpers.js';
 
 const DeployBody = z.object({
@@ -128,6 +129,115 @@ describe('audit log', () => {
     expect(
       redact(DeployBody, { app: 42, password: { nested: 'x' }, services: 'k3y', extra: 'x' }),
     ).toEqual({ app: 42, password: REDACTED, services: REDACTED, extra: REDACTED });
+  });
+
+  it('never keeps a token value from a path, a target or the input', async () => {
+    const plainRoute: RouteModule = (v1) => {
+      v1.post('/plain/:id', { config: { scope: 'deploy' } }, () => ({ ok: true }));
+      v1.post(
+        '/throws/:id',
+        {
+          config: {
+            scope: 'deploy',
+            target: () => {
+              throw new Error('no target');
+            },
+          },
+        },
+        () => ({ ok: true }),
+      );
+    };
+    const { app, store, bearer } = testServer([deployRoute, plainRoute]);
+    const authorization = bearer('laptop', 'deploy');
+    const pasted = generateToken();
+
+    for (const headers of [{ authorization }, {}]) {
+      for (const url of [`/apps/${pasted}/deploy`, `/plain/${pasted}`, `/throws/${pasted}`]) {
+        await app.inject({
+          method: 'POST',
+          url: `/v1${url}`,
+          headers,
+          payload: { app: `x ${pasted}`, [pasted]: 'x' },
+        });
+      }
+    }
+
+    const records = store.audit.list().reverse();
+    expect(JSON.stringify(records)).not.toContain(pasted);
+    const targets = [REDACTED, '/v1/plain/:id', '/v1/throws/:id'];
+    expect(records.map((r) => r.target)).toEqual([...targets, ...targets]);
+    expect(records.map((r) => r.outcome)).toEqual([
+      ...Array<string>(3).fill('succeeded'),
+      ...Array<string>(3).fill('denied'),
+    ]);
+  });
+
+  it('redacts a piped field when either side is secret or it is transformed', async () => {
+    const PipedBody = z.object({
+      output: z.string().pipe(secret(z.string())),
+      input: secret(z.string()).pipe(z.string()),
+      nested: z.object({ key: z.string() }).pipe(z.object({ key: secret(z.string()) })),
+      changed: z.string().transform((value) => ({ value })),
+      plain: z.string().pipe(z.string()),
+      count: z.number(),
+    });
+    const pipedRoute: RouteModule = (v1) => {
+      v1.post('/piped', { config: { scope: 'deploy', body: PipedBody } }, () => ({ ok: true }));
+    };
+    const { app, store, bearer } = testServer([pipedRoute]);
+    const authorization = bearer('laptop', 'deploy');
+    const payload = {
+      output: 's3cret',
+      input: 's3cret',
+      nested: { key: 's3cret' },
+      changed: 's3cret',
+      plain: 'visible',
+      count: 1,
+    };
+
+    for (const body of [payload, { ...payload, count: 'invalid' }]) {
+      await app.inject({
+        method: 'POST',
+        url: '/v1/piped',
+        headers: { authorization },
+        payload: body,
+      });
+    }
+
+    const records = store.audit.list().reverse();
+    expect(records.map((r) => r.status)).toEqual([200, 400]);
+    for (const record of records) {
+      expect(JSON.stringify(record)).not.toContain('s3cret');
+      expect(record.input).toMatchObject({ output: REDACTED, changed: REDACTED, plain: 'visible' });
+    }
+  });
+
+  it('refuses asynchronous work without running it', async () => {
+    const work = vi.fn();
+    const asyncRoute: RouteModule = (v1, context) => {
+      v1.post('/async', { config: { scope: 'deploy' } }, (_request, reply) => {
+        // @ts-expect-error Asynchronous work does not type-check.
+        reply.audited(async () => {
+          work();
+          await Promise.resolve();
+          context.tokens.create('unaudited', 'read');
+        });
+        return { ok: true };
+      });
+    };
+    const { app, store, bearer } = testServer([asyncRoute]);
+    const authorization = bearer('laptop', 'deploy');
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/async',
+      headers: { authorization },
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect(work).not.toHaveBeenCalled();
+    expect(store.tokens.list().map((t) => t.name)).toEqual(['laptop']);
+    expect(store.audit.list().map((r) => r.outcome)).toEqual(['failed']);
   });
 
   it('is append-only', () => {

@@ -5,7 +5,7 @@ import { buildApp, type RouteModule } from './app.js';
 import { systemClock, type Clock } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
 import { ServerLock, ServerLockedError } from './lock.js';
-import type { LogStream } from './logging.js';
+import { unexpectedFailure, type LogStream } from './logging.js';
 import { Store } from './store/store.js';
 import { hostSystem, type SystemInfo } from './system.js';
 import { readVersion } from './version.js';
@@ -94,33 +94,27 @@ export interface StartOptions extends PrepareOptions {
 
 export type StartResult = { ok: true; server: PreparedServer } | { ok: false; exitCode: number };
 
-/** Validates the configuration and starts listening. Refuses to start on an invalid value. */
+/**
+ * Validates the configuration and starts listening. Refuses to start on an invalid value. It never
+ * throws: an unexpected failure is reported by type and code only.
+ */
 export async function startServer(options: StartOptions): Promise<StartResult> {
-  let config: Config;
+  let server: PreparedServer | undefined;
   try {
-    config = loadConfig(options.env);
-  } catch (error) {
-    if (error instanceof ConfigError) {
-      options.stderr(`${error.message}\n`);
-      return { ok: false, exitCode: 2 };
-    }
-    throw error;
-  }
-  let server: PreparedServer;
-  try {
+    const config = loadConfig(options.env);
     server = prepareServer(config, options);
-  } catch (error) {
-    if (error instanceof ServerLockedError) {
-      options.stderr(`${error.message}\n`);
-      return { ok: false, exitCode: 1 };
-    }
-    throw error;
-  }
-  try {
     await server.app.listen({ host: config.api.host, port: config.api.port });
+    return { ok: true, server };
   } catch (error) {
-    await server.close();
-    throw error;
+    const known = error instanceof ConfigError || error instanceof ServerLockedError;
+    options.stderr(
+      known ? `${error.message}\n` : unexpectedFailure('The server could not start', error),
+    );
+    try {
+      await server?.close();
+    } catch (closeError) {
+      options.stderr(unexpectedFailure('The server could not close', closeError));
+    }
+    return { ok: false, exitCode: error instanceof ConfigError ? 2 : 1 };
   }
-  return { ok: true, server };
 }

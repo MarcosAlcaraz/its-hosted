@@ -37,6 +37,12 @@ export function describeError(error: unknown): ErrorDiagnostics {
   return typeof code === 'string' && SAFE_CODE.test(code) ? { type, code } : { type };
 }
 
+/** One line for an error nobody handled. Printing the error itself would show its message. */
+export function unexpectedFailure(what: string, error: unknown): string {
+  const { type, code } = describeError(error);
+  return `${what}: unexpected ${type}${code === undefined ? '' : ` (${code})`}.\n`;
+}
+
 interface RequestLike {
   method?: unknown;
   routeOptions?: { url?: unknown };

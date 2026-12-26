@@ -2,8 +2,9 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ServerContext } from './app.js';
 import { errorBody } from './errors.js';
 import { describeError } from './logging.js';
-import { redact } from './redact.js';
+import { redact, redactTokens } from './redact.js';
 import type { AuditEntry, AuditOutcome } from './store/audit.js';
+import { assertSyncWork, type SyncWork } from './store/store.js';
 
 declare module 'fastify' {
   interface FastifyReply {
@@ -11,9 +12,9 @@ declare module 'fastify' {
      * Runs a durable change and this request's audit record in one store transaction, using the
      * reply's current status (`202` records `accepted`). If the record cannot be written the change
      * is rolled back. Every route that changes state must make its change through this, starting
-     * long work with `context.operations.start` inside it.
+     * long work with `context.operations.start` inside it. The work must be synchronous.
      */
-    audited<T>(work: () => T): T;
+    audited<T>(work: SyncWork<T>): T;
   }
 }
 
@@ -25,14 +26,17 @@ function outcomeFor(status: number): AuditOutcome {
   return status < 400 ? 'succeeded' : 'failed';
 }
 
+/**
+ * The path can hold anything a client typed, a token included, so the fallback is the route
+ * pattern and a resolved target never keeps a token value.
+ */
 function targetOf(request: FastifyRequest): string {
-  const target = request.routeOptions.config.target;
-  const path = request.url.split('?', 1)[0] ?? request.url;
-  if (target === undefined) return path;
+  const { config, url: pattern = '' } = request.routeOptions;
+  if (config.target === undefined) return pattern;
   try {
-    return target(request);
+    return redactTokens(config.target(request));
   } catch {
-    return path;
+    return pattern;
   }
 }
 
@@ -62,14 +66,16 @@ function entryFor(context: ServerContext, request: FastifyRequest, status: numbe
 export function installAudit(v1: FastifyInstance, context: ServerContext): void {
   const recorded = new WeakSet<FastifyRequest>();
 
-  v1.decorateReply('audited', function audited<T>(this: FastifyReply, work: () => T): T {
+  v1.decorateReply('audited', function audited<T>(this: FastifyReply, work: SyncWork<T>): T {
     const request = this.request;
     if (recorded.has(request)) throw new Error('This request already has an audit record.');
-    const result = context.store.transaction(() => {
+    assertSyncWork(work);
+    const recordedWork = (): T => {
       const value = work();
       context.store.audit.append(entryFor(context, request, this.statusCode));
       return value;
-    });
+    };
+    const result = context.store.transaction(recordedWork as SyncWork<T>);
     recorded.add(request);
     return result;
   });
