@@ -68,6 +68,8 @@ export interface BuilderRecord {
   id: string;
   image: string;
   imageId: string;
+  /** The entrypoint of that image, which the container must keep. */
+  entrypoint: string[] | null;
 }
 /** Where BuildKit keeps its state and cache, in a volume of its own. */
 const BUILDKIT_STATE_DIR = '/var/lib/buildkit';
@@ -259,15 +261,29 @@ const isEmptyObject = (value: unknown): boolean =>
   value === null ||
   (typeof value === 'object' && Object.keys(value).length === 0);
 
+/** An entrypoint as Docker prints it in JSON: a list of strings or null. Undefined otherwise. */
+function parseEntrypoint(json: string): string[] | null | undefined {
+  try {
+    const value: unknown = JSON.parse(json);
+    if (value === null) return null;
+    if (Array.isArray(value) && value.every((part) => typeof part === 'string')) return value;
+  } catch {
+    // Not JSON.
+  }
+  return undefined;
+}
+
 /** No buildkitd flags, or only those buildx may store by default. */
 const hasDefaultFlags = (value: unknown): boolean =>
   isEmpty(value) || isDeepStrictEqual(value, DEFAULT_BUILDKITD_FLAGS);
 
-function conflict(container: string): BuildError {
+/** `differences` are fixed names of what was checked, never values Docker reported. */
+function conflict(container: string, differences: readonly string[] = []): BuildError {
+  const which = differences.length === 0 ? '' : ` (${differences.join(', ')})`;
   return new BuildError(
     'builder_conflict',
     `The BuildKit container ${container} is not the one this server created, or its configuration ` +
-      'changed. Remove it with docker container rm so the server can create it again.',
+      `changed${which}. Remove it with docker container rm so the server can create it again.`,
   );
 }
 
@@ -392,9 +408,9 @@ export class BuildxBuilder implements Builder {
     return ['image', 'pull', BUILDKIT_IMAGE];
   }
 
-  /** Arguments that print the immutable id of the local image `image`. */
+  /** Arguments that print the immutable id of the local image `image`, and its entrypoint. */
   imageArgs(image: string): string[] {
-    return ['image', 'inspect', '--format', '{{.Id}}', image];
+    return ['image', 'inspect', '--format', '{{.Id}} {{json .Config.Entrypoint}}', image];
   }
 
   /**
@@ -634,11 +650,13 @@ export class BuildxBuilder implements Builder {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
-    const [id = '', digest = '', imageId = '', ...rest] = text.trim().split('\n');
+    const [id = '', digest = '', imageId = '', command = '', ...rest] = text.trim().split('\n');
+    const entrypoint = parseEntrypoint(command);
     if (
       !CONTAINER_ID.test(id) ||
       !DIGEST.test(digest) ||
       !IMAGE_ID.test(imageId) ||
+      entrypoint === undefined ||
       rest.length > 0
     ) {
       throw new BuildError('build_failed', 'The record of the builder could not be read.');
@@ -647,7 +665,7 @@ export class BuildxBuilder implements Builder {
     // Removed, by the admin for example: a new one is created and recorded.
     if (listed === '') return undefined;
     if (listed !== id) throw conflict(this.containerName);
-    return { id, image: pinnedImage(digest), imageId };
+    return { id, image: pinnedImage(digest), imageId, entrypoint };
   }
 
   /**
@@ -665,14 +683,16 @@ export class BuildxBuilder implements Builder {
       throw new BuildError('build_failed', 'The BuildKit image could not be pulled.');
     }
     const image = pinnedImage(digest);
-    const imageId = (await this.#read(this.imageArgs(image), options)).trim();
-    if (!IMAGE_ID.test(imageId)) {
+    const described = (await this.#read(this.imageArgs(image), options)).trim();
+    const imageId = described.split(' ', 1)[0] ?? '';
+    const entrypoint = parseEntrypoint(described.slice(imageId.length + 1));
+    if (!IMAGE_ID.test(imageId) || entrypoint === undefined) {
       throw new BuildError('build_failed', 'The BuildKit image could not be checked.');
     }
     const created = await this.#run(this.createArgs(image), { ...options, keepResult: true });
     const id = created.stdout.trim();
     const ok = created.exitCode === 0 && CONTAINER_ID.test(id);
-    const record = { id, image, imageId };
+    const record = { id, image, imageId, entrypoint };
     // Recorded even when the deadline passed meanwhile, so the next build finds it.
     if (ok) await this.#record(record, digest);
     options.signal.throwIfAborted();
@@ -682,7 +702,8 @@ export class BuildxBuilder implements Builder {
 
   async #record(record: BuilderRecord, digest: string): Promise<void> {
     const temporary = `${this.recordFile}.${randomBytes(4).toString('hex')}.tmp`;
-    await writeFile(temporary, `${record.id}\n${digest}\n${record.imageId}\n`, { mode: 0o600 });
+    const lines = [record.id, digest, record.imageId, JSON.stringify(record.entrypoint)];
+    await writeFile(temporary, `${lines.join('\n')}\n`, { mode: 0o600 });
     await rename(temporary, this.recordFile);
   }
 
@@ -724,9 +745,9 @@ export class BuildxBuilder implements Builder {
     } catch {
       throw conflict(this.containerName);
     }
-    if (typeof info !== 'object' || info === null || !this.#isOurContainer(info, record)) {
-      throw conflict(this.containerName);
-    }
+    if (typeof info !== 'object' || info === null) throw conflict(this.containerName);
+    const differences = this.#differences(info, record);
+    if (differences.length > 0) throw conflict(this.containerName, differences);
     return info.State?.Running === true;
   }
 
@@ -775,17 +796,18 @@ export class BuildxBuilder implements Builder {
   }
 
   /**
-   * True when the container is the one this server created: its recorded id and name, this
+   * What differs from the container this server created, as fixed names: nothing when it has the
+   * recorded id and name, this
    * installation's labels, the recorded id of the BuildKit image it was created from by digest,
-   * its command, the limits, only the state volume as a mount, and no host namespace, device, bind
+   * that image's entrypoint and no other command, the limits, only the state volume as a mount, and no host namespace, device, bind
    * mount or added capability. The labels and the image reference alone prove nothing, since
    * anyone with Docker access can copy labels and tag another image: the recorded ids do.
    */
-  #isOurContainer(info: ContainerInfo, record: BuilderRecord): boolean {
+  #differences(info: ContainerInfo, record: BuilderRecord): string[] {
     const config = info.Config;
     const host = info.HostConfig;
-    if (typeof config !== 'object' || config === null) return false;
-    if (typeof host !== 'object' || host === null) return false;
+    if (typeof config !== 'object' || config === null) return ['configuration'];
+    if (typeof host !== 'object' || host === null) return ['configuration'];
     const labels = (
       typeof config.Labels === 'object' && config.Labels !== null ? config.Labels : {}
     ) as Record<string, unknown>;
@@ -794,32 +816,32 @@ export class BuildxBuilder implements Builder {
     const mount = (
       Array.isArray(mounts) && mounts.length === 1 ? mounts[0] : null
     ) as ContainerMount | null;
-    return (
-      info.Id === record.id &&
-      info.Image === record.imageId &&
-      info.Name === `/${this.containerName}` &&
-      labels[LABELS.instance] === this.#instanceId &&
-      labels[LABELS.builder] === this.name &&
-      config.Image === record.image &&
-      (isEmpty(config.Entrypoint) || isDeepStrictEqual(config.Entrypoint, ['buildkitd'])) &&
-      isEmpty(config.Cmd) &&
-      host.Memory === memory &&
-      host.MemorySwap === memory &&
-      host.CpuPeriod === CPU_PERIOD &&
-      host.CpuQuota === Math.round(this.#limits.cpus * CPU_PERIOD) &&
-      isEmpty(host.Binds) &&
-      isEmpty(host.CapAdd) &&
-      isEmpty(host.Devices) &&
-      isEmpty(host.VolumesFrom) &&
-      DEFAULT_NETWORK_MODES.has(host.NetworkMode as string) &&
-      (host.PidMode ?? '') === '' &&
-      DEFAULT_IPC_MODES.has((host.IpcMode ?? '') as string) &&
-      (host.UTSMode ?? '') === '' &&
-      typeof mount === 'object' &&
-      mount !== null &&
-      mount.Type === 'volume' &&
-      mount.Destination === BUILDKIT_STATE_DIR
-    );
+    const checks: Record<string, boolean> = {
+      id: info.Id === record.id,
+      name: info.Name === `/${this.containerName}`,
+      image: info.Image === record.imageId && config.Image === record.image,
+      labels: labels[LABELS.instance] === this.#instanceId && labels[LABELS.builder] === this.name,
+      command: isDeepStrictEqual(config.Entrypoint, record.entrypoint) && isEmpty(config.Cmd),
+      memory: host.Memory === memory && host.MemorySwap === memory,
+      cpus:
+        host.CpuPeriod === CPU_PERIOD &&
+        host.CpuQuota === Math.round(this.#limits.cpus * CPU_PERIOD),
+      capabilities: isEmpty(host.CapAdd),
+      devices: isEmpty(host.Devices),
+      namespaces:
+        DEFAULT_NETWORK_MODES.has(host.NetworkMode as string) &&
+        (host.PidMode ?? '') === '' &&
+        DEFAULT_IPC_MODES.has((host.IpcMode ?? '') as string) &&
+        (host.UTSMode ?? '') === '',
+      mounts:
+        isEmpty(host.Binds) &&
+        isEmpty(host.VolumesFrom) &&
+        typeof mount === 'object' &&
+        mount !== null &&
+        mount.Type === 'volume' &&
+        mount.Destination === BUILDKIT_STATE_DIR,
+    };
+    return Object.keys(checks).filter((name) => checks[name] !== true);
   }
 
   /** Standard output of a command that must succeed. Its output never reaches a build log. */

@@ -44,8 +44,10 @@ const ENDPOINT = `docker-container://${CONTAINER_ID}`;
 const DIGEST = `sha256:${'d'.repeat(64)}`;
 const PINNED = pinnedImage(DIGEST);
 const BUILDKIT_ID = `sha256:${'b'.repeat(64)}`;
+/** The entrypoint of that image, as in the image buildx uses by default. */
+const ENTRYPOINT = ['/usr/bin/buildkitd-entrypoint'];
 /** What the server records once it created its BuildKit container. */
-const RECORD = `${CONTAINER_ID}\n${DIGEST}\n${BUILDKIT_ID}\n`;
+const RECORD = `${CONTAINER_ID}\n${DIGEST}\n${BUILDKIT_ID}\n${JSON.stringify(ENTRYPOINT)}\n`;
 
 /** The BuildKit container the server creates, as `docker container inspect` shows it. */
 function containerOf(running: boolean, change: Record<string, unknown> = {}) {
@@ -57,7 +59,7 @@ function containerOf(running: boolean, change: Record<string, unknown> = {}) {
     State: { Running: running },
     Config: {
       Image: PINNED,
-      Entrypoint: ['buildkitd'],
+      Entrypoint: ENTRYPOINT,
       Cmd: null,
       Labels: { 'its-hosted.instance': INSTANCE_ID, 'its-hosted.builder': NAME },
       ...(config as object),
@@ -149,7 +151,7 @@ case "$1 $2" in
   } ;;
 'image inspect')
   [ "$5" = ${q(PINNED)} ] || exit 1
-  printf '%s\n' ${BUILDKIT_ID}
+  printf '%s\\n' ${q(`${BUILDKIT_ID} ${JSON.stringify(ENTRYPOINT)}`)}
   exit 0 ;;
 'container ls')
   if [ -f ${q(containerFile)} ]; then printf '%s\\n' ${CONTAINER_ID}; fi
@@ -356,7 +358,7 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       ls(`name=^/?${NAME}-buildkit$`),
       // The registry reports the digest of the tag; only that digest is used from then on.
       ['image', 'pull', BUILDKIT_IMAGE],
-      ['image', 'inspect', '--format', '{{.Id}}', PINNED],
+      ['image', 'inspect', '--format', '{{.Id}} {{json .Config.Entrypoint}}', PINNED],
       [
         'container',
         'create',

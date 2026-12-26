@@ -203,12 +203,16 @@ describe('docker buildx', () => {
         [LABELS.instance]: instanceId,
         [LABELS.builder]: builder.name,
       });
-      const [id, digest = '', imageId, ...rest] = readFileSync(builder.recordFile, 'utf8')
+      const [id, digest = '', imageId, entrypoint = '', ...rest] = readFileSync(
+        builder.recordFile,
+        'utf8',
+      )
         .trim()
         .split('\n');
       expect(id).toBe(buildkit.Id);
       expect(buildkit.Config.Image).toBe(pinnedImage(digest));
       expect(imageId).toBe(buildkit.Image);
+      expect(JSON.parse(entrypoint)).toEqual(buildkit.Config.Entrypoint);
       expect(rest).toEqual([]);
 
       const failed = await service.wait(api.id, signal);
@@ -245,7 +249,10 @@ describe('docker buildx', () => {
     async () => {
       // An image that is not BuildKit, with its entrypoint, given the BuildKit tag locally.
       const dir = tempDir();
-      writeFileSync(join(dir, 'Dockerfile'), 'FROM busybox:1.37\nENTRYPOINT ["buildkitd"]\n');
+      writeFileSync(
+        join(dir, 'Dockerfile'),
+        'FROM busybox:1.37\nENTRYPOINT ["/usr/bin/buildkitd-entrypoint"]\n',
+      );
       const built = spawnSync('docker', ['build', '--quiet', '--tag', BUILDKIT_IMAGE, dir], {
         encoding: 'utf8',
       });

@@ -91,7 +91,7 @@ Developers should not need Docker or a registry, and a build must not starve a m
   another image the tag and checks that the container runs the pulled digest). Creating the
   container therefore needs the registry; an engine without it cannot create the builder. The tag, and so the BuildKit
   version, is the one buildx uses by default. The repository pins no digest of its own: the digest is fixed when the
-  container is created and recorded, and only a new container, after the admin removed the old one, gets a newer one. The immutable id Docker prints, the digest and the image id are written to
+  container is created and recorded, and only a new container, after the admin removed the old one, gets a newer one. The immutable id Docker prints, the digest, the image id and the image's entrypoint (the container must keep it) are written to
   `<data>/builder/<name>.container` (folder `0700`, file `0600`, written to a temporary file and renamed). Labels can be copied by anyone with Docker
   access, so they never prove ownership on their own: only the recorded id does. Before every build and every prune the
   recorded id is looked up (`docker container ls --filter id=<id>`) and inspected by that id: its name, labels, image
