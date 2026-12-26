@@ -1,0 +1,346 @@
+import type Docker from 'dockerode';
+import { describe, expect, it } from 'vitest';
+import {
+  DockerContainerEngine,
+  generateInstanceId,
+  networkName,
+  ownLabels,
+  type DockerClient,
+} from '../../src/engine/index.js';
+import { expectEngineError } from './contract.js';
+
+interface StubObject {
+  id: string;
+  name: string;
+  labels: Record<string, string> | null;
+  running?: boolean;
+  /** For containers: the network named in the host config. For networks: attached running containers. */
+  network?: string;
+  containers?: string[];
+}
+
+class HttpError extends Error {
+  constructor(readonly statusCode: number) {
+    super(`(HTTP code ${statusCode}) docker says something with a SECRET_VALUE`);
+  }
+}
+
+/**
+ * A Docker client that keeps objects in maps and records every call that changes something. Listings ignore filters,
+ * like a daemon that does not understand them, so the engine's own label check is what the tests see.
+ */
+class StubDocker implements DockerClient {
+  readonly containers: StubObject[] = [];
+  readonly networks: StubObject[] = [];
+  readonly volumes: StubObject[] = [];
+  readonly images: StubObject[] = [];
+  readonly changes: string[] = [];
+  readonly listOptions: unknown[] = [];
+  failWith: unknown = null;
+
+  private find(list: StubObject[], idOrName: string): StubObject {
+    if (this.failWith) throw this.failWith;
+    const found = list.find((o) => o.id === idOrName || o.name === idOrName);
+    if (!found) throw new HttpError(404);
+    return found;
+  }
+
+  async createContainer(options: Docker.ContainerCreateOptions) {
+    this.changes.push(`create container ${options.name}`);
+    const id = `c${this.containers.length}`;
+    this.containers.push({
+      id,
+      name: options.name ?? id,
+      labels: options.Labels ?? {},
+      network: options.HostConfig?.NetworkMode ?? 'default',
+    });
+    return { id };
+  }
+
+  getContainer(idOrName: string) {
+    return {
+      inspect: async () => {
+        const c = this.find(this.containers, idOrName);
+        return {
+          Id: c.id,
+          Name: `/${c.name}`,
+          State: { Status: c.running ? 'running' : 'created', Running: !!c.running },
+          Config: { Labels: c.labels, Image: 'img' },
+          HostConfig: {},
+        } as unknown as Docker.ContainerInspectInfo;
+      },
+      start: async () => void this.changes.push(`start ${idOrName}`),
+      stop: async () => void this.changes.push(`stop ${idOrName}`),
+      remove: async () => void this.changes.push(`remove container ${idOrName}`),
+    };
+  }
+
+  async listContainers(options?: Docker.ContainerListOptions) {
+    this.listOptions.push(options);
+    return this.containers.map(
+      (c) =>
+        ({
+          Id: c.id,
+          Names: [`/${c.name}`],
+          Image: 'img',
+          State: 'running',
+          Labels: c.labels ?? {},
+          HostConfig: { NetworkMode: c.network ?? 'default' },
+        }) as unknown as Docker.ContainerInfo,
+    );
+  }
+
+  async createNetwork(options: Docker.NetworkCreateOptions) {
+    this.changes.push(`create network ${options.Name}`);
+    const id = `n${this.networks.length}`;
+    this.networks.push({ id, name: options.Name, labels: options.Labels ?? {} });
+    return { id };
+  }
+
+  getNetwork(idOrName: string) {
+    return {
+      inspect: async () => {
+        const n = this.find(this.networks, idOrName);
+        const containers = Object.fromEntries((n.containers ?? []).map((c) => [c, {}]));
+        return {
+          Id: n.id,
+          Name: n.name,
+          Labels: n.labels,
+          Containers: containers,
+        } as unknown as Docker.NetworkInspectInfo;
+      },
+      remove: async () => void this.changes.push(`remove network ${idOrName}`),
+    };
+  }
+
+  async listNetworks(options?: Docker.NetworkListOptions) {
+    this.listOptions.push(options);
+    return this.networks.map(
+      (n) => ({ Id: n.id, Name: n.name, Labels: n.labels }) as unknown as Docker.NetworkInspectInfo,
+    );
+  }
+
+  getVolume(name: string) {
+    return {
+      inspect: async () => {
+        const v = this.find(this.volumes, name);
+        return { Name: v.name, Labels: v.labels } as unknown as Docker.VolumeInspectInfo;
+      },
+      remove: async () => void this.changes.push(`remove volume ${name}`),
+    };
+  }
+
+  async listVolumes(options?: Docker.VolumeListOptions) {
+    this.listOptions.push(options);
+    return {
+      Volumes: this.volumes.map(
+        (v) => ({ Name: v.name, Labels: v.labels }) as unknown as Docker.VolumeInspectInfo,
+      ),
+    };
+  }
+
+  getImage(name: string) {
+    return {
+      inspect: async () => {
+        const i = this.find(this.images, name);
+        return { Id: i.id, Config: { Labels: i.labels } } as unknown as Docker.ImageInspectInfo;
+      },
+      remove: async () => void this.changes.push(`remove image ${name}`),
+    };
+  }
+
+  async listImages(options?: Docker.ListImagesOptions) {
+    this.listOptions.push(options);
+    return this.images.map(
+      (i) => ({ Id: i.id, RepoTags: [i.name], Labels: i.labels }) as unknown as Docker.ImageInfo,
+    );
+  }
+}
+
+function setup() {
+  const client = new StubDocker();
+  const instanceId = generateInstanceId();
+  const engine = new DockerContainerEngine({ instanceId, client });
+  const other = generateInstanceId();
+  return { client, engine, instanceId, other };
+}
+
+const spec = { app: 'shop', release: 'r1', service: 'web', image: 'shop-web:1' };
+
+describe('DockerContainerEngine ownership', () => {
+  it('refuses every change to a container without the label and sends no change', async () => {
+    const { client, engine } = setup();
+    client.containers.push({ id: 'foreign', name: 'db', labels: null, running: true });
+
+    await expectEngineError(engine.removeContainer('foreign', { force: true }), 'not_owned');
+    await expectEngineError(engine.removeContainer('db'), 'not_owned');
+    await expectEngineError(engine.stopContainer('foreign'), 'not_owned');
+    await expectEngineError(engine.startContainer('foreign'), 'not_owned');
+    await expectEngineError(engine.inspectContainer('foreign'), 'not_owned');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('treats objects of another installation as foreign', async () => {
+    const { client, engine, other } = setup();
+    const labels = ownLabels(other, { app: 'shop', release: 'r1', service: 'web' });
+    client.containers.push({ id: 'c', name: 'c', labels, running: false });
+    client.networks.push({ id: 'n', name: networkName(other, 'shop', 'r1'), labels });
+    client.volumes.push({ id: 'v', name: 'v', labels });
+    client.images.push({ id: 'sha256:i', name: 'shop-web:1', labels });
+
+    await expectEngineError(engine.removeContainer('c'), 'not_owned');
+    await expectEngineError(engine.removeNetwork('n'), 'not_owned');
+    await expectEngineError(engine.removeVolume('v'), 'not_owned');
+    await expectEngineError(engine.removeImage('shop-web:1'), 'not_owned');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('refuses foreign networks, volumes and images', async () => {
+    const { client, engine } = setup();
+    client.networks.push({ id: 'n', name: 'bridge', labels: {} });
+    client.volumes.push({ id: 'v', name: 'data', labels: null });
+    client.images.push({ id: 'sha256:i', name: 'postgres:17', labels: {} });
+
+    await expectEngineError(engine.removeNetwork('bridge'), 'not_owned');
+    await expectEngineError(engine.removeVolume('data'), 'not_owned');
+    await expectEngineError(engine.removeImage('postgres:17'), 'not_owned');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('refuses to create a service on a release network it does not own', async () => {
+    const { client, engine, instanceId } = setup();
+    client.networks.push({ id: 'n', name: networkName(instanceId, 'shop', 'r1'), labels: {} });
+
+    await expectEngineError(engine.createService(spec), 'not_owned');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('acts on the inspected id, not on the name it was given', async () => {
+    const { client, engine, instanceId } = setup();
+    const labels = ownLabels(instanceId, { app: 'shop', release: 'r1', service: 'web' });
+    client.containers.push({ id: 'abc123', name: 'web', labels, running: true });
+    client.volumes.push({ id: 'v', name: 'data', labels });
+
+    await engine.stopContainer('web');
+    await engine.removeContainer('web', { force: true });
+    await engine.removeVolume('data');
+    expect(client.changes).toEqual([
+      'stop abc123',
+      'remove container abc123',
+      'remove volume data',
+    ]);
+  });
+
+  it('drops foreign objects from listings even when Docker ignores the label filter', async () => {
+    const { client, engine, instanceId, other } = setup();
+    const mine = ownLabels(instanceId, { app: 'shop', release: 'r1', service: 'web' });
+    client.containers.push(
+      { id: 'mine', name: 'mine', labels: mine },
+      { id: 'foreign', name: 'foreign', labels: null },
+      { id: 'other', name: 'other', labels: ownLabels(other, { app: 'shop' }) },
+    );
+    client.networks.push(
+      { id: 'n1', name: 'mine', labels: mine },
+      { id: 'n2', name: 'bridge', labels: {} },
+    );
+    client.volumes.push(
+      { id: 'v1', name: 'mine', labels: mine },
+      { id: 'v2', name: 'x', labels: null },
+    );
+    client.images.push(
+      { id: 'i1', name: 'mine:1', labels: mine },
+      { id: 'i2', name: 'busybox:1', labels: {} },
+    );
+
+    expect((await engine.listContainers()).map((c) => c.id)).toEqual(['mine']);
+    expect((await engine.listNetworks()).map((n) => n.id)).toEqual(['n1']);
+    expect((await engine.listVolumes()).map((v) => v.name)).toEqual(['mine']);
+    expect((await engine.listImages()).map((i) => i.id)).toEqual(['i1']);
+    for (const options of client.listOptions) {
+      expect(options).toMatchObject({
+        filters: { label: expect.arrayContaining([`its-hosted.instance=${instanceId}`]) },
+      });
+    }
+  });
+});
+
+describe('DockerContainerEngine requests', () => {
+  it('creates the release network with the ownership labels', async () => {
+    const { client, engine, instanceId } = setup();
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+
+    expect(network.name).toBe(networkName(instanceId, 'shop', 'r1'));
+    expect(client.networks[0]?.labels).toEqual(
+      ownLabels(instanceId, { app: 'shop', release: 'r1' }),
+    );
+    await expectEngineError(engine.createNetwork({ app: 'shop', release: 'r1' }), 'conflict');
+  });
+
+  it('sends the policy definition and nothing when the policy refuses', async () => {
+    const { client, engine } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    client.changes.length = 0;
+
+    await expectEngineError(
+      engine.createService({ ...spec, resources: { memoryMiB: 100_000 } }),
+      'limit_exceeded',
+    );
+    expect(client.changes).toEqual([]);
+
+    const created = await engine.createService(spec);
+    expect(created).toMatchObject({ app: 'shop', service: 'web', state: 'created' });
+    expect(client.changes).toEqual([`create container ${created.name}`]);
+  });
+
+  it('refuses to remove a running container without force, or a network with containers', async () => {
+    const { client, engine, instanceId } = setup();
+    const labels = ownLabels(instanceId, { app: 'shop', release: 'r1', service: 'web' });
+    client.containers.push({ id: 'c', name: 'c', labels, running: true });
+    client.networks.push({ id: 'n', name: 'n', labels, containers: ['c'] });
+
+    client.containers.push({ id: 'd', name: 'd', labels, running: false, network: 'm' });
+    client.networks.push({ id: 'm', name: 'm', labels });
+
+    await expectEngineError(engine.removeContainer('c'), 'conflict');
+    await expectEngineError(engine.removeNetwork('n'), 'conflict');
+    await expectEngineError(engine.removeNetwork('m'), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+});
+
+describe('DockerContainerEngine errors', () => {
+  it('reports unknown objects as not_found', async () => {
+    const { engine } = setup();
+    const error = await expectEngineError(engine.removeContainer('missing'), 'not_found');
+    expect(error.message).toBe('Container missing does not exist.');
+  });
+
+  it('keeps Docker error text out of engine errors', async () => {
+    const { client, engine } = setup();
+    client.failWith = new HttpError(500);
+    const error = await expectEngineError(engine.removeVolume('v'), 'engine_failed');
+    expect(error.message).not.toContain('SECRET_VALUE');
+  });
+
+  it('reports an unreachable daemon as engine_failed', async () => {
+    const { client, engine } = setup();
+    client.failWith = Object.assign(new Error('connect ENOENT /var/run/docker.sock'), {
+      code: 'ENOENT',
+    });
+    const error = await expectEngineError(engine.stopContainer('c'), 'engine_failed');
+    expect(error.message).toMatch(/not reachable/);
+  });
+
+  it('treats an already started or stopped container as done', async () => {
+    const { client, engine, instanceId } = setup();
+    client.containers.push({ id: 'c', name: 'c', labels: ownLabels(instanceId) });
+    const container = client.getContainer('c');
+    client.getContainer = () => ({
+      ...container,
+      stop: async () => {
+        throw new HttpError(304);
+      },
+    });
+    await expect(engine.stopContainer('c')).resolves.toBeUndefined();
+  });
+});

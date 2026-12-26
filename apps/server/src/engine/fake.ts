@@ -1,0 +1,336 @@
+import { randomBytes } from 'node:crypto';
+import {
+  DEFAULT_STOP_TIMEOUT_SECONDS,
+  type ContainerDetails,
+  type ContainerEngine,
+  type ContainerState,
+  type ContainerSummary,
+  type ImageSummary,
+  type NetworkScope,
+  type NetworkSummary,
+  type RemoveOptions,
+  type StopOptions,
+  type VolumeSummary,
+} from './engine.js';
+import { EngineError, notOwned } from './errors.js';
+import {
+  LABELS,
+  assertValidInstanceId,
+  isOwned,
+  labelOrNull,
+  matchesFilter,
+  ownLabels,
+  type LabelFilter,
+} from './labels.js';
+import {
+  ContainerPolicy,
+  networkName,
+  type ContainerDefinition,
+  type PolicyOptions,
+} from './policy.js';
+import { checkStopTimeout, parseNetworkScope } from './spec.js';
+
+interface FakeObject {
+  id: string;
+  name: string;
+  labels: Record<string, string>;
+}
+
+interface FakeContainer extends FakeObject {
+  image: string;
+  network: string | null;
+  state: ContainerState;
+  exitCode: number | null;
+  definition: ContainerDefinition | null;
+}
+
+interface FakeImage extends FakeObject {
+  tags: string[];
+}
+
+function newId(): string {
+  return randomBytes(32).toString('hex');
+}
+
+export interface HostObjectInput {
+  name?: string;
+  labels?: Record<string, string>;
+}
+
+/**
+ * An in-memory Docker host. Several fake engines (installations) can share one host, and tests can add objects that
+ * no installation owns, as a real host would have.
+ */
+export class FakeDockerHost {
+  readonly containers = new Map<string, FakeContainer>();
+  readonly networks = new Map<string, FakeObject>();
+  readonly volumes = new Map<string, FakeObject>();
+  readonly images = new Map<string, FakeImage>();
+
+  /** Adds a container created outside the engine, for example by another program on the host. */
+  addContainer(
+    input: HostObjectInput & { image?: string; state?: ContainerState; network?: string } = {},
+  ): string {
+    const id = newId();
+    this.containers.set(id, {
+      id,
+      name: input.name ?? `host-container-${id.slice(0, 8)}`,
+      labels: { ...input.labels },
+      image: input.image ?? 'busybox:latest',
+      network: input.network ?? null,
+      state: input.state ?? 'running',
+      exitCode: null,
+      definition: null,
+    });
+    return id;
+  }
+
+  addNetwork(input: HostObjectInput = {}): string {
+    const id = newId();
+    this.networks.set(id, {
+      id,
+      name: input.name ?? `host-network-${id.slice(0, 8)}`,
+      labels: { ...input.labels },
+    });
+    return id;
+  }
+
+  addVolume(input: HostObjectInput = {}): string {
+    const name = input.name ?? `host-volume-${newId().slice(0, 8)}`;
+    this.volumes.set(name, { id: name, name, labels: { ...input.labels } });
+    return name;
+  }
+
+  addImage(input: { tags?: string[]; labels?: Record<string, string> } = {}): string {
+    const id = `sha256:${newId()}`;
+    this.images.set(id, {
+      id,
+      name: id,
+      tags: [...(input.tags ?? [])],
+      labels: { ...input.labels },
+    });
+    return id;
+  }
+
+  hasContainer(idOrName: string): boolean {
+    return findIn(this.containers, idOrName) !== undefined;
+  }
+
+  hasNetwork(idOrName: string): boolean {
+    return findIn(this.networks, idOrName) !== undefined;
+  }
+
+  hasVolume(name: string): boolean {
+    return this.volumes.has(name);
+  }
+
+  hasImage(idOrTag: string): boolean {
+    return findImage(this.images, idOrTag) !== undefined;
+  }
+
+  /** The definition the policy produced for a container, for assertions in tests. */
+  definitionOf(idOrName: string): ContainerDefinition | null {
+    return findIn(this.containers, idOrName)?.definition ?? null;
+  }
+}
+
+function findIn<T extends FakeObject>(map: Map<string, T>, idOrName: string): T | undefined {
+  const byId = map.get(idOrName);
+  if (byId) return byId;
+  for (const value of map.values()) {
+    if (value.name === idOrName) return value;
+  }
+  return undefined;
+}
+
+function findImage(map: Map<string, FakeImage>, idOrTag: string): FakeImage | undefined {
+  const byId = map.get(idOrTag) ?? map.get(`sha256:${idOrTag}`);
+  if (byId) return byId;
+  for (const value of map.values()) {
+    if (value.tags.includes(idOrTag)) return value;
+  }
+  return undefined;
+}
+
+export interface FakeEngineOptions extends PolicyOptions {
+  instanceId: string;
+  host?: FakeDockerHost;
+}
+
+/** A `ContainerEngine` that keeps state in memory and applies the same policy and ownership rules as Docker. */
+export class FakeContainerEngine implements ContainerEngine {
+  readonly instanceId: string;
+  readonly host: FakeDockerHost;
+  readonly policy: ContainerPolicy;
+
+  constructor(options: FakeEngineOptions) {
+    assertValidInstanceId(options.instanceId);
+    this.instanceId = options.instanceId;
+    this.host = options.host ?? new FakeDockerHost();
+    this.policy = new ContainerPolicy(options.instanceId, options);
+  }
+
+  async createNetwork(scope: NetworkScope): Promise<NetworkSummary> {
+    const { app, release } = parseNetworkScope(scope);
+    const name = networkName(this.instanceId, app, release);
+    if (findIn(this.host.networks, name)) {
+      throw new EngineError('conflict', `Network ${name} already exists.`);
+    }
+    const id = newId();
+    const network = { id, name, labels: ownLabels(this.instanceId, { app, release }) };
+    this.host.networks.set(id, network);
+    return toNetworkSummary(network);
+  }
+
+  async listNetworks(filter?: LabelFilter): Promise<NetworkSummary[]> {
+    return [...this.host.networks.values()]
+      .filter((network) => matchesFilter(network.labels, this.instanceId, filter))
+      .map(toNetworkSummary);
+  }
+
+  async removeNetwork(idOrName: string): Promise<void> {
+    const network = this.owned(this.host.networks, idOrName, 'Network');
+    const inUse = [...this.host.containers.values()].some(
+      (container) => container.network === network.name,
+    );
+    if (inUse) {
+      throw new EngineError('conflict', `Network ${network.name} still has containers attached.`);
+    }
+    this.host.networks.delete(network.id);
+  }
+
+  async createService(input: Parameters<ContainerEngine['createService']>[0]) {
+    const definition = this.policy.build(input);
+    const network = this.owned(this.host.networks, definition.HostConfig.NetworkMode, 'Network');
+    if (findIn(this.host.containers, definition.name)) {
+      throw new EngineError('conflict', `Container ${definition.name} already exists.`);
+    }
+    const id = newId();
+    const container: FakeContainer = {
+      id,
+      name: definition.name,
+      labels: { ...definition.Labels },
+      image: definition.Image,
+      network: network.name,
+      state: 'created',
+      exitCode: null,
+      definition: structuredClone(definition),
+    };
+    this.host.containers.set(id, container);
+    return toContainerSummary(container);
+  }
+
+  async inspectContainer(idOrName: string): Promise<ContainerDetails> {
+    const container = this.owned(this.host.containers, idOrName, 'Container');
+    const host = container.definition?.HostConfig;
+    return {
+      ...toContainerSummary(container),
+      resources: {
+        memoryMiB: (host?.Memory ?? 0) / (1024 * 1024),
+        cpus: (host?.NanoCpus ?? 0) / 1_000_000_000,
+        pids: host?.PidsLimit ?? 0,
+      },
+      exitCode: container.exitCode,
+      oomKilled: false,
+    };
+  }
+
+  async listContainers(filter?: LabelFilter): Promise<ContainerSummary[]> {
+    return [...this.host.containers.values()]
+      .filter((container) => matchesFilter(container.labels, this.instanceId, filter))
+      .map(toContainerSummary);
+  }
+
+  async startContainer(idOrName: string): Promise<void> {
+    const container = this.owned(this.host.containers, idOrName, 'Container');
+    container.state = 'running';
+    container.exitCode = null;
+  }
+
+  async stopContainer(idOrName: string, options: StopOptions = {}): Promise<void> {
+    checkStopTimeout(options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS);
+    const container = this.owned(this.host.containers, idOrName, 'Container');
+    if (container.state === 'running' || container.state === 'restarting') {
+      container.state = 'exited';
+      container.exitCode = 0;
+    }
+  }
+
+  async removeContainer(idOrName: string, options: RemoveOptions = {}): Promise<void> {
+    const container = this.owned(this.host.containers, idOrName, 'Container');
+    if (container.state === 'running' && !options.force) {
+      throw new EngineError(
+        'conflict',
+        `Container ${container.name} is running.`,
+        'Stop it first or remove it with force.',
+      );
+    }
+    this.host.containers.delete(container.id);
+  }
+
+  async listVolumes(filter?: LabelFilter): Promise<VolumeSummary[]> {
+    return [...this.host.volumes.values()]
+      .filter((volume) => matchesFilter(volume.labels, this.instanceId, filter))
+      .map((volume) => ({ name: volume.name, app: volume.labels[LABELS.app] ?? null }));
+  }
+
+  async removeVolume(name: string): Promise<void> {
+    const volume = this.owned(this.host.volumes, name, 'Volume');
+    this.host.volumes.delete(volume.id);
+  }
+
+  async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {
+    return [...this.host.images.values()]
+      .filter((image) => matchesFilter(image.labels, this.instanceId, filter))
+      .map(toImageSummary);
+  }
+
+  async removeImage(idOrName: string): Promise<void> {
+    const image = findImage(this.host.images, idOrName);
+    if (!image) throw new EngineError('not_found', `Image ${idOrName} does not exist.`);
+    if (!isOwned(image.labels, this.instanceId)) throw notOwned('Image', idOrName);
+    const inUse = [...this.host.containers.values()].some(
+      (container) => container.image === image.id || image.tags.includes(container.image),
+    );
+    if (inUse) throw new EngineError('conflict', `Image ${idOrName} is used by a container.`);
+    this.host.images.delete(image.id);
+  }
+
+  private owned<T extends FakeObject>(map: Map<string, T>, idOrName: string, kind: string): T {
+    const object = findIn(map, idOrName);
+    if (!object) throw new EngineError('not_found', `${kind} ${idOrName} does not exist.`);
+    if (!isOwned(object.labels, this.instanceId)) throw notOwned(kind, idOrName);
+    return object;
+  }
+}
+
+function toNetworkSummary(network: FakeObject): NetworkSummary {
+  return {
+    id: network.id,
+    name: network.name,
+    app: network.labels[LABELS.app] ?? '',
+    release: network.labels[LABELS.release] ?? '',
+  };
+}
+
+function toContainerSummary(container: FakeContainer): ContainerSummary {
+  return {
+    id: container.id,
+    name: container.name,
+    app: container.labels[LABELS.app] ?? '',
+    release: container.labels[LABELS.release] ?? '',
+    service: container.labels[LABELS.service] ?? '',
+    image: container.image,
+    state: container.state,
+  };
+}
+
+function toImageSummary(image: FakeImage): ImageSummary {
+  return {
+    id: image.id,
+    tags: [...image.tags],
+    app: labelOrNull(image.labels, LABELS.app),
+    service: labelOrNull(image.labels, LABELS.service),
+    release: labelOrNull(image.labels, LABELS.release),
+  };
+}

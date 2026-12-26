@@ -1,0 +1,315 @@
+import { EngineError } from './errors.js';
+import { LABELS, assertValidInstanceId, isOwned, ownLabels } from './labels.js';
+import {
+  DEFAULT_MAXIMUMS,
+  DEFAULT_RESOURCES,
+  MIN_CPUS,
+  MIN_MEMORY_MIB,
+  MIN_PIDS,
+  parseServiceSpec,
+  type ResourceLimits,
+  type ServiceResources,
+} from './spec.js';
+
+/** Capabilities kept after dropping all others. Common images need them to start. */
+export const ALLOWED_CAPABILITIES = Object.freeze([
+  'CHOWN',
+  'DAC_OVERRIDE',
+  'FOWNER',
+  'SETGID',
+  'SETUID',
+  'NET_BIND_SERVICE',
+] as const);
+
+export const NO_NEW_PRIVILEGES = 'no-new-privileges:true';
+
+export const LOG_DRIVER = 'local';
+export const LOG_MAX_SIZE = '10m';
+export const LOG_MAX_FILES = '3';
+
+const MIB = 1024 * 1024;
+const NANO = 1_000_000_000;
+
+/** The only container definition shape the engine sends to Docker. Field names follow the Docker Engine API. */
+export interface ContainerDefinition {
+  name: string;
+  Image: string;
+  Cmd?: string[];
+  Env: string[];
+  Labels: Record<string, string>;
+  ExposedPorts?: Record<string, Record<string, never>>;
+  HostConfig: {
+    Memory: number;
+    MemorySwap: number;
+    NanoCpus: number;
+    PidsLimit: number;
+    Privileged: false;
+    PublishAllPorts: false;
+    PortBindings: Record<string, never>;
+    IpcMode: 'private';
+    CapDrop: ['ALL'];
+    CapAdd: string[];
+    SecurityOpt: [typeof NO_NEW_PRIVILEGES];
+    NetworkMode: string;
+    LogConfig: { Type: typeof LOG_DRIVER; Config: { 'max-size': string; 'max-file': string } };
+    RestartPolicy: { Name: 'on-failure'; MaximumRetryCount: number };
+  };
+  NetworkingConfig: {
+    EndpointsConfig: Record<string, { Aliases: string[] }>;
+  };
+}
+
+export function networkName(instanceId: string, app: string, release: string): string {
+  return `its-hosted-${instanceId}-${app}-${release}`;
+}
+
+export function containerName(
+  instanceId: string,
+  app: string,
+  release: string,
+  service: string,
+): string {
+  return `its-hosted-${instanceId}-${app}-${release}-${service}`;
+}
+
+export interface PolicyOptions {
+  /** Limits applied when a service does not ask for its own. */
+  defaults?: Partial<ResourceLimits>;
+  /** The most a single service may ask for. */
+  maximums?: Partial<ResourceLimits>;
+}
+
+/** Turns service descriptions into safe container definitions for one installation. */
+export class ContainerPolicy {
+  readonly defaults: Readonly<ResourceLimits>;
+  readonly maximums: Readonly<ResourceLimits>;
+
+  constructor(
+    readonly instanceId: string,
+    options: PolicyOptions = {},
+  ) {
+    assertValidInstanceId(instanceId);
+    this.maximums = Object.freeze({ ...DEFAULT_MAXIMUMS, ...options.maximums });
+    this.defaults = Object.freeze({ ...DEFAULT_RESOURCES, ...options.defaults });
+    checkLimits('maximums', this.maximums);
+    checkLimits('defaults', this.defaults);
+    for (const key of RESOURCE_KEYS) {
+      if (this.defaults[key] > this.maximums[key]) {
+        throw new RangeError(`The default ${key} must not exceed the maximum.`);
+      }
+    }
+  }
+
+  /** Applies defaults and refuses requests above the server maximum with `limit_exceeded`. */
+  resolveResources(service: string, requested: ServiceResources = {}): ResourceLimits {
+    const resolved: ResourceLimits = {
+      memoryMiB: requested.memoryMiB ?? this.defaults.memoryMiB,
+      cpus: requested.cpus ?? this.defaults.cpus,
+      pids: requested.pids ?? this.defaults.pids,
+    };
+    for (const key of RESOURCE_KEYS) {
+      if (resolved[key] > this.maximums[key]) {
+        const { label, unit } = RESOURCE_TEXT[key];
+        throw new EngineError(
+          'limit_exceeded',
+          `Service ${service} asks for ${resolved[key]}${unit} of ${label}; this server allows at most ${this.maximums[key]}${unit} per service.`,
+          `Lower resources.${key} to ${this.maximums[key]} or less.`,
+        );
+      }
+    }
+    return resolved;
+  }
+
+  /** Validates an untrusted service description and returns the container definition for it. */
+  build(input: unknown): ContainerDefinition {
+    const spec = parseServiceSpec(input);
+    const resources = this.resolveResources(spec.service, spec.resources);
+    const network = networkName(this.instanceId, spec.app, spec.release);
+    const memory = resources.memoryMiB * MIB;
+
+    const definition: ContainerDefinition = {
+      name: containerName(this.instanceId, spec.app, spec.release, spec.service),
+      Image: spec.image,
+      Env: Object.entries(spec.env ?? {}).map(([key, value]) => `${key}=${value}`),
+      Labels: ownLabels(this.instanceId, spec),
+      HostConfig: {
+        Memory: memory,
+        MemorySwap: memory,
+        NanoCpus: Math.round(resources.cpus * NANO),
+        PidsLimit: resources.pids,
+        Privileged: false,
+        PublishAllPorts: false,
+        PortBindings: {},
+        IpcMode: 'private',
+        CapDrop: ['ALL'],
+        CapAdd: [...ALLOWED_CAPABILITIES],
+        SecurityOpt: [NO_NEW_PRIVILEGES],
+        NetworkMode: network,
+        LogConfig: {
+          Type: LOG_DRIVER,
+          Config: { 'max-size': LOG_MAX_SIZE, 'max-file': LOG_MAX_FILES },
+        },
+        RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 5 },
+      },
+      NetworkingConfig: {
+        EndpointsConfig: { [network]: { Aliases: [spec.service] } },
+      },
+    };
+    if (spec.command) definition.Cmd = [...spec.command];
+    if (spec.port !== undefined) definition.ExposedPorts = { [`${spec.port}/tcp`]: {} };
+
+    assertSafeDefinition(definition, this.instanceId, this.maximums);
+    return definition;
+  }
+}
+
+const RESOURCE_KEYS = ['memoryMiB', 'cpus', 'pids'] as const;
+
+const RESOURCE_TEXT: Record<keyof ResourceLimits, { label: string; unit: string }> = {
+  memoryMiB: { label: 'memory', unit: ' MiB' },
+  cpus: { label: 'CPU', unit: ' CPU' },
+  pids: { label: 'processes', unit: ' PIDs' },
+};
+
+const RESOURCE_MINIMUMS: ResourceLimits = {
+  memoryMiB: MIN_MEMORY_MIB,
+  cpus: MIN_CPUS,
+  pids: MIN_PIDS,
+};
+
+function checkLimits(kind: string, limits: ResourceLimits): void {
+  for (const key of RESOURCE_KEYS) {
+    const value = limits[key];
+    if (!Number.isFinite(value) || value < RESOURCE_MINIMUMS[key]) {
+      throw new RangeError(`The ${kind} ${key} must be at least ${RESOURCE_MINIMUMS[key]}.`);
+    }
+  }
+}
+
+const ALLOWED_TOP_LEVEL = new Set([
+  'name',
+  'Image',
+  'Cmd',
+  'Env',
+  'Labels',
+  'ExposedPorts',
+  'HostConfig',
+  'NetworkingConfig',
+]);
+
+const ALLOWED_HOST_CONFIG = new Set([
+  'Memory',
+  'MemorySwap',
+  'NanoCpus',
+  'PidsLimit',
+  'Privileged',
+  'PublishAllPorts',
+  'PortBindings',
+  'IpcMode',
+  'CapDrop',
+  'CapAdd',
+  'SecurityOpt',
+  'NetworkMode',
+  'LogConfig',
+  'RestartPolicy',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function unsafe(reason: string): never {
+  throw new EngineError('unsafe_definition', `Refused an unsafe container definition: ${reason}.`);
+}
+
+/**
+ * Last check before a definition reaches Docker. It accepts only the options the policy produces and refuses
+ * anything else, so a bug elsewhere cannot add privileged mode, host namespaces, mounts, devices or ports.
+ */
+export function assertSafeDefinition(
+  definition: unknown,
+  instanceId: string,
+  maximums: Readonly<ResourceLimits> = DEFAULT_MAXIMUMS,
+): void {
+  if (!isRecord(definition)) unsafe('not an object');
+  for (const key of Object.keys(definition)) {
+    if (!ALLOWED_TOP_LEVEL.has(key)) unsafe(`option ${key} is not allowed`);
+  }
+  const labels = definition['Labels'];
+  if (!isRecord(labels) || !isOwned(labels as Record<string, string>, instanceId)) {
+    unsafe('it does not carry this installation label');
+  }
+  const app = labels[LABELS.app];
+  const release = labels[LABELS.release];
+  const service = labels[LABELS.service];
+  if (typeof app !== 'string' || typeof release !== 'string' || typeof service !== 'string') {
+    unsafe('app, release and service labels are required');
+  }
+
+  const host = definition['HostConfig'];
+  if (!isRecord(host)) unsafe('HostConfig is missing');
+  for (const key of Object.keys(host)) {
+    if (!ALLOWED_HOST_CONFIG.has(key)) unsafe(`HostConfig.${key} is not allowed`);
+  }
+  if (host['Privileged'] !== false) unsafe('privileged mode');
+  if (host['PublishAllPorts'] !== false) unsafe('published ports');
+  if (!isRecord(host['PortBindings']) || Object.keys(host['PortBindings']).length > 0) {
+    unsafe('published ports');
+  }
+  if (host['IpcMode'] !== 'private') unsafe('the IPC namespace must be private');
+
+  const network = networkName(instanceId, app, release);
+  if (host['NetworkMode'] !== network) unsafe('the container must join its release network only');
+  const networking = definition['NetworkingConfig'];
+  const endpoints = isRecord(networking) ? networking['EndpointsConfig'] : undefined;
+  if (!isRecord(endpoints)) unsafe('the release network endpoint is missing');
+  const endpointNames = Object.keys(endpoints);
+  if (endpointNames.length !== 1 || endpointNames[0] !== network) {
+    unsafe('the container must join its release network only');
+  }
+
+  const capDrop = host['CapDrop'];
+  if (!Array.isArray(capDrop) || !capDrop.includes('ALL'))
+    unsafe('all capabilities must be dropped');
+  const capAdd = host['CapAdd'];
+  if (!Array.isArray(capAdd)) unsafe('CapAdd must be a list');
+  for (const capability of capAdd) {
+    if (!(ALLOWED_CAPABILITIES as readonly unknown[]).includes(capability)) {
+      unsafe(`capability ${String(capability)} is not allowed`);
+    }
+  }
+  const securityOpt = host['SecurityOpt'];
+  if (
+    !Array.isArray(securityOpt) ||
+    securityOpt.length !== 1 ||
+    securityOpt[0] !== NO_NEW_PRIVILEGES
+  ) {
+    unsafe('security options must be exactly no-new-privileges');
+  }
+
+  const memory = host['Memory'];
+  const nanoCpus = host['NanoCpus'];
+  const pids = host['PidsLimit'];
+  if (typeof memory !== 'number' || memory <= 0 || memory > maximums.memoryMiB * MIB) {
+    unsafe('the memory limit is missing or too high');
+  }
+  if (host['MemorySwap'] !== memory) unsafe('swap must not exceed the memory limit');
+  if (typeof nanoCpus !== 'number' || nanoCpus <= 0 || nanoCpus > maximums.cpus * NANO) {
+    unsafe('the CPU limit is missing or too high');
+  }
+  if (typeof pids !== 'number' || pids <= 0 || pids > maximums.pids) {
+    unsafe('the PID limit is missing or too high');
+  }
+
+  const log = host['LogConfig'];
+  const logConfig = isRecord(log) ? log['Config'] : undefined;
+  if (
+    !isRecord(log) ||
+    log['Type'] !== LOG_DRIVER ||
+    !isRecord(logConfig) ||
+    typeof logConfig['max-size'] !== 'string' ||
+    typeof logConfig['max-file'] !== 'string'
+  ) {
+    unsafe('logs must be rotated');
+  }
+}
