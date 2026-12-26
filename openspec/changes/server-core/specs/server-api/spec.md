@@ -25,9 +25,20 @@ The server SHALL store long operations so a client can read their result after r
 - **WHEN** the server restarts while an operation is running
 - **THEN** that operation is reported as `failed` with code `interrupted`
 
+#### Scenario: Second server on the same data
+- **WHEN** a second server starts with the data directory of a running one
+- **THEN** it refuses to start and the running server's operations are unchanged
+
 ### Requirement: Server status
 `GET /v1/server` SHALL return the version, uptime and free memory and disk to any token with the `read` scope.
 
 #### Scenario: Read status
 - **WHEN** a `read` token requests `/v1/server`
 - **THEN** it receives those values and nothing about software not managed by this installation
+
+### Requirement: Safe logs
+Logs MUST NOT contain error messages, stacks, request URLs, query strings or headers. A request is logged by method, route pattern and status; an error by its type and code.
+
+#### Scenario: Credential in a URL
+- **WHEN** a request URL carries a token in its path or query
+- **THEN** no log line contains it

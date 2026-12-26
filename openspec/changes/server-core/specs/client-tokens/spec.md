@@ -10,3 +10,7 @@ The admin CLI SHALL create, list and revoke tokens. A token value MUST be shown 
 #### Scenario: Revoke
 - **WHEN** a token is revoked
 - **THEN** the next request with it answers `401`
+
+#### Scenario: Invalid name
+- **WHEN** `token create` or `token revoke` receives a name that is not valid, such as a token value
+- **THEN** the command fails and the name is neither printed nor recorded
