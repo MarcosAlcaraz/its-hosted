@@ -4,6 +4,7 @@ FROM node:24-alpine AS build
 WORKDIR /src
 RUN npm install --global pnpm@12.30.1
 COPY . .
+# pnpm installs the root of the workspace too, which has the compiler.
 RUN pnpm install --frozen-lockfile --filter @its-hosted/server... \
   && pnpm --filter @its-hosted/server... build \
   && pnpm --filter @its-hosted/server deploy --prod --legacy /app

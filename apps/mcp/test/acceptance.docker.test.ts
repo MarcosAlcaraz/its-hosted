@@ -32,7 +32,10 @@ const SSHD = `${PROJECT}-sshd`;
 const ACCOUNT = 'its-hosted-tunnel';
 const run = promisify(execFile);
 
-/** The account and the limits of docs/CLIENT.md, on Alpine. */
+/**
+ * The account and the limits of docs/CLIENT.md, on Alpine. The password `*` matches nothing. It does not lock the account,
+ * which on Linux is what a `!` does, so keys still work.
+ */
 const SSHD_SCRIPT = `set -e
 apk add --quiet --no-cache openssh-server
 adduser -D -s /sbin/nologin ${ACCOUNT}
@@ -233,7 +236,11 @@ it(
     await expect(run(ssh, [...login, '-W', `127.0.0.1:${sshPort}`, to])).rejects.toThrow(
       /administratively prohibited/,
     );
-    await expect(run(ssh, [...login, to, 'id'])).rejects.toMatchObject({ code: 1, stdout: '' });
+    // The shell of the account may say that it is not available, but the command never runs.
+    await expect(run(ssh, [...login, to, 'id'])).rejects.toMatchObject({
+      code: 1,
+      stdout: expect.not.stringContaining('uid=') as string,
+    });
 
     setVersion('v1');
     const first = await call('deploy', { folder: project });
