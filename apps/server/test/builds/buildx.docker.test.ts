@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Docker from 'dockerode';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -18,60 +18,46 @@ const MIB = 1024 * 1024;
 const LIMITS = { cpus: 1, memoryMiB: 1024, timeoutMs: BUILD_TIMEOUT_MS, cacheMaxBytes: 1024 ** 3 };
 const docker = new Docker();
 const instanceId = generateInstanceId();
-const builder = new BuildxBuilder({ instanceId, limits: LIMITS, runDir: join(tempDir(), 'runs') });
-/** A builder of another installation, whose name someone took first with other limits. */
-const taken = new BuildxBuilder({
-  instanceId: generateInstanceId(),
+const stateDir = join(tempDir(), 'state');
+const builder = new BuildxBuilder({
+  instanceId,
   limits: LIMITS,
   runDir: join(tempDir(), 'runs'),
-});
-/** A builder of another installation, whose BuildKit container someone created first. */
-const squatted = new BuildxBuilder({
-  instanceId: generateInstanceId(),
-  limits: LIMITS,
-  runDir: join(tempDir(), 'runs'),
+  stateDir,
 });
 /** The time limit of a build that is meant to pass it. */
 const STEP_TIMEOUT_MS = 60_000;
 /** The argument of the `sleep` that the timed-out build runs, to find its process. */
 const STEP_MARK = 'sleep 4242';
-/** A builder of another installation that was never created, whose container name someone took. */
-const unclaimed = new BuildxBuilder({
-  instanceId: generateInstanceId(),
-  limits: LIMITS,
-  runDir: join(tempDir(), 'runs'),
-});
+/** The instance ids of the other installations, one for each test that makes one. */
+const others: string[] = [];
 const signal = new AbortController().signal;
 
-/** Creates a stopped container with the name of `owner`'s BuildKit container and its limits. */
-function squat(owner: BuildxBuilder): void {
-  const created = spawnSync(
-    'docker',
-    [
-      'container',
-      'create',
-      '--name',
-      owner.containerName,
-      '--memory',
-      '1024m',
-      '--memory-swap',
-      '1024m',
-      '--cpu-period',
-      '100000',
-      '--cpu-quota',
-      '100000',
-      'busybox:1.37',
-      'sleep',
-      '600',
-    ],
-    { stdio: 'ignore' },
-  );
+/** A builder of another installation, with its own state folder. */
+function otherBuilder(): BuildxBuilder {
+  const other = generateInstanceId();
+  others.push(other);
+  return new BuildxBuilder({
+    instanceId: other,
+    limits: LIMITS,
+    runDir: join(tempDir(), 'runs'),
+    stateDir: join(tempDir(), 'state'),
+  });
+}
+
+/**
+ * Creates, without starting it, a container exactly like the BuildKit container `owner` would
+ * create: same name, labels, image, limits and mounts. Only its id was never recorded by `owner`.
+ */
+function squat(owner: BuildxBuilder): string {
+  const created = spawnSync('docker', owner.createArgs(), { encoding: 'utf8' });
   expect(created.status).toBe(0);
+  return created.stdout.trim();
 }
 
 /** True when the container was never started since it was created. */
-async function neverStarted(name: string): Promise<void> {
-  const { State } = await docker.getContainer(name).inspect();
+async function neverStarted(id: string): Promise<void> {
+  const { State } = await docker.getContainer(id).inspect();
   expect(State.Running).toBe(false);
   expect(State.StartedAt).toBe('0001-01-01T00:00:00Z');
 }
@@ -81,14 +67,18 @@ afterAll(async () => {
     filters: { label: [`${LABELS.instance}=${instanceId}`] },
   });
   for (const image of images) await docker.getImage(image.Id).remove({ force: true });
-  for (const owner of [squatted, unclaimed]) {
-    await docker
-      .getContainer(owner.containerName)
-      .remove({ force: true })
-      .catch(() => {});
-  }
-  for (const name of [builder.name, taken.name, squatted.name, unclaimed.name]) {
-    spawnSync('docker', ['buildx', 'rm', '--force', name], { stdio: 'ignore' });
+  // The BuildKit containers of every installation of this file, with their state volumes.
+  for (const id of [instanceId, ...others]) {
+    const containers = await docker.listContainers({
+      all: true,
+      filters: { label: [`${LABELS.instance}=${id}`] },
+    });
+    for (const container of containers) {
+      await docker
+        .getContainer(container.Id)
+        .remove({ force: true, v: true })
+        .catch(() => {});
+    }
   }
 });
 
@@ -118,12 +108,18 @@ async function queueFor(used: Builder, release: string, web: string, api: string
   return { service, enqueue, close };
 }
 
-/** The processes of the builder's BuildKit container, build steps included, as `ps` lists them. */
+/**
+ * The processes of the builder's BuildKit container, build steps included, as `ps` lists them.
+ * Only a listing that shows BuildKit itself proves anything about the steps it runs.
+ */
 function buildkitProcesses(): string {
   const listed = spawnSync('docker', ['container', 'exec', builder.containerName, 'ps'], {
     encoding: 'utf8',
   });
-  return listed.stdout ?? '';
+  if (listed.status !== 0 || !listed.stdout.includes('buildkitd')) {
+    throw new Error('The processes of the BuildKit container could not be listed.');
+  }
+  return listed.stdout;
 }
 
 async function until(check: () => boolean, ms: number, what: string): Promise<void> {
@@ -176,7 +172,7 @@ describe('docker buildx', () => {
         [LABELS.service]: 'web',
       });
 
-      // The limits are those Docker applies to the BuildKit container, not only what was asked.
+      // The limits and labels are those Docker applies to the BuildKit container.
       const buildkit = await docker.getContainer(builder.containerName).inspect();
       expect(buildkit.HostConfig).toMatchObject({
         Memory: 1024 * MIB,
@@ -184,6 +180,11 @@ describe('docker buildx', () => {
         CpuPeriod: 100_000,
         CpuQuota: 100_000,
       });
+      expect(buildkit.Config.Labels).toMatchObject({
+        [LABELS.instance]: instanceId,
+        [LABELS.builder]: builder.name,
+      });
+      expect(readFileSync(builder.recordFile, 'utf8')).toBe(`${buildkit.Id}\n`);
 
       const failed = await service.wait(api.id, signal);
       expect(failed.error?.code).toBe('build_failed');
@@ -198,79 +199,84 @@ describe('docker buildx', () => {
     BUILD_TIMEOUT_MS * 2,
   );
 
-  it('refuses a builder that has its name but other limits, and leaves it alone', async () => {
-    const created = spawnSync(
-      'docker',
-      [
-        'buildx',
-        'create',
-        '--name',
-        taken.name,
-        '--driver',
-        'docker-container',
-        '--driver-opt',
-        'memory=512m',
-      ],
-      { stdio: 'ignore' },
-    );
-    expect(created.status).toBe(0);
-    const options = { signal, onOutput: () => {} };
+  it(
+    'never starts or prunes a container like its own that it did not create',
+    async () => {
+      const foreign = otherBuilder();
+      // Same name, labels and configuration as the server would create: only the id is unknown.
+      const id = squat(foreign);
 
-    await expect(taken.prepare(options)).rejects.toMatchObject({ code: 'builder_conflict' });
-    await expect(taken.prune(options.signal)).rejects.toMatchObject({ code: 'builder_conflict' });
-    const listed = spawnSync('docker', ['buildx', 'ls', '--format', 'json'], { encoding: 'utf8' });
-    const kept = listed.stdout
-      .split('\n')
-      .filter((line) => line.startsWith('{'))
-      .map((line) => JSON.parse(line) as { Name: string; Nodes: { DriverOpts?: object }[] })
-      .find((entry) => entry.Name === taken.name);
-    expect(kept?.Nodes[0]?.DriverOpts).toEqual({ memory: '512m' });
-  });
+      await expect(foreign.prepare({ signal, onOutput: () => {} })).rejects.toMatchObject({
+        code: 'builder_conflict',
+      });
+      await foreign.prune(signal);
+      await neverStarted(id);
+    },
+    BUILD_TIMEOUT_MS,
+  );
 
-  it('never starts a stopped container that took the name of its BuildKit container', async () => {
-    const endpoint = spawnSync('docker', squatted.endpointArgs(), { encoding: 'utf8' });
-    expect(endpoint.status).toBe(0);
-    // The builder is stored exactly as this server creates it, but has no container yet.
-    expect(
-      spawnSync('docker', squatted.createArgs(endpoint.stdout.trim()), { stdio: 'ignore' }).status,
-    ).toBe(0);
-    // Someone created a container with its name first, even with the same limits.
-    squat(squatted);
-    const options = { signal, onOutput: () => {} };
+  it(
+    'never builds on a container put in place of the one it checked',
+    async () => {
+      const replaced = otherBuilder();
+      await replaced.prepare({ signal, onOutput: () => {} });
+      const checked = await docker.getContainer(replaced.containerName).inspect();
+      // Between the check and the build, someone replaces the container with an exact copy.
+      await docker.getContainer(checked.Id).remove({ force: true, v: true });
+      const replacement = squat(replaced);
+      expect(replacement).not.toBe(checked.Id);
 
-    await expect(squatted.prepare(options)).rejects.toMatchObject({ code: 'builder_conflict' });
-    await expect(squatted.prune(signal)).rejects.toMatchObject({ code: 'builder_conflict' });
-    await neverStarted(squatted.containerName);
-  });
-
-  it('creates a missing builder without starting a container that took its name', async () => {
-    // No builder is stored: the server creates it, and must check the container before any start.
-    squat(unclaimed);
-
-    await expect(unclaimed.prepare({ signal, onOutput: () => {} })).rejects.toMatchObject({
-      code: 'builder_conflict',
-    });
-    await neverStarted(unclaimed.containerName);
-  });
+      const dir = tempDir();
+      writeFileSync(join(dir, 'Dockerfile'), 'FROM busybox:1.37\nRUN echo replaced\n');
+      const job = {
+        context: dir,
+        dockerfile: join(dir, 'Dockerfile'),
+        image: `its-hosted-${instanceId}/replaced_web:r1`,
+        labels: { [LABELS.instance]: instanceId },
+      };
+      await expect(replaced.build(job, { signal, onOutput: () => {} })).rejects.toMatchObject({
+        code: 'build_failed',
+      });
+      await neverStarted(replacement);
+      await expect(docker.getImage(job.image).inspect()).rejects.toMatchObject({
+        statusCode: 404,
+      });
+      // The next check finds the recorded container gone and the name taken by another.
+      await expect(replaced.prepare({ signal, onOutput: () => {} })).rejects.toMatchObject({
+        code: 'builder_conflict',
+      });
+      await neverStarted(replacement);
+    },
+    BUILD_TIMEOUT_MS,
+  );
 
   it(
     'stops the work of a build that passed its time limit before the next queued build starts',
     async () => {
       // The same limits name the same builder: started here, so the deadline covers only the build.
       await builder.prepare({ signal, onOutput: () => {} });
+      // The same limits and state folder: the same container, recorded by `builder`.
       const timed = new BuildxBuilder({
         instanceId,
         limits: { ...LIMITS, timeoutMs: STEP_TIMEOUT_MS },
         runDir: join(tempDir(), 'runs'),
+        stateDir,
       });
       let prepares = 0;
       let atNextBuild: string | undefined;
+      let listingFailed: unknown;
       const watching: Builder = {
         startDeadline: (outer) => timed.startDeadline(outer),
         prepare: async (options) => {
           prepares += 1;
           // The first thing the second build does with the builder.
-          if (prepares === 2) atNextBuild = buildkitProcesses();
+          if (prepares === 2) {
+            try {
+              atNextBuild = buildkitProcesses();
+            } catch (error) {
+              listingFailed = error;
+            }
+          }
           await timed.prepare(options);
         },
         build: (job, options) => timed.build(job, options),
@@ -296,7 +302,9 @@ describe('docker buildx', () => {
       const timedOut = await queue.service.wait(slow.id, signal);
       expect(timedOut.error?.code).toBe('build_timeout');
       expect((await queue.service.wait(next.id, signal)).status).toBe('succeeded');
-      expect(atNextBuild).toBeDefined();
+      expect(listingFailed).toBeUndefined();
+      // The listing shows BuildKit, so the missing step is evidence that it ended.
+      expect(atNextBuild).toContain('buildkitd');
       expect(atNextBuild).not.toContain(STEP_MARK);
       await queue.close();
     },

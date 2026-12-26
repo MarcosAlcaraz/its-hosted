@@ -433,6 +433,26 @@ describe('BuildService queue', () => {
     expect(errors).toEqual([]);
   });
 
+  it('fails with build_timeout when the time limit passes while the result is collected', async () => {
+    const { service, builder, enqueue, errors } = setup();
+    // The image was built, but the limit passed before its id was read: the build still resolves.
+    builder.build = async () => {
+      builder.expire();
+      return { imageId: IMAGE_ID };
+    };
+    service.start();
+    const late = enqueue('web');
+
+    expect(await service.wait(late.id, signal())).toMatchObject({
+      status: 'failed',
+      error: { code: 'build_timeout' },
+    });
+    expect(service.get(late.id)?.imageId).toBeUndefined();
+    // No time is left for the prune.
+    expect(builder.prunes).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
   it('stores the result without its log when the log cannot be stored, and goes on', async () => {
     const shared = fileStore();
     shared.db.exec(`CREATE TRIGGER no_large_logs BEFORE INSERT ON build_logs

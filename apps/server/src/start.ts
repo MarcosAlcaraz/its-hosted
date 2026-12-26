@@ -18,6 +18,8 @@ export const DATABASE_FILE = 'its-hosted.db';
 export const SOURCES_DIR = 'sources';
 /** Locks of running Docker CLI calls of the builder, inside the data directory. */
 export const BUILDS_RUN_DIR = 'build-runs';
+/** The id of the builder's BuildKit container and its buildx configuration, inside the data directory. */
+export const BUILDS_STATE_DIR = 'builder';
 /** The setting that holds the random id of this installation, created at the first start. */
 export const INSTANCE_ID_SETTING = 'instance_id';
 const MIB = 1024 * 1024;
@@ -74,6 +76,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       new BuildxBuilder({
         instanceId,
         runDir: resolve(config.dataDir, BUILDS_RUN_DIR),
+        stateDir: resolve(config.dataDir, BUILDS_STATE_DIR),
         limits: {
           cpus: builds.cpus,
           memoryMiB: builds.memoryMiB,

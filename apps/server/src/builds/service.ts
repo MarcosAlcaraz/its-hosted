@@ -480,6 +480,8 @@ export class BuildService {
       await this.#checkDisk(limited);
       built = true;
       const { imageId } = await this.#builder.build(job, { signal: limited, onOutput });
+      // A build whose deadline passed while its result was collected did not succeed.
+      limited.throwIfAborted();
       outcome = { status: 'succeeded', imageId };
     } catch (error) {
       outcome = this.#failure(error, signal);
