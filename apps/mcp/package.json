@@ -1,0 +1,32 @@
+{
+  "name": "its-hosted",
+  "version": "0.0.0",
+  "private": true,
+  "description": "MCP server that deploys apps to your own server.",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "its-hosted": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@its-hosted/contracts": "workspace:*",
+    "@its-hosted/packer": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "commander": "15.1.0",
+    "zod": "4.6.7"
+  }
+}

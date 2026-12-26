@@ -1,0 +1,27 @@
+{
+  "name": "@its-hosted/packer",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Selects and packs the files of a project.",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@its-hosted/contracts": "workspace:*",
+    "ignore": "7.0.18",
+    "tar": "8.1.12"
+  }
+}

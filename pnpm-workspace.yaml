@@ -1,0 +1,9 @@
+packages:
+  - apps/*
+  - packages/*
+
+# Install scripts are denied by default. These only build optional native speedups.
+allowBuilds:
+  cpu-features: false
+  protobufjs: false
+  ssh2: false
