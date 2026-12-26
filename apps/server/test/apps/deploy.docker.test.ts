@@ -11,7 +11,11 @@ import type {
 } from '@its-hosted/contracts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCli } from '../../src/cli.js';
+import { systemTimer } from '../../src/clock.js';
+import { loadConfig } from '../../src/config.js';
 import { LABELS } from '../../src/engine/labels.js';
+import type { ReleaseProber } from '../../src/gateway/gateway.js';
+import { Prober } from '../../src/gateway/probe.js';
 import { startServer, type PreparedServer } from '../../src/start.js';
 import type { ComposeModel } from '../gateway/compose-model.js';
 import {
@@ -43,8 +47,9 @@ describe('a front end and a back end', { timeout: TIMEOUT_MS }, () => {
   let instanceId: string;
   let token: string;
 
-  async function start(): Promise<PreparedServer> {
+  async function start(prober?: ReleaseProber): Promise<PreparedServer> {
     const result = await startServer({
+      ...(prober === undefined ? {} : { prober }),
       env,
       stderr: (text) => process.stderr.write(text),
       gatewayAdmin: helperAdmin(env['ITS_HOSTED_GATEWAY_SOCKET'] ?? '').client,
@@ -112,6 +117,26 @@ describe('a front end and a back end', { timeout: TIMEOUT_MS }, () => {
     return (await response.text()).trim();
   }
 
+  /** The running containers of a service of the app. */
+  async function running(service: string) {
+    const labels = { instance: instanceId, app: 'shop', service };
+    return docker.listContainers({
+      filters: {
+        label: Object.entries(labels).map(
+          ([key, value]) => `${LABELS[key as keyof typeof labels]}=${value}`,
+        ),
+      },
+    });
+  }
+
+  async function until(done: () => boolean): Promise<void> {
+    const end = Date.now() + 120_000;
+    while (!done()) {
+      if (Date.now() > end) throw new Error('Gave up waiting.');
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+  }
+
   /** The releases that have containers and networks in Docker, and the networks the gateway joined. */
   async function present(): Promise<{ containers: string[]; networks: string[]; joined: number }> {
     const filters = { label: [`${LABELS.instance}=${instanceId}`, `${LABELS.app}=shop`] };
@@ -164,7 +189,7 @@ describe('a front end and a back end', { timeout: TIMEOUT_MS }, () => {
     rmSync(dataDir, { recursive: true, force: true });
   }, TIMEOUT_MS);
 
-  it('is deployed, survives a broken version, and is rolled back, stopped, started and deleted', async () => {
+  it('is deployed, survives a broken version, and is rolled back, stopped, started, recovered and deleted', async () => {
     const address = `http://${PRIVATE_BIND}:${APP_PORT}/`;
 
     const first = await change('deploy', { sourceId: source('v1') });
@@ -216,6 +241,50 @@ describe('a front end and a back end', { timeout: TIMEOUT_MS }, () => {
     expect(app.services.map(({ state }) => state)).toEqual(['exited', 'exited']);
     const started = await change('start');
     expect(started, JSON.stringify(started)).toMatchObject({ status: 'succeeded' });
+    expect(await get('/api/version')).toBe('v1');
+
+    // While the server is down, somebody gives a stopped container of the live release more memory than it has reserved.
+    await server.close();
+    const [stopped] = await running('api');
+    if (stopped === undefined) throw new Error('The back end does not run.');
+    await docker.getContainer(stopped.Id).stop({ t: 1 });
+    const changed = 256 * 1024 * 1024;
+    await docker.getContainer(stopped.Id).update({ Memory: changed, MemorySwap: changed });
+    // The checks of the server then wait, and fail. After that they are the real ones.
+    const gateway = loadConfig(env).gateway;
+    if (gateway === null) throw new Error('No gateway is configured.');
+    const real = new Prober({ settings: gateway, timer: systemTimer });
+    const gate = Promise.withResolvers<void>();
+    const checks: string[] = [];
+    server = await start({
+      running: (check, signal) => real.running(check, signal),
+      http: async (check, signal) => {
+        checks.push(check.service);
+        if (checks.length > 2) return real.http(check, signal);
+        await gate.promise;
+        const last = { kind: 'status', status: 503 } as const;
+        return { healthy: false, service: check.service, elapsedMs: 0, last, message: 'Refused.' };
+      },
+    });
+    await until(() => checks.length === 2);
+    // The new containers run with the limits of the release and Caddy has joined their network, but nobody gets there.
+    const [again] = await running('api');
+    expect(again?.Id).not.toBe(stopped.Id);
+    const { HostConfig } = await docker.getContainer(again?.Id ?? '').inspect();
+    expect(HostConfig.Memory).toBe(64 * 1024 * 1024);
+    expect(await present()).toEqual({ containers: ['r4', 'r4'], networks: ['r4'], joined: 1 });
+    const unreachable = async (): Promise<void> => {
+      for (let look = 0; look < 8; look++) {
+        await expect(get('/api/version')).rejects.toThrow();
+        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      }
+    };
+    await unreachable();
+    gate.resolve();
+    await unreachable();
+    // The server tries again on its own.
+    await until(() => server.store.apps.live('shop')?.checked === true);
+    expect(checks).toHaveLength(4);
     expect(await get('/api/version')).toBe('v1');
 
     await cli('app', 'delete', 'shop', '--confirm', 'shop');

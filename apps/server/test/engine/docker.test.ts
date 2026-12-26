@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto';
+import { createServer, type RequestListener } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
 import type Docker from 'dockerode';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   DockerContainerEngine,
   LABELS,
@@ -160,12 +163,18 @@ class StubDocker implements DockerClient {
       },
       stop: async () => void this.changes.push(`stop ${idOrName}`),
       remove: async () => void this.changes.push(`remove container ${idOrName}`),
-      logs: async (options: unknown) => {
-        this.logOptions.push(options);
-        return this.find(this.containers, idOrName).log ?? Buffer.alloc(0);
-      },
     };
   }
+
+  /** Sends the log of a container one byte at a time, so headers, frames and characters are split everywhere. */
+  readonly modem: DockerClient['modem'] = {
+    dial: ({ path, options }, callback) => {
+      this.logOptions.push(options);
+      const id = /^\/containers\/([^/]+)\/logs\?$/.exec(path)?.[1] ?? '';
+      const log = this.find(this.containers, id).log ?? Buffer.alloc(0);
+      callback(null, Readable.from([...log].map((byte) => Buffer.from([byte]))));
+    },
+  };
 
   async listContainers(options?: Docker.ContainerListOptions) {
     this.listOptions.push(options);
@@ -594,6 +603,29 @@ describe('DockerContainerEngine start safety', () => {
     });
   }
 
+  const changed: Record<string, (host: Record<string, unknown>) => unknown> = {
+    'more memory': (host) => (host['Memory'] = host['MemorySwap'] = 1024 * 1024 * 1024),
+    'more CPU': (host) => (host['NanoCpus'] = 2_000_000_000),
+    'more processes': (host) => (host['PidsLimit'] = 1000),
+    'another restart policy': (host) => (host['RestartPolicy'] = { Name: 'always' }),
+  };
+
+  for (const [name, change] of Object.entries(changed)) {
+    it(`does not start a container that got ${name} within the maximums`, async () => {
+      const { client, engine } = setup();
+      const limits = engine.checkService(spec);
+      await engine.createNetwork({ app: 'shop', release: 'r1' });
+      const created = await engine.createService(spec);
+      await engine.startContainer(created.id, { limits });
+      const container = client.containers.find((c) => c.id === created.id);
+      change(container?.hostConfig ?? {});
+      client.changes.length = 0;
+
+      await expectEngineError(engine.startContainer(created.id, { limits }), 'unsafe_definition');
+      expect(client.changes).toEqual([]);
+    });
+  }
+
   const unsafeVolumes: Record<string, Parameters<typeof mountVolume>[2]> = {
     'a named volume': { mount: { Name: 'data' } },
     'a volume the image does not declare': { mount: { Destination: '/other' } },
@@ -899,6 +931,12 @@ describe('DockerContainerEngine logs', () => {
     return Buffer.concat([header, bytes]);
   };
 
+  async function read(engine: DockerContainerEngine, id: string): Promise<string> {
+    const chunks: Buffer[] = [];
+    await engine.containerLogs(id, { tail: 20, onOutput: (chunk) => void chunks.push(chunk) });
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
   it('joins both streams, also when a character is split between two parts', async () => {
     const { client, engine } = setup();
     await engine.createNetwork({ app: 'shop', release: 'r1' });
@@ -912,12 +950,91 @@ describe('DockerContainerEngine logs', () => {
       frame(2, Buffer.from('failed\n')),
     ]);
 
-    expect(await engine.containerLogs(id, { tail: 20 })).toBe('señal\nfailed\n');
+    expect(await read(engine, id)).toBe('señal\nfailed\n');
     expect(client.logOptions).toEqual([{ stdout: true, stderr: true, tail: 20, follow: false }]);
 
     stored.log = Buffer.alloc(0);
-    expect(await engine.containerLogs(id, { tail: 20 })).toBe('');
-    await expectEngineError(engine.containerLogs(id, { tail: 0 }), 'invalid_spec');
+    expect(await read(engine, id)).toBe('');
+    await expectEngineError(
+      engine.containerLogs(id, { tail: 0, onOutput: () => {} }),
+      'invalid_spec',
+    );
+  });
+
+  /** An engine with its default client, which talks to `answer` instead of Docker for logs. */
+  async function overHttp(answer: RequestListener): Promise<DockerContainerEngine> {
+    const instanceId = generateInstanceId();
+    const docker = createServer((request, response) => {
+      if (request.url?.includes('/logs?')) return answer(request, response);
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ Id: 'c1', Config: { Labels: ownLabels(instanceId) } }));
+    });
+    await new Promise<void>((resolve) => docker.listen(0, '127.0.0.1', resolve));
+    const { port } = docker.address() as AddressInfo;
+    vi.stubEnv('DOCKER_HOST', `tcp://127.0.0.1:${port}`);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      docker.closeAllConnections();
+      docker.close();
+    });
+    return new DockerContainerEngine({ instanceId });
+  }
+
+  it('passes a log on while Docker still sends it, for several readers at once', async () => {
+    const readers = 5;
+    const part = frame(1, Buffer.alloc(1024 * 1024, 'x'));
+    const sending: (() => void)[] = [];
+    let received = 0;
+    const urls = new Set<string | undefined>();
+    const engine = await overHttp((request, response) => {
+      urls.add(request.url);
+      response.write(part);
+      // The answer only ends once every reader got some of it. A client that waits for all of it never would.
+      sending.push(() => response.end(part));
+    });
+    const started = new Set<number>();
+    const sizes = await Promise.all(
+      Array.from({ length: readers }, async (_, reader) => {
+        let size = 0;
+        await engine.containerLogs('c1', {
+          tail: 5,
+          onOutput: (chunk) => {
+            size += chunk.length;
+            received = Math.max(received, chunk.length);
+            started.add(reader);
+            if (started.size === readers) for (const end of sending.splice(0)) end();
+          },
+        });
+        return size;
+      }),
+    );
+    expect(sizes).toEqual(Array.from({ length: readers }, () => 2 * 1024 * 1024));
+    expect(received).toBeLessThan(1024 * 1024);
+    expect([...urls]).toEqual(['/containers/c1/logs?stdout=true&stderr=true&tail=5&follow=false']);
+  });
+
+  it('stops reading a log when it is cancelled, and reports a refusal of Docker', async () => {
+    const stalled = await overHttp(
+      (_, response) => void response.write(frame(1, Buffer.from('x'))),
+    );
+    const controller = new AbortController();
+    const reason = new Error('stopping');
+    const reading = stalled.containerLogs('c1', {
+      tail: 5,
+      onOutput: () => controller.abort(reason),
+      signal: controller.signal,
+    });
+    await expect(reading).rejects.toBe(reason);
+
+    const refusing = await overHttp((_, response) => {
+      response.statusCode = 500;
+      response.end(JSON.stringify({ message: 'SECRET_VALUE' }));
+    });
+    const error = await expectEngineError(
+      refusing.containerLogs('c1', { tail: 5, onOutput: () => {} }),
+      'engine_failed',
+    );
+    expect(error.message).not.toContain('SECRET_VALUE');
   });
 });
 

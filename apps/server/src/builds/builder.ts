@@ -52,6 +52,14 @@ export interface Deadline {
   clear(): void;
 }
 
+/** What a build made. Both are digests of its content, so they can never name another image. */
+export interface BuiltImage {
+  /** The digest of the image's configuration, which is its id in Docker's classic image store. */
+  imageId: string;
+  /** The digest of its manifest, which is its id in Docker's containerd image store. Absent when not reported. */
+  imageDigest?: string;
+}
+
 /** Turns a source folder into an image. The real one runs `docker buildx`; tests use a fake. */
 export interface Builder {
   /**
@@ -68,7 +76,7 @@ export interface Builder {
    * Builds and loads the image. Throws `BuildError` with `build_failed`, or the reason of the
    * aborted signal, such as `build_timeout`.
    */
-  build(job: BuildJob, options: BuildOptions): Promise<{ imageId: string }>;
+  build(job: BuildJob, options: BuildOptions): Promise<BuiltImage>;
   /**
    * Shrinks the build cache to its limit, after checking the builder like `prepare`. Never creates
    * the builder or its BuildKit container, so it pulls no image: without them it does nothing.

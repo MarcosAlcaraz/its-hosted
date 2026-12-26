@@ -13,7 +13,10 @@ export interface BuildRecord {
   dockerfile: string;
   image: string;
   status: BuildStatus;
+  /** The digest of the image's configuration: its id in Docker's classic image store. */
   imageId: string | null;
+  /** The digest of the image's manifest: its id in Docker's containerd image store. Null when not reported. */
+  imageDigest: string | null;
   /** A cancellation was asked for while the build was running. */
   cancelRequested: boolean;
   errorCode: ErrorCode | null;
@@ -43,6 +46,7 @@ export interface BuildEnd {
   status: 'succeeded' | 'failed' | 'cancelled';
   finishedAt: string;
   imageId?: string;
+  imageDigest?: string;
   errorCode?: ErrorCode;
   errorMessage?: string;
   failure?: BuildFailure;
@@ -64,6 +68,7 @@ interface BuildRow {
   image: string;
   status: BuildStatus;
   image_id: string | null;
+  image_digest: string | null;
   cancel_requested: number;
   error_code: ErrorCode | null;
   error_message: string | null;
@@ -134,14 +139,15 @@ export class BuildRepository {
   finish(id: string, end: BuildEnd, log: StoredLog | undefined): boolean {
     const result = this.#db
       .prepare(
-        `UPDATE builds SET status = ?, finished_at = ?, image_id = ?, error_code = ?,
-                           error_message = ?, failure = ?
+        `UPDATE builds SET status = ?, finished_at = ?, image_id = ?, image_digest = ?,
+                           error_code = ?, error_message = ?, failure = ?
          WHERE id = ? AND status = 'running'`,
       )
       .run(
         end.status,
         end.finishedAt,
         end.imageId ?? null,
+        end.imageDigest ?? null,
         end.errorCode ?? null,
         end.errorMessage ?? null,
         end.failure === undefined ? null : JSON.stringify(end.failure),
@@ -239,6 +245,7 @@ function toRecord(row: BuildRow): BuildRecord {
     image: row.image,
     status: row.status,
     imageId: row.image_id,
+    imageDigest: row.image_digest,
     cancelRequested: row.cancel_requested === 1,
     errorCode: row.error_code,
     errorMessage: row.error_message,

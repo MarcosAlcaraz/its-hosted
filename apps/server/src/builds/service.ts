@@ -533,10 +533,10 @@ export class BuildService {
           service: record.service,
         }),
       };
-      const { imageId } = await this.#builder.build(job, { signal: limited, onOutput });
+      const image = await this.#builder.build(job, { signal: limited, onOutput });
       // A build whose deadline passed while its result was collected did not succeed.
       limited.throwIfAborted();
-      outcome = { status: 'succeeded', imageId };
+      outcome = { status: 'succeeded', ...image };
     } catch (error) {
       outcome = this.#failure(error, signal);
       built &&= outcome.errorCode === 'build_failed' || outcome.errorCode === 'build_timeout';

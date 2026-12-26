@@ -1,8 +1,21 @@
-import { AppLogsSchema, type AppLogs, type Operation } from '@its-hosted/contracts';
+import { AppLogsSchema, type AppLogs, type AppStatus, type Operation } from '@its-hosted/contracts';
 import { describe, expect, it } from 'vitest';
-import { MAX_LINE_CHARS, MAX_OUTPUT_CHARS, recentOutput } from '../../src/apps/output.js';
+import {
+  MAX_LINE_CHARS,
+  MAX_OUTPUT_CHARS,
+  OutputTail,
+  type RecentOutput,
+} from '../../src/apps/output.js';
 import { RELEASES_KEPT } from '../../src/apps/service.js';
-import { containers, MANIFEST, releases, startApps, type AppsServer } from './harness.js';
+import {
+  before,
+  containers,
+  MANIFEST,
+  releases,
+  startApps,
+  until,
+  type AppsServer,
+} from './harness.js';
 
 /** Asks for a change of the app and waits until it ended. */
 async function change(server: AppsServer, path: string, body?: unknown): Promise<Operation> {
@@ -15,6 +28,16 @@ async function change(server: AppsServer, path: string, body?: unknown): Promise
 async function print(server: AppsServer, service: string, text: string): Promise<void> {
   const [container] = await server.engine.listContainers({ app: 'shop', service });
   server.host.print(container?.id ?? '', text);
+}
+
+/** The recent lines of a text that comes in chunks of `size` bytes. */
+function recentOutput(text: string, limit: number, size = 64 * 1024): RecentOutput {
+  const tail = new OutputTail(limit);
+  const bytes = Buffer.from(text);
+  for (let start = 0; start < bytes.length; start += size) {
+    tail.append(bytes.subarray(start, start + size));
+  }
+  return tail.result();
 }
 
 const lines = (count: number): string =>
@@ -107,6 +130,80 @@ describe('access to the app routes', () => {
   });
 });
 
+describe('a client token in the manifest', () => {
+  it('is refused before anything is stored, and never repeated', async () => {
+    const server = await startApps();
+    const token = server.bearer('deploy').replace('Bearer ', '');
+    for (const [from, to] of [
+      ['route: /api', `route: /api/${token}`],
+      ['health: /healthz', `health: /${token}/healthz`],
+      ['MODE: production', `MODE: "mode ${token}"`],
+      ['path: api', `path: api/${token}`],
+      // The message of the manifest itself names a route that is used twice.
+      ['route: /\n', `route: /${token}\n`],
+    ] as const) {
+      const manifest = MANIFEST.replace(from, to).replace(
+        'route: /api\n',
+        to.startsWith('route: /ih_') ? to : 'route: /api\n',
+      );
+      expect(manifest).toContain(token);
+      const response = await server.post('/apps/shop/deploy', {
+        sourceId: server.source(manifest),
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ error: { code: 'invalid_manifest' } });
+      expect(response.body).not.toContain(token);
+    }
+    expect(server.store.apps.list()).toEqual([]);
+    expect(JSON.stringify(server.store.audit.list())).not.toContain(token);
+  });
+
+  it('is not in the status, even if it was stored', async () => {
+    const server = await startApps();
+    const token = server.bearer('deploy').replace('Bearer ', '');
+    await server.live();
+    const live = server.store.apps.live.bind(server.store.apps);
+    server.store.apps.live = (name) => {
+      const release = live(name);
+      release?.services.forEach((service) => (service.route = `/${token}`));
+      return release;
+    };
+    const response = await server.get('/apps/shop');
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain(token);
+  });
+});
+
+describe('the status of an app', () => {
+  it('is of one release, also when another one gets the traffic while Docker answers', async () => {
+    const server = await startApps();
+    await server.live();
+    const old = new Set(server.store.apps.live('shop')?.containers.values());
+    const gate = Promise.withResolvers<void>();
+    let asked = 0;
+    before(server.engine, 'inspectContainer', (id) => {
+      if (!old.has(id)) return;
+      asked += 1;
+      return gate.promise;
+    });
+    const response = server.get('/apps/shop');
+    await until(server.timer, () => asked === 2, 0);
+    await server.live(MANIFEST.replace('route: /api', 'route: /v2'));
+    gate.resolve();
+
+    const { app } = (await response).json<{ app: AppStatus }>();
+    expect(app.release).toBe('r2');
+    expect(app.releases.map(({ name, state }) => `${name} ${state}`)).toEqual([
+      'r2 live',
+      'r1 retired',
+    ]);
+    expect(app.services.map(({ route, state }) => `${route} ${state}`)).toEqual([
+      '/ running',
+      '/v2 running',
+    ]);
+  });
+});
+
 describe('the logs of an app', () => {
   it('returns at most 200 recent lines of each service, marked as untrusted', async () => {
     const server = await startApps();
@@ -163,6 +260,37 @@ describe('the logs of an app', () => {
     expect(many.truncated).toBe(true);
     expect(many.lines.join('\n').length).toBeLessThanOrEqual(MAX_OUTPUT_CHARS);
     expect(recentOutput('', 200)).toEqual({ lines: [], truncated: false });
+    // Large lines that are not among those asked for do not count.
+    expect(recentOutput(`${line.repeat(200)}a\nb\n`, 2)).toEqual({
+      lines: ['a', 'b'],
+      truncated: false,
+    });
+  });
+
+  it('gives the same lines however the output is split, without the tokens in it', async () => {
+    const server = await startApps();
+    const token = server.bearer('deploy').replace('Bearer ', '');
+    const text = `señal ${token.slice(0, 20)}\x1b[0m${token.slice(20)} end\r\n\r50%\r100%\nlast`;
+    const expected = {
+      lines: ['señal [redacted] end', '', '50%', '100%', 'last'],
+      truncated: false,
+    };
+    for (const size of [1, 2, 3, 7, 1000]) expect(recentOutput(text, 10, size)).toEqual(expected);
+  });
+
+  it('holds only the start of a line without an end, and no part of a token cut there', async () => {
+    const server = await startApps();
+    const token = server.bearer('deploy').replace('Bearer ', '');
+    const tail = new OutputTail(10);
+    const chunk = Buffer.alloc(1024 * 1024, 'x');
+    for (let index = 0; index < 64; index++) tail.append(chunk);
+    tail.append(Buffer.from('\n'));
+    // Escapes fill what is read of a line, up to the middle of the token.
+    const escapes = '\x1b[0m'.repeat((4 * MAX_LINE_CHARS - 32) / 4);
+    tail.append(Buffer.from(`${escapes}${token}\nend\n`));
+    const { lines: kept, truncated } = tail.result();
+    expect(kept).toEqual([`${'x'.repeat(MAX_LINE_CHARS)}…`, '…', 'end']);
+    expect(truncated).toBe(true);
   });
 });
 

@@ -4,15 +4,19 @@ import {
   ReleaseFailedResultSchema,
   ReleaseResultSchema,
   type ReleaseFailedResult,
+  type Operation,
   type ReleaseState,
 } from '@its-hosted/contracts';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_DRAIN_MS } from '../../src/apps/service.js';
+import { DEFAULT_DRAIN_MS, RECOVERY_RETRY_MS } from '../../src/apps/service.js';
 import { EngineError } from '../../src/engine/errors.js';
 import { GatewayError } from '../../src/gateway/errors.js';
 import {
+  before,
   containers,
+  failing,
   MANIFEST,
+  never,
   releases,
   startApps,
   stateOf,
@@ -118,6 +122,72 @@ services:
     );
     expect(operation).toMatchObject({ status: 'succeeded', result: { address: null } });
     expect(server.prober.checks.sort()).toEqual(['http api/healthz', 'running web']);
+  });
+});
+
+describe('the image of a build', () => {
+  /** Gives the tag and labels of the image that was just built to another one. Returns the id of that one. */
+  const moveTag = (server: AppsServer, id: string): string => {
+    const { tags = [], labels = {} } = server.host.images.get(id) ?? {};
+    return server.host.addImage({ tags: tags.splice(0), labels });
+  };
+
+  it('is used by its own id, also when its tag was moved to another image after the build', async () => {
+    const server = await startApps();
+    const built: string[] = [];
+    const planted: string[] = [];
+    server.builder.onBuilt = (id) => {
+      built.push(id);
+      planted.push(moveTag(server, id));
+    };
+    await server.live();
+    const images = [...(server.store.apps.live('shop')?.images.values() ?? [])];
+    expect(images.sort()).toEqual(built.sort());
+    const used = (await server.engine.listContainers()).map(({ image }) => image);
+    expect(used.sort()).toEqual(built);
+    expect(planted.some((id) => used.includes(id))).toBe(false);
+  });
+
+  it('is found by the digest of its manifest, which is its id in the containerd image store', async () => {
+    const server = await startApps();
+    const build = server.builder.build.bind(server.builder);
+    server.builder.build = async (...args) => {
+      const { imageId } = await build(...args);
+      return { imageId: `sha256:${'c'.repeat(64)}`, imageDigest: imageId };
+    };
+    await server.live();
+  });
+
+  it.each([
+    [
+      'is gone, although another one has its tag and labels',
+      (server: AppsServer, id: string) => {
+        moveTag(server, id);
+        server.host.images.delete(id);
+      },
+      'The image was built, but Docker does not have it.',
+    ],
+    [
+      'does not carry the labels of the release',
+      (server: AppsServer, id: string) => {
+        const image = server.host.images.get(id);
+        if (image !== undefined) image.labels['its-hosted.release'] = 'r1';
+      },
+      'The image that was built does not carry the labels of this release.',
+    ],
+  ])('is refused when it %s', async (_, change, reason) => {
+    const server = await startApps();
+    await server.live();
+    const present = await containers(server);
+    server.builder.onBuilt = (id) => change(server, id);
+    const operation = await server.ended(await server.deploy());
+    expect(operation).toMatchObject({
+      status: 'failed',
+      error: { code: 'engine_failed' },
+      result: { failure: { reason } },
+    });
+    expect(await containers(server)).toEqual(present);
+    expect(releases(server.store)).toEqual(['r2 failed', 'r1 live']);
   });
 });
 
@@ -300,6 +370,74 @@ describe('a release that fails', () => {
     server.engine.removeContainer = remove;
     await until(server.timer, () => server.store.apps.reservedMiB() === 300);
     expect(await containers(server)).toEqual(['r2 api running', 'r2 web running']);
+  });
+});
+
+describe('a store that fails for a while', () => {
+  /** A server that has finished everything it does after a start. */
+  const settled = async (): Promise<AppsServer> => {
+    const server = await startApps();
+    const later = server.timer.now().getTime() + 2 * RECOVERY_RETRY_MS;
+    await until(server.timer, () => server.timer.now().getTime() > later);
+    return server;
+  };
+
+  it('gives a failed release up later, with its reason, without a restart', async () => {
+    const server = await settled();
+    await server.live();
+    const refusals = failing(3);
+    before(server.store.apps, 'fail', refusals.step);
+    server.prober.failing.add('api');
+
+    const operation = await server.ended(await server.deploy());
+
+    expect(operation).toMatchObject({ status: 'failed', error: { code: 'unhealthy' } });
+    expect(releases(server.store)).toEqual(['r2 probing', 'r1 live']);
+    server.prober.failing.clear();
+    const early = await server.post('/apps/shop/deploy', { sourceId: server.source() });
+    expect(early.statusCode).toBe(409);
+    expect(early.json()).toMatchObject({ error: { code: 'conflict' } });
+
+    await until(server.timer, () => server.store.apps.reservedMiB() === 300);
+    expect(refusals.count()).toBe(4);
+    expect(server.store.apps.releases('shop')[0]).toMatchObject({
+      state: 'failed',
+      errorCode: 'unhealthy',
+      failure: { service: 'api' },
+    });
+    expect(await containers(server)).toEqual(['r1 api running', 'r1 web running']);
+    expect(server.log.text()).not.toContain('hunter2');
+    expect(await server.live()).toBe('r3');
+  });
+
+  it('gives up a release whose operation could not begin, and cancels its builds', async () => {
+    const server = await settled();
+    before(server.store.operations, 'claim', failing(1).step);
+    server.builder.onBuild = never;
+
+    const operation = await server.ended(await server.deploy());
+
+    expect(operation).toMatchObject({ status: 'failed', error: { code: 'internal' } });
+    await until(server.timer, () => server.store.apps.reservedMiB() === 0);
+    expect(releases(server.store)).toEqual(['r1 failed']);
+    await until(server.timer, () => server.store.builds.unfinishedInRelease('shop', 'r1') === 0);
+    server.builder.onBuild = async () => {};
+    expect(await server.live()).toBe('r2');
+  });
+
+  it('frees the memory of a start that could not begin', async () => {
+    const server = await settled();
+    await server.live();
+    await server.ended(
+      (await server.post('/apps/shop/stop')).json<{ operation: Operation }>().operation,
+    );
+    before(server.store.operations, 'claim', failing(1).step);
+    const start = await server.post('/apps/shop/start');
+    expect(server.store.apps.reservedMiB()).toBe(300);
+    const { operation } = start.json<{ operation: Operation }>();
+    expect(await server.ended(operation)).toMatchObject({ status: 'failed' });
+    await until(server.timer, () => server.store.apps.reservedMiB() === 0);
+    expect(await containers(server)).toEqual(['r1 api exited', 'r1 web exited']);
   });
 });
 

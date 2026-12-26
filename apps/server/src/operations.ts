@@ -3,7 +3,7 @@ import type { ErrorCode, Operation } from '@its-hosted/contracts';
 import type { Clock } from './clock.js';
 import { ApiError } from './errors.js';
 import type { Store } from './store/store.js';
-import type { OperationRecord } from './store/operations.js';
+import type { OperationRecord, OperationUpdate } from './store/operations.js';
 
 export function newOperationId(): string {
   return `op_${randomBytes(16).toString('hex')}`;
@@ -62,6 +62,8 @@ export class OperationRunner {
   readonly #clock: Clock;
   readonly #onUnexpectedError: UnexpectedErrorHandler;
   readonly #active = new Set<Promise<void>>();
+  /** How operations ended whose end could not be stored. In the store they are still queued or running. */
+  readonly #unstored = new Map<string, OperationUpdate>();
   readonly #stopping = new AbortController();
 
   constructor(store: Store, clock: Clock, onUnexpectedError: UnexpectedErrorHandler = () => {}) {
@@ -98,7 +100,8 @@ export class OperationRunner {
    * queued, because that process withdrew it.
    */
   adopt(id: string, work: OperationWork): Promise<void> {
-    if (this.#stopping.signal.aborted) return Promise.resolve();
+    // One that has ended here must not run, although the store still says it is queued.
+    if (this.#stopping.signal.aborted || this.#unstored.has(id)) return Promise.resolve();
     return this.#launch(id, work);
   }
 
@@ -112,41 +115,64 @@ export class OperationRunner {
   async stop(): Promise<void> {
     this.#stopping.abort();
     await Promise.all(this.#active);
+    this.storeEnds();
+  }
+
+  /**
+   * Tries again to store how operations ended, after the store had refused it. Until then they count as running, so
+   * whoever has a timer calls this regularly. Never throws.
+   */
+  storeEnds(): void {
+    for (const [id, end] of this.#unstored) {
+      try {
+        this.#store.operations.update(id, end);
+        this.#unstored.delete(id);
+      } catch {
+        // Reported when it failed first. The next call tries again.
+      }
+    }
   }
 
   async #run(id: string, work: OperationWork): Promise<void> {
     // Store transactions are synchronous, so by now the insert is either committed or rolled back.
     await Promise.resolve();
-    if (this.#store.operations.get(id) === undefined) return;
+    let end: OperationUpdate;
     try {
+      if (this.#store.operations.get(id) === undefined) return;
       this.#stopping.signal.throwIfAborted();
       if (!this.#store.operations.claim(id, this.#now())) return;
       const result = await work(this.#stopping.signal);
-      this.#store.operations.update(id, {
+      end = {
         status: 'succeeded',
         updatedAt: this.#now(),
         ...(result === undefined ? {} : { result }),
-      });
+      };
     } catch (error) {
-      const known = error instanceof ApiError;
-      const interrupted = !known && this.#stopping.signal.aborted;
-      if (!known && !interrupted) this.#onUnexpectedError(error, id);
-      try {
-        this.#store.operations.update(id, {
-          status: 'failed',
-          updatedAt: this.#now(),
-          ...(interrupted
-            ? { errorCode: 'interrupted', errorMessage: INTERRUPTED_MESSAGE }
-            : {
-                errorCode: known ? error.code : 'internal',
-                errorMessage: known ? error.message : 'The operation failed.',
-              }),
-          ...(error instanceof OperationFailedError ? { result: error.result } : {}),
-        });
-      } catch (storeError) {
-        this.#onUnexpectedError(storeError, id);
-      }
+      end = this.#failure(error, id);
     }
+    try {
+      this.#store.operations.update(id, end);
+    } catch (error) {
+      this.#onUnexpectedError(error, id);
+      this.#unstored.set(id, end);
+    }
+  }
+
+  #failure(error: unknown, id: string): OperationUpdate {
+    const known = error instanceof ApiError;
+    const interrupted = !known && this.#stopping.signal.aborted;
+    if (!known && !interrupted) this.#onUnexpectedError(error, id);
+    return {
+      status: 'failed',
+      updatedAt: this.#now(),
+      ...(interrupted
+        ? { errorCode: 'interrupted', errorMessage: INTERRUPTED_MESSAGE }
+        : {
+            errorCode: known ? error.code : 'internal',
+            errorMessage: known ? error.message : 'The operation failed.',
+          }),
+      ...(error instanceof OperationFailedError ? { result: error.result } : {}),
+    };
   }
 
   #now(): string {

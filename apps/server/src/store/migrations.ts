@@ -165,6 +165,8 @@ export const MIGRATIONS: readonly Migration[] = [
         images TEXT NOT NULL DEFAULT '{}',
         network_id TEXT,
         containers TEXT NOT NULL DEFAULT '{}',
+        -- 1 once this network and these containers passed their checks. Recording others sets it back to 0.
+        checked INTEGER NOT NULL DEFAULT 0,
         -- Memory its containers may use. Counted against the budget until they are stopped or removed.
         reserved_mib INTEGER NOT NULL DEFAULT 0,
         error_code TEXT,
@@ -178,6 +180,9 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE UNIQUE INDEX releases_live ON releases (app) WHERE state = 'live';
       CREATE UNIQUE INDEX releases_unfinished ON releases (app)
         WHERE state IN ('building', 'starting', 'probing', 'switching');
+
+      -- The digest of the image's manifest: the id Docker gives the image in its containerd image store.
+      ALTER TABLE builds ADD COLUMN image_digest TEXT;
     `,
   },
 ];

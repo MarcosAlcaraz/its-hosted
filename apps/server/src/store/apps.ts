@@ -43,6 +43,8 @@ export interface ReleaseRecord {
   networkId: string | null;
   /** Container id of each service, once created. */
   containers: ReadonlyMap<string, string>;
+  /** Whether this network and these containers passed their checks. Those created since then did not. */
+  checked: boolean;
   /** Memory its containers may use, counted against the budget until they are stopped or removed. */
   reservedMiB: number;
   errorCode: ErrorCode | null;
@@ -80,6 +82,7 @@ interface ReleaseRow {
   images: string;
   network_id: string | null;
   containers: string;
+  checked: number;
   reserved_mib: number;
   error_code: ErrorCode | null;
   error_message: string | null;
@@ -184,6 +187,28 @@ export class AppRepository {
     return rows.map(toRelease);
   }
 
+  /**
+   * Apps that no operation is changing, although something about them is not finished: a deletion that has begun, a
+   * release that is neither live nor over, memory still reserved for containers that should not run, or a running
+   * release that has not passed its checks.
+   */
+  unsettled(): string[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT DISTINCT a.name FROM apps a LEFT JOIN releases r ON r.app = a.name
+         WHERE (a.state = 'deleting'
+             OR r.state IN ${UNFINISHED}
+             OR (r.state IN ('retired', 'failed') AND r.reserved_mib > 0)
+             OR (r.state = 'live' AND a.state = 'stopped' AND r.reserved_mib > 0)
+             OR (r.state = 'live' AND a.state = 'running' AND r.checked = 0))
+           AND NOT EXISTS (SELECT 1 FROM operations o
+             WHERE o.status IN ('queued', 'running') AND o.kind LIKE 'app.%' AND o.target = a.name)
+         ORDER BY a.name`,
+      )
+      .all() as unknown as { name: string }[];
+    return rows.map((row) => row.name);
+  }
+
   /** Moves a release to its next state. Throws when it is not in the expected one. */
   advance(id: number, from: UnfinishedState, to: UnfinishedState, time: string): void {
     const result = this.#db
@@ -202,7 +227,7 @@ export class AppRepository {
       .run(time, app);
     const result = this.#db
       .prepare(
-        `UPDATE releases SET state = 'live', updated_at = ? WHERE id = ? AND state = 'switching'`,
+        `UPDATE releases SET state = 'live', checked = 1, updated_at = ? WHERE id = ? AND state = 'switching'`,
       )
       .run(time, id);
     if (Number(result.changes) !== 1) throw new Error('The release is not in state switching.');
@@ -228,11 +253,15 @@ export class AppRepository {
     this.#db.prepare('UPDATE releases SET images = ? WHERE id = ?').run(fromMap(images), id);
   }
 
-  /** Records the network of a release and the containers created on it so far. */
+  /** Records the network of a release and the containers created on it so far. They have not passed any check yet. */
   setRuntime(id: number, networkId: string | null, containers: ReadonlyMap<string, string>): void {
     this.#db
-      .prepare('UPDATE releases SET network_id = ?, containers = ? WHERE id = ?')
+      .prepare('UPDATE releases SET network_id = ?, containers = ?, checked = 0 WHERE id = ?')
       .run(networkId, fromMap(containers), id);
+  }
+
+  setChecked(id: number, checked: boolean): void {
+    this.#db.prepare('UPDATE releases SET checked = ? WHERE id = ?').run(checked ? 1 : 0, id);
   }
 
   setReserved(id: number, memoryMiB: number): void {
@@ -281,6 +310,7 @@ function toRelease(row: ReleaseRow): ReleaseRecord {
     images: toMap(row.images),
     networkId: row.network_id,
     containers: toMap(row.containers),
+    checked: row.checked === 1,
     reservedMiB: row.reserved_mib,
     errorCode: row.error_code,
     errorMessage: row.error_message,

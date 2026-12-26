@@ -4,6 +4,7 @@ import { isEngineError } from '../engine/errors.js';
 import type { ServiceSpec } from '../engine/spec.js';
 import { ApiError } from '../errors.js';
 import { isRoutePath } from '../gateway/config.js';
+import { hasTokenValue } from '../redact.js';
 import type { ServiceConfig } from '../store/apps.js';
 
 /** The container of one service, as the engine takes it. */
@@ -28,12 +29,40 @@ function invalid(message: string): ApiError {
   return new ApiError(400, 'invalid_manifest', message, 'Fix its-hosted.yaml and upload it again.');
 }
 
+function holdsToken(where: string): ApiError {
+  return invalid(
+    `${where} contains a client token of It's Hosted. Remove it, and revoke the token.`,
+  );
+}
+
+/**
+ * Refuses client token values anywhere in the configuration that is kept: routes, paths, and names and values of
+ * variables. It is public, and tokens of this server have no use in it.
+ */
+function refuseTokens(manifest: Manifest): void {
+  const { env = {}, services } = manifest;
+  const holds = (texts: readonly (string | undefined)[]): boolean =>
+    texts.some((text) => text !== undefined && hasTokenValue(text));
+  if (holds(Object.entries(env).flat())) {
+    throw holdsToken('The env of the app');
+  }
+  for (const [name, service] of Object.entries(services)) {
+    for (const field of ['route', 'health', 'path', 'dockerfile'] as const) {
+      if (holds([service[field]])) throw holdsToken(`The ${field} of service ${name}`);
+    }
+    if (holds(Object.entries(service.env ?? {}).flat())) {
+      throw holdsToken(`The env of service ${name}`);
+    }
+  }
+}
+
 /**
  * How the services of a manifest run, with the server's default limits filled in. Everything the engine and the
  * gateway would refuse later is refused here, before anything is built. The engine's own messages name declared fields
  * and never a value.
  */
 export function planServices(manifest: Manifest, engine: ContainerEngine): ServiceConfig[] {
+  refuseTokens(manifest);
   return Object.entries(manifest.services).map(([name, service]) => {
     for (const field of ['route', 'health'] as const) {
       const path = service[field];

@@ -11,19 +11,24 @@ import { EngineError, isEngineError } from '../engine/errors.js';
 import type { ReleaseRecord, ServiceConfig } from '../store/apps.js';
 import type { Store } from '../store/store.js';
 import { engineCode, ReleaseError } from './failure.js';
+import { OutputTail, type RecentOutput } from './output.js';
 import { serviceSpec } from './plan.js';
 
-/** How long a container of a replaced or stopped release has to end after SIGTERM. */
-const STOP_SECONDS = 10;
+/**
+ * How long a container of a replaced or stopped release has to end after SIGTERM. Well inside the eight seconds the
+ * server gives itself to stop, because it waits for a container that Docker is stopping.
+ */
+export const STOP_SECONDS = 5;
 
 /** What must stay when the leftovers of an app are removed. */
 export interface Keep {
   /** The current release: its recorded containers and network stay. */
   live: ReleaseRecord | undefined;
-  /** Images that kept releases use, by id. */
-  images: ReadonlySet<string>;
-  /** A release that is being built: its images stay, although they are not recorded yet. */
-  building: string | undefined;
+  /**
+   * Whether an image stays. Asked after Docker listed the images, because a release can be accepted and built while
+   * the containers are being removed.
+   */
+  image: (image: ImageSummary) => boolean;
   /** Releases whose containers get time to end before they are removed. */
   graceful: ReadonlySet<string>;
 }
@@ -33,7 +38,9 @@ export interface Keep {
  * are created, and only recorded containers are started: labels can be copied, ids cannot. Leftovers are found by
  * label, so what was created right before a crash, and never recorded, is removed too.
  *
- * Every call stops waiting for Docker when `signal` aborts.
+ * When `signal` aborts, reads stop waiting for Docker. A change that was already sent to Docker is waited for, whatever
+ * it takes, and no other is sent: the server releases its lock only after that, so nothing changes behind the back of
+ * the next server process.
  */
 export class ReleaseRuntime {
   readonly #engine: ContainerEngine;
@@ -56,7 +63,7 @@ export class ReleaseRuntime {
       const image = release.images.get(service.name);
       if (image === undefined) throw new Error('The release has a service without an image.');
       const created = await forService(service, () =>
-        untilAborted(this.#engine.createService(serviceSpec(app, name, service, image)), signal),
+        change(signal, () => this.#engine.createService(serviceSpec(app, name, service, image))),
       );
       containers.set(service.name, created.id);
       this.#store.apps.setRuntime(id, network.id, containers);
@@ -64,31 +71,44 @@ export class ReleaseRuntime {
     return this.#store.apps.release(id);
   }
 
-  /** Starts every container of a release. Those that already run stay as they are. */
+  /**
+   * Starts every container of a release, unless Docker would run it with other limits than the release has. Those that
+   * already run stay as they are.
+   */
   async start(release: ReleaseRecord, signal: AbortSignal): Promise<void> {
     await settleAll(
       release.services.map((service) =>
         forService(service, () =>
-          untilAborted(this.#engine.startContainer(containerOf(release, service)), signal),
+          change(signal, () =>
+            this.#engine.startContainer(containerOf(release, service), {
+              limits: service.resources,
+            }),
+          ),
         ),
       ),
     );
   }
 
   /**
-   * Starts the containers of a release that ran before. When its network or a container is gone, or Docker no longer
-   * holds them as they were created, all of them are created again from the stored configuration. Returns the release
-   * with the network and containers it has now.
+   * Starts the containers of a release that ran before. Returns false when its network or a container is gone, or
+   * Docker no longer holds them as they were created: the release then needs new ones, from `recreate`.
    */
-  async ensure(release: ReleaseRecord, signal: AbortSignal): Promise<ReleaseRecord> {
-    if (await this.#isIntact(release, signal)) {
-      try {
-        await this.start(release, signal);
-        return release;
-      } catch (error) {
-        if (!(error instanceof ReplacedError)) throw error;
-      }
+  async resume(release: ReleaseRecord, signal: AbortSignal): Promise<boolean> {
+    if (!(await this.#isIntact(release, signal))) return false;
+    try {
+      await this.start(release, signal);
+      return true;
+    } catch (error) {
+      if (error instanceof ReplacedError) return false;
+      throw error;
     }
+  }
+
+  /**
+   * Removes the network and containers of a release and starts new ones from its stored configuration. They answer to
+   * the same names as the old ones, so the release must not have any traffic. Returns the release with their ids.
+   */
+  async recreate(release: ReleaseRecord, signal: AbortSignal): Promise<ReleaseRecord> {
     const scope = { app: release.app, release: release.name };
     const [containers, networks] = await untilAborted(
       Promise.all([this.#engine.listContainers(scope), this.#engine.listNetworks(scope)]),
@@ -102,17 +122,15 @@ export class ReleaseRuntime {
     return created;
   }
 
-  /** Stops every container of a release and keeps them for a later start. Then its memory is free. */
+  /** Stops every container of a release and keeps them for a later start. */
   async halt(release: ReleaseRecord, signal: AbortSignal): Promise<void> {
     await settleAll(
       [...release.containers.values()].map((id) =>
-        ignoreMissing(
-          this.#engine.stopContainer(id, { timeoutSeconds: STOP_SECONDS, signal }),
-          signal,
+        ignoreMissing(signal, () =>
+          this.#engine.stopContainer(id, { timeoutSeconds: STOP_SECONDS }),
         ),
       ),
     );
-    this.#store.apps.setReserved(release.id, 0);
   }
 
   /** Removes every container, network and image of an app except those to keep. Tries all of them before it rejects. */
@@ -133,9 +151,8 @@ export class ReleaseRuntime {
     const images = await this.images(app, signal);
     await settleAll(
       images
-        .filter((image) => !keep.images.has(image.id))
-        .filter((image) => keep.building === undefined || image.release !== keep.building)
-        .map((image) => ignoreMissing(this.#engine.removeImage(image.id), signal)),
+        .filter((image) => !keep.image(image))
+        .map((image) => ignoreMissing(signal, () => this.#engine.removeImage(image.id))),
     );
   }
 
@@ -148,13 +165,16 @@ export class ReleaseRuntime {
   }
 
   /** The recent output of a container. Untrusted text. */
-  output(id: string, lines: number, signal: AbortSignal): Promise<string> {
-    return untilAborted(this.#engine.containerLogs(id, { tail: lines, signal }), signal);
+  async output(id: string, lines: number, signal: AbortSignal): Promise<RecentOutput> {
+    const tail = new OutputTail(lines);
+    const onOutput = (chunk: Buffer): void => tail.append(chunk);
+    await untilAborted(this.#engine.containerLogs(id, { tail: lines, onOutput, signal }), signal);
+    return tail.result();
   }
 
   async #createNetwork(app: string, release: string, signal: AbortSignal): Promise<NetworkSummary> {
     try {
-      return await untilAborted(this.#engine.createNetwork({ app, release }), signal);
+      return await change(signal, () => this.#engine.createNetwork({ app, release }));
     } catch (error) {
       if (!isEngineError(error, 'engine_failed')) throw error;
       // Docker's default address pools allow roughly 30 networks. It says so only in text that is not passed on.
@@ -190,21 +210,21 @@ export class ReleaseRuntime {
     signal: AbortSignal,
   ): Promise<void> {
     if (graceful && container.state === 'running') {
-      await ignoreMissing(
-        this.#engine.stopContainer(container.id, { timeoutSeconds: STOP_SECONDS, signal }),
-        signal,
+      await ignoreMissing(signal, () =>
+        this.#engine.stopContainer(container.id, { timeoutSeconds: STOP_SECONDS }),
       );
     }
-    signal.throwIfAborted();
-    await ignoreMissing(this.#engine.removeContainer(container.id, { force: true }), signal);
+    await ignoreMissing(signal, () => this.#engine.removeContainer(container.id, { force: true }));
   }
 
   /** The gateway leaves each network first: Docker keeps a network that a container still uses. */
   async #removeNetworks(networks: readonly NetworkSummary[], signal: AbortSignal): Promise<void> {
     if (networks.length === 0) return;
-    await untilAborted(this.#engine.detachGateway(this.#gateway, networks, { signal }), signal);
+    await change(signal, () => this.#engine.detachGateway(this.#gateway, networks));
     await settleAll(
-      networks.map((network) => ignoreMissing(this.#engine.removeNetwork(network.id), signal)),
+      networks.map((network) =>
+        ignoreMissing(signal, () => this.#engine.removeNetwork(network.id)),
+      ),
     );
   }
 }
@@ -237,10 +257,19 @@ async function settleAll(calls: readonly Promise<unknown>[]): Promise<void> {
   }
 }
 
+/**
+ * Sends a change to Docker, unless `signal` has aborted, and waits until Docker has made or refused it, also when
+ * `signal` aborts meanwhile: an abandoned request could still take effect after the next server compared the apps.
+ */
+async function change<T>(signal: AbortSignal, call: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return call();
+}
+
 /** The object may be gone already, for example because an earlier attempt removed it. */
-async function ignoreMissing(call: Promise<void>, signal: AbortSignal): Promise<void> {
+async function ignoreMissing(signal: AbortSignal, call: () => Promise<void>): Promise<void> {
   try {
-    await untilAborted(call, signal);
+    await change(signal, call);
   } catch (error) {
     if (!isEngineError(error, 'not_found')) throw error;
   }

@@ -179,6 +179,33 @@ describe('operations', () => {
     });
   });
 
+  it('keeps trying to store how work ended, and does not run it again', async () => {
+    const { store, clock } = testServer();
+    const reported: unknown[] = [];
+    const runner = new OperationRunner(store, clock, (error) => reported.push(error));
+    const update = store.operations.update.bind(store.operations);
+    store.operations.update = () => {
+      throw new Error('The disk is full.');
+    };
+    let runs = 0;
+    const work = async () => ({ run: ++runs });
+    const { operation, done } = runner.start({ kind: 'a', target: 't', createdBy: null }, work);
+    await done;
+    runner.storeEnds();
+    expect(runner.get(operation.id)?.status).toBe('running');
+    expect(reported).toHaveLength(1);
+
+    store.operations.update = update;
+    await runner.adopt(operation.id, work);
+    clock.advance(1_000);
+    runner.storeEnds();
+    expect(runner.get(operation.id)).toMatchObject({
+      status: 'succeeded',
+      result: { run: 1 },
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+  });
+
   it('runs work another process queued once, and never after it was withdrawn', async () => {
     const { store, clock } = testServer();
     const runner = new OperationRunner(store, clock);

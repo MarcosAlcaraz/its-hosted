@@ -49,6 +49,7 @@ Cambia las subredes solo si chocan con una red que ya usas.
 - Se conservan las últimas 5 versiones correctas. Una vuelta atrás arranca de nuevo una de ellas, con sus imágenes y su
   configuración, y pasa las mismas comprobaciones. No deshace los cambios en una base de datos externa.
 - Una app parada sigue parada cuando el servidor se reinicia, y conserva su dirección.
+- Un contenedor que se para tiene 5 segundos para terminar por sí mismo. Después Docker lo termina.
 
 ## Eliminar una app
 

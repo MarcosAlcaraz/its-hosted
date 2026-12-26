@@ -52,6 +52,8 @@ export class ImageBuilder extends FakeBuilder {
   readonly failing = new Set<string>();
   /** Runs before each build ends. */
   onBuild: () => Promise<void> = async () => {};
+  /** Runs with the image of each build, before the server knows that the build ended. */
+  onBuilt: (id: string) => void = () => {};
 
   constructor(private readonly host: FakeDockerHost) {
     super();
@@ -64,7 +66,9 @@ export class ImageBuilder extends FakeBuilder {
       options.onOutput(Buffer.from('#5 [build 2/2] RUN pnpm build\ncompile error\n#5 ERROR: x\n'));
       throw new BuildError('build_failed', 'The build failed.');
     }
-    return { imageId: this.host.addImage({ tags: [job.image], labels: { ...job.labels } }) };
+    const imageId = this.host.addImage({ tags: [job.image], labels: { ...job.labels } });
+    this.onBuilt(imageId);
+    return { imageId };
   }
 }
 
@@ -310,6 +314,35 @@ export async function containers(server: AppsServer, app = 'shop'): Promise<stri
 
 export function stateOf(store: Store, app = 'shop'): ReleaseState | undefined {
   return store.apps.releases(app)[0]?.state;
+}
+
+/** Whether Caddy listens on the private port of an app now, whatever it routes there. */
+export function isServed({ caddy }: AppsServer, app = 'shop'): boolean {
+  return JSON.stringify(caddy.running).includes(`"app-${app}"`);
+}
+
+/** Makes a method of the engine or the store wait, or fail, before it does its work. */
+export function before<T extends object, K extends keyof T>(
+  target: T,
+  method: K,
+  step: (...args: Parameters<Extract<T[K], (...args: never[]) => unknown>>) => unknown,
+): void {
+  const original = (target[method] as (...args: unknown[]) => unknown).bind(target);
+  target[method] = ((...args: never[]) => {
+    const waiting = step(...(args as Parameters<typeof step>));
+    return waiting instanceof Promise ? waiting.then(() => original(...args)) : original(...args);
+  }) as T[K];
+}
+
+/** A step that throws the first `times` times, as a store that cannot write for a while does. */
+export function failing(times: number): { step: () => void; count: () => number } {
+  let calls = 0;
+  return {
+    step: () => {
+      if (++calls <= times) throw new Error('hunter2-do-not-repeat');
+    },
+    count: () => calls,
+  };
 }
 
 /** A promise that never settles, as for a process that ended while it waited. */

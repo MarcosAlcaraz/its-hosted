@@ -14,10 +14,11 @@ import {
   type ServiceStatus,
 } from '@its-hosted/contracts';
 import { isIP } from 'node:net';
+import { untilAborted } from '../abort.js';
 import { BuildError } from '../builds/builder.js';
 import { BuildsStoppingError, type BuildService } from '../builds/service.js';
 import type { Timer } from '../clock.js';
-import type { ContainerEngine, GatewayContainer } from '../engine/engine.js';
+import type { ContainerEngine, GatewayContainer, ImageSummary } from '../engine/engine.js';
 import { EngineError, isEngineError } from '../engine/errors.js';
 import { ApiError } from '../errors.js';
 import type { Route, Upstream } from '../gateway/config.js';
@@ -25,18 +26,18 @@ import type { Gateway, ReleaseActivation } from '../gateway/gateway.js';
 import type { PortAllocator } from '../gateway/ports.js';
 import type { ProbeResult, RunningCheck } from '../gateway/probe.js';
 import { OperationFailedError, type OperationRunner, type OperationWork } from '../operations.js';
+import { replaceTokenValues } from '../redact.js';
 import type { AppRecord, ReleaseRecord, ServiceConfig } from '../store/apps.js';
 import type { Store } from '../store/store.js';
 import { DELETE_KIND } from './deletion.js';
 import {
   engineCode,
   explainError,
-  isTransient,
   ReleaseBuildError,
   ReleaseError,
   type Explanation,
 } from './failure.js';
-import { recentOutput } from './output.js';
+import type { RecentOutput } from './output.js';
 import { planServices, totalMemoryMiB } from './plan.js';
 import { ReleaseRuntime } from './runtime.js';
 
@@ -49,12 +50,36 @@ export const FAILURES_KEPT = 5;
 export const DEFAULT_DRAIN_MS = 10_000;
 /** How often the server looks for deletions requested with the admin CLI. */
 export const DELETION_POLL_MS = 1_000;
-/** How long the server waits before it tries again to recover an app after Docker or the gateway failed. */
+/** How long the server waits before it tries again to recover an app. The wait doubles with each failure in a row. */
 export const RECOVERY_RETRY_MS = 30_000;
+/** The longest wait between two attempts. The server never gives up. */
+export const RECOVERY_RETRY_MAX_MS = 5 * 60_000;
+/** How often a status is read again because the app changed while Docker answered. */
+const STATUS_ATTEMPTS = 5;
 
-const INTERRUPTED_REASON = 'The server stopped before the release was live.';
+const START_KIND = 'app.start';
+
+const INTERRUPTED: ReleaseEnd = releaseEnd(
+  'interrupted',
+  'The server stopped before the release was live.',
+);
+const UNRECORDED: ReleaseEnd = releaseEnd(
+  'internal',
+  'The server could not store a step of the release, so it was given up.',
+);
 const LEFTOVERS_NOTICE =
   'Some containers, networks or images of replaced releases are still there. The server tries again to remove them.';
+
+/** How a release failed, as it is stored. */
+type ReleaseEnd = Pick<Explanation, 'code' | 'message' | 'failure'>;
+
+function releaseEnd(code: ReleaseEnd['code'], reason: string): ReleaseEnd {
+  return {
+    code,
+    message: reason,
+    failure: { service: null, reason, lines: [], untrusted: true },
+  };
+}
 
 /** Called with errors of work nobody waits for. Log only `describeError(error)`. App names are checked names. */
 export type AppErrorHandler = (error: unknown, app: string | null) => void;
@@ -101,8 +126,12 @@ export class AppService {
   readonly #stopping = new AbortController();
   /** The last work on each app's containers that is running or waiting. */
   readonly #queues = new Map<string, Promise<void>>();
-  /** Apps to compare with Docker: all of them at start, later those whose clean-up failed. */
-  readonly #unsettled = new Set<string>();
+  /** Apps to compare with Docker, and when: all of them at start, later those with something left to do. */
+  readonly #unsettled = new Map<string, number>();
+  /** How often in a row the recovery of an app has failed. */
+  readonly #failures = new Map<string, number>();
+  /** Why releases failed whose end could not be stored. */
+  readonly #unrecorded = new Map<number, ReleaseEnd>();
   readonly #recovering = new Set<Promise<void>>();
   #watcher: Promise<void> | undefined;
 
@@ -128,24 +157,9 @@ export class AppService {
   start(): void {
     if (this.#watcher !== undefined) throw new Error('The apps are already started.');
     this.#store.transaction(() => {
-      for (const release of this.#store.apps.unfinished()) {
-        for (const id of this.#store.builds.idsOfRelease(release.app, release.name)) {
-          this.#builds.cancel(id);
-        }
-        const failure = {
-          service: null,
-          reason: INTERRUPTED_REASON,
-          lines: [],
-          untrusted: true as const,
-        };
-        this.#store.apps.fail(
-          release.id,
-          { code: 'interrupted', message: INTERRUPTED_REASON, failure },
-          this.#now(),
-        );
-      }
+      for (const release of this.#store.apps.unfinished()) this.#giveUp(release, INTERRUPTED);
     });
-    for (const app of this.#store.apps.list()) this.#unsettled.add(app.name);
+    this.#unsettleAll();
     this.#watcher = this.#watch();
   }
 
@@ -161,19 +175,46 @@ export class AppService {
   }
 
   async status(name: string): Promise<AppStatus> {
+    for (let attempt = 1; ; attempt++) {
+      const { live, identity, status } = this.#stored(name);
+      if (live === undefined) return { ...status, services: [] };
+      const services = await Promise.all(
+        live.services.map((service) => this.#serviceStatus(live, service)),
+      );
+      // The app may have changed while Docker answered. What is returned was stored at one moment, and its services
+      // are always those of the release it names.
+      const now = this.#stored(name);
+      if (now.identity === identity) return { ...now.status, services };
+      if (attempt === STATUS_ATTEMPTS) return { ...status, services };
+    }
+  }
+
+  /**
+   * What the store says about an app, read without letting other work of this process in between. `identity` changes
+   * when the app's state, its current release or the containers of that release do.
+   */
+  #stored(name: string): {
+    live: ReleaseRecord | undefined;
+    identity: string;
+    status: Omit<AppStatus, 'services'>;
+  } {
     const app = this.#existing(name);
     const live = this.#store.apps.live(name);
-    const services =
-      live === undefined
-        ? []
-        : await Promise.all(live.services.map((service) => this.#serviceStatus(live, service)));
     const active = this.#store.operations.activeForApp(name);
     return {
-      ...this.#summary(app),
-      services,
-      releases: this.#store.apps.releases(name).map(toRelease),
-      operation: active === undefined ? null : { id: active.id, kind: active.kind },
-      notices: [EPHEMERAL_DATA_NOTICE],
+      live,
+      identity: JSON.stringify([
+        app.state,
+        live?.id,
+        live?.networkId,
+        ...(live?.containers.values() ?? []),
+      ]),
+      status: {
+        ...this.#summary(app),
+        releases: this.#store.apps.releases(name).map(toRelease),
+        operation: active === undefined ? null : { id: active.id, kind: active.kind },
+        notices: [EPHEMERAL_DATA_NOTICE],
+      },
     };
   }
 
@@ -200,8 +241,8 @@ export class AppService {
     const services = await Promise.all(
       wanted.map(async (service) => {
         const id = live.containers.get(service.name);
-        const text = id === undefined ? '' : await this.#output(id, limit, signal);
-        return { service: service.name, ...recentOutput(text, limit) };
+        const output = id === undefined ? NO_OUTPUT : await this.#output(id, limit, signal);
+        return { service: service.name, ...output };
       }),
     ).catch((error: unknown) => {
       if (error instanceof EngineError) {
@@ -313,10 +354,11 @@ export class AppService {
             this.#store.apps.setState(app, 'stopped', this.#now()),
           );
           await this.#runtime.halt(this.#store.apps.release(live.id), signal);
+          this.#store.apps.setReserved(live.id, 0);
           return { app, release: live.name };
         } catch (error) {
           signal.throwIfAborted();
-          if (this.#store.apps.get(app)?.state === 'stopped') this.#unsettled.add(app);
+          // When its containers may still run, they still count memory, so the server finishes it (`unsettled`).
           throw this.#failed(error, live);
         }
       });
@@ -328,7 +370,7 @@ export class AppService {
     return this.#store.transaction(() => {
       const live = this.#current(app);
       if (live.reservedMiB === 0) this.#reserve(live);
-      return this.#begin('app.start', app, createdBy, (signal) => this.#start(live, signal));
+      return this.#begin(START_KIND, app, createdBy, (signal) => this.#start(live, signal));
     });
   }
 
@@ -371,8 +413,8 @@ export class AppService {
     } catch (error) {
       // The next start of the server fails this release and removes what it left.
       signal.throwIfAborted();
-      const explained = await this.#explain(error, id, signal);
-      this.#store.apps.fail(id, explained, this.#now());
+      const explained = await this.#explain(error, release, signal);
+      this.#fail(release, explained);
       await this.#clean(app, signal);
       throw toOperationError(explained, release);
     }
@@ -399,7 +441,8 @@ export class AppService {
         }),
       );
     } catch (error) {
-      cancelAll();
+      // A stop of the server ends the builds itself, and the next start cancels those that were queued.
+      if (!signal.aborted) cancelAll();
       throw error;
     }
     const failed =
@@ -407,26 +450,36 @@ export class AppService {
       ended.find((build) => build.status !== 'succeeded');
     if (failed !== undefined) throw new ReleaseBuildError(failed);
 
-    // The tag ends in 128 random bits of the build, so it names this build's image only. From here on, the id Docker
-    // gives that image is used, which nobody can point at another image.
     const present = await this.#runtime.images(release.app, signal);
     const images = new Map(
-      ended.map((build) => {
-        const image = present.find(({ tags }) => tags.includes(build.image));
-        if (image === undefined) {
-          throw new ReleaseError(
-            'engine_failed',
-            build.service,
-            'The image was built, but Docker does not have it.',
-          );
-        }
-        return [build.service, image.id] as const;
-      }),
+      ended.map((build) => [build.service, this.#builtImage(release, build, present)] as const),
     );
     this.#store.transaction(() => {
       this.#store.apps.setImages(release.id, images);
       this.#store.apps.advance(release.id, 'building', 'starting', this.#now());
     });
+  }
+
+  /**
+   * The id Docker gives to the image a build made. It is one of the digests that the builder reported, depending on
+   * Docker's image store. The tag proves nothing: anyone with Docker access can move it, together with the labels, to
+   * another image after the build.
+   */
+  #builtImage(release: ReleaseRecord, build: Build, present: readonly ImageSummary[]): string {
+    const record = this.#store.builds.get(build.id);
+    const image = present.find(({ id }) => id === record?.imageId || id === record?.imageDigest);
+    const refuse = (reason: string): never => {
+      throw new ReleaseError('engine_failed', build.service, reason);
+    };
+    if (image === undefined) return refuse('The image was built, but Docker does not have it.');
+    if (
+      image.app !== release.app ||
+      image.release !== release.name ||
+      image.service !== build.service
+    ) {
+      return refuse('The image that was built does not carry the labels of this release.');
+    }
+    return image.id;
   }
 
   /** A kept release whose images somebody removed from Docker cannot be used again. */
@@ -448,24 +501,45 @@ export class AppService {
     const wasRunning = this.#store.apps.get(app)?.state === 'running';
     try {
       await this.#clean(app, signal);
-      const release = await this.#runtime.ensure(this.#store.apps.release(id), signal);
+      const release = await this.#revive(this.#store.apps.release(id), signal);
       await this.#activate(release, signal, {
-        onCommit: () => this.#store.apps.setState(app, 'running', this.#now()),
+        onCommit: () => {
+          this.#store.apps.setState(app, 'running', this.#now());
+          this.#store.apps.setChecked(id, true);
+        },
       });
       return this.#result(live, []);
     } catch (error) {
       // The next start of the server stops the containers of an app that is still stopped.
       signal.throwIfAborted();
-      const explained = await this.#explain(error, id, signal);
+      const explained = await this.#explain(error, live, signal);
+      // An app that was running stays so. If it lost its traffic, the server tries again to give it back (`unsettled`).
       if (!wasRunning) {
         try {
           await this.#runtime.halt(this.#store.apps.release(id), signal);
+          this.#store.apps.setReserved(id, 0);
         } catch (haltError) {
           this.#unsettle(app, haltError, signal);
         }
       }
       throw toOperationError(explained, live);
     }
+  }
+
+  /**
+   * Runs the containers of a release that was live before, creating them again when they are not what they were. The
+   * gateway dials a service by a name that new containers take over, so the app loses its traffic before they exist,
+   * and only `#activate` gives it back. Returns the release as it is then: `checked` tells whether it kept its traffic.
+   */
+  async #revive(live: ReleaseRecord, signal: AbortSignal): Promise<ReleaseRecord> {
+    if (await this.#runtime.resume(live, signal)) return live;
+    signal.throwIfAborted();
+    // When the signal aborts, the gateway still ends this change on its own, before it stops.
+    await untilAborted(
+      this.#gateway.setRoutes(live.app, [], () => this.#store.apps.setChecked(live.id, false)),
+      signal,
+    );
+    return this.#runtime.recreate(this.#store.apps.release(live.id), signal);
   }
 
   /**
@@ -476,13 +550,15 @@ export class AppService {
   async #delete(app: string, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     const record = this.#existing(app);
+    // There are none, unless the store failed before and left a release unfinished. They must have ended at the end.
+    for (const release of this.#store.apps.releases(app)) this.#cancelBuilds(release);
     if (record.state !== 'deleting') {
       const mark = (): void => this.#store.apps.setState(app, 'deleting', this.#now());
       if (!(await this.#gateway.releaseApp(app, mark))) mark();
     }
     await this.#runtime.clean(
       app,
-      { live: undefined, images: new Set(), building: undefined, graceful: new Set() },
+      { live: undefined, image: () => false, graceful: new Set() },
       signal,
     );
     this.#store.transaction(() => {
@@ -507,18 +583,22 @@ export class AppService {
 
   async #watch(): Promise<void> {
     const signal = this.#stopping.signal;
-    let recoverAt = 0;
+    // If the previous process was killed, Docker may still have been working on its last requests during the first
+    // comparison. So every app is compared once more.
+    let compareAgainAt = this.#timer.now().getTime() + RECOVERY_RETRY_MS;
     while (!signal.aborted) {
+      this.#operations.storeEnds();
       try {
         this.#adoptDeletions();
+        this.#findUnsettled();
+        if (this.#timer.now().getTime() >= compareAgainAt) {
+          this.#unsettleAll();
+          compareAgainAt = Infinity;
+        }
       } catch (error) {
         this.#onUnexpectedError(error, null);
       }
-      const now = this.#timer.now().getTime();
-      if (now >= recoverAt) {
-        recoverAt = now + RECOVERY_RETRY_MS;
-        this.#recoverUnsettled();
-      }
+      this.#recoverUnsettled();
       try {
         await this.#timer.sleep(DELETION_POLL_MS, signal);
       } catch {
@@ -539,8 +619,8 @@ export class AppService {
             signal.throwIfAborted();
             const explained = explainError(error);
             if (!explained.expected) this.#onUnexpectedError(error, target);
+            // Once begun, the server finishes it (`unsettled`).
             const begun = this.#store.apps.get(target)?.state === 'deleting';
-            if (begun) this.#unsettled.add(target);
             throw new ApiError(
               500,
               explained.code,
@@ -554,16 +634,38 @@ export class AppService {
     }
   }
 
+  #unsettleAll(): void {
+    for (const { name } of this.#store.apps.list()) this.#unsettleNow(name);
+  }
+
+  /** Has an app compared with Docker, unless that is planned already. */
+  #unsettleNow(app: string): void {
+    if (!this.#unsettled.has(app)) this.#unsettled.set(app, this.#timer.now().getTime());
+  }
+
+  /**
+   * Finds what no operation will finish any more, for example because the store failed when an operation ended or
+   * before its work began. It is read from the store each time, so no failure in this process can make it forget.
+   */
+  #findUnsettled(): void {
+    for (const app of this.#store.apps.unsettled()) {
+      if (!this.#queues.has(app)) this.#unsettleNow(app);
+    }
+  }
+
   #recoverUnsettled(): void {
-    for (const app of [...this.#unsettled]) {
+    const now = this.#timer.now().getTime();
+    for (const [app, at] of [...this.#unsettled]) {
+      if (at > now) continue;
       this.#unsettled.delete(app);
       void this.#exclusive(app, () => {
         // Only a recovery that has begun holds a stop. One behind an operation may wait long, and then does nothing.
-        const recovery = this.#recover(app).catch((error: unknown) => {
-          if (this.#stopping.signal.aborted) return;
-          this.#onUnexpectedError(error, app);
-          if (isTransient(error)) this.#unsettled.add(app);
-        });
+        const recovery = this.#recover(app).then(
+          () => {
+            if (!this.#unsettled.has(app)) this.#failures.delete(app);
+          },
+          (error: unknown) => this.#unsettle(app, error, this.#stopping.signal),
+        );
         this.#recovering.add(recovery);
         return recovery.finally(() => this.#recovering.delete(recovery));
       });
@@ -577,29 +679,60 @@ export class AppService {
     const record = this.#store.apps.get(app);
     if (record === undefined) return;
     if (record.state === 'deleting') return this.#delete(app, signal);
+    this.#giveUpOrphans(app);
     await this.#clean(app, signal);
     signal.throwIfAborted();
     const live = this.#store.apps.live(app);
     if (live === undefined) return;
-    if (record.state === 'stopped') return this.#runtime.halt(live, signal);
-    const release = await this.#runtime.ensure(live, signal);
-    if (!this.#isRouted(release)) await this.#activate(release, signal, {});
+    if (record.state === 'stopped') {
+      await this.#runtime.halt(live, signal);
+      this.#store.transaction(() => {
+        // A start that was accepted meanwhile has reserved this memory and waits behind this recovery.
+        if (this.#store.operations.activeForApp(app)?.kind === START_KIND) return;
+        this.#store.apps.setReserved(live.id, 0);
+      });
+      return;
+    }
+    const release = await this.#revive(live, signal);
+    // Also after a crash or a failed check in between, and whether or not the release has routes.
+    if (release.checked) return;
+    await this.#activate(release, signal, {
+      onCommit: () => this.#store.apps.setChecked(release.id, true),
+    });
   }
 
-  /**
-   * Whether the stored routes of an app lead to its current release. They do not after the release was created again on
-   * a new network, until it passed a new check: a crash or a service that is not ready yet can come in between.
-   */
-  #isRouted(release: ReleaseRecord): boolean {
-    const stored = this.#store.routing.listRoutedApps().find(({ app }) => app === release.app);
-    const routed = release.services.filter((service) => service.route !== null);
-    return (
-      (stored?.routes.length ?? 0) === routed.length &&
-      (stored?.routes ?? []).every(
-        ({ upstream }) =>
-          upstream.release === release.name && upstream.network === release.networkId,
-      )
-    );
+  /** Fails the unfinished release of an app that has no operation any more. */
+  #giveUpOrphans(app: string): void {
+    this.#store.transaction(() => {
+      if (this.#store.operations.activeForApp(app) !== undefined) return;
+      for (const release of this.#store.apps.unfinished()) {
+        if (release.app !== app) continue;
+        this.#giveUp(release, this.#unrecorded.get(release.id) ?? UNRECORDED);
+      }
+    });
+  }
+
+  /** Fails a release that nothing works on any more. Call it in a transaction. */
+  #giveUp(release: ReleaseRecord, end: ReleaseEnd): void {
+    this.#cancelBuilds(release);
+    this.#store.apps.fail(release.id, end, this.#now());
+    this.#unrecorded.delete(release.id);
+  }
+
+  #cancelBuilds(release: ReleaseRecord): void {
+    for (const id of this.#store.builds.idsOfRelease(release.app, release.name)) {
+      this.#builds.cancel(id);
+    }
+  }
+
+  /** Stores that a release failed. When the store refuses, the release is given up later, with this reason. */
+  #fail(release: ReleaseRecord, end: ReleaseEnd): void {
+    try {
+      this.#store.apps.fail(release.id, end, this.#now());
+    } catch (error) {
+      this.#onUnexpectedError(error, release.app);
+      this.#unrecorded.set(release.id, end);
+    }
   }
 
   // Parts --------------------------------------------------------------------------------------------------------------
@@ -668,15 +801,12 @@ export class AppService {
   /** Removes the leftovers of an app. It never rejects: what is left is tried again later. */
   async #clean(app: string, signal: AbortSignal): Promise<boolean> {
     try {
-      const { live, kept, building } = this.#store.transaction(() => this.#retain(app));
-      // Nobody can go back to a failed release, so its images go. A kept release may share them after a rollback.
-      const usable = kept.filter((release) => release.state !== 'failed');
+      const { live, kept } = this.#store.transaction(() => this.#retain(app));
       await this.#runtime.clean(
         app,
         {
           live,
-          images: new Set(usable.flatMap((release) => [...release.images.values()])),
-          building: building?.name,
+          image: (image) => this.#isNeeded(app, image),
           graceful: new Set(kept.filter((r) => r.state === 'retired').map((r) => r.name)),
         },
         signal,
@@ -697,6 +827,20 @@ export class AppService {
   }
 
   /**
+   * Whether a kept release may still use an image. Nobody can go back to a failed release, so its images go. A kept
+   * release may share them after a rollback. The images of a release that is being built are not recorded yet.
+   */
+  #isNeeded(app: string, image: ImageSummary): boolean {
+    return this.#store.apps
+      .releases(app)
+      .some(({ name, state, images }) =>
+        state === 'building'
+          ? image.release === name
+          : state !== 'failed' && [...images.values()].includes(image.id),
+      );
+  }
+
+  /**
    * Forgets the releases of an app past the limits, with their builds. Their images then belong to no release, so the
    * clean-up removes them, also when the server stops in between. A release that still counts memory is kept until its
    * containers are gone.
@@ -704,7 +848,6 @@ export class AppService {
   #retain(app: string): {
     live: ReleaseRecord | undefined;
     kept: ReleaseRecord[];
-    building: ReleaseRecord | undefined;
   } {
     const kept: ReleaseRecord[] = [];
     let successful = 0;
@@ -727,32 +870,37 @@ export class AppService {
       this.#builds.removeRelease(app, release.name);
       this.#store.apps.deleteRelease(release.id);
     }
-    return {
-      live: kept.find((release) => release.state === 'live'),
-      kept,
-      building: kept.find((release) => release.state === 'building'),
-    };
+    return { live: kept.find((release) => release.state === 'live'), kept };
   }
 
-  /** Reports work that failed and nobody waits for, and has the server try it again. */
+  /**
+   * Reports work that failed and nobody waits for, and has the server try it again, whatever the error was. It waits
+   * longer after each failure in a row, but never gives up.
+   */
   #unsettle(app: string, error: unknown, signal: AbortSignal): void {
     if (signal.aborted) return;
     this.#onUnexpectedError(error, app);
-    this.#unsettled.add(app);
+    if (this.#unsettled.has(app)) return;
+    const failures = this.#failures.get(app) ?? 0;
+    this.#failures.set(app, failures + 1);
+    const wait = Math.min(RECOVERY_RETRY_MS * 2 ** failures, RECOVERY_RETRY_MAX_MS);
+    this.#unsettled.set(app, this.#timer.now().getTime() + wait);
   }
 
-  /** What the client may see of an error, with the last lines of the service that failed. */
-  async #explain(error: unknown, releaseId: number, signal: AbortSignal): Promise<Explanation> {
+  /** What the client may see of an error, with the last lines of the service that failed. It never rejects. */
+  async #explain(
+    error: unknown,
+    { id, app }: ReleaseRecord,
+    signal: AbortSignal,
+  ): Promise<Explanation> {
     const explained = explainError(error);
     const { failure } = explained;
-    const { app, containers } = this.#store.apps.release(releaseId);
     if (!explained.expected) this.#onUnexpectedError(error, app);
     if (error instanceof ReleaseBuildError || failure.service === null) return explained;
-    const id = containers.get(failure.service);
-    if (id === undefined) return explained;
     try {
-      const text = await this.#output(id, FAILURE_LINES, signal);
-      failure.lines = recentOutput(text, FAILURE_LINES).lines;
+      const container = this.#store.apps.release(id).containers.get(failure.service);
+      if (container === undefined) return explained;
+      failure.lines = (await this.#output(container, FAILURE_LINES, signal)).lines;
     } catch (logError) {
       // The failure matters more than its log.
       if (!signal.aborted) this.#onUnexpectedError(logError, app);
@@ -766,11 +914,11 @@ export class AppService {
     return toOperationError(explained, release);
   }
 
-  async #output(id: string, lines: number, signal: AbortSignal): Promise<string> {
+  async #output(id: string, lines: number, signal: AbortSignal): Promise<RecentOutput> {
     try {
       return await this.#runtime.output(id, lines, signal);
     } catch (error) {
-      if (isEngineError(error, 'not_found')) return '';
+      if (isEngineError(error, 'not_found')) return NO_OUTPUT;
       throw error;
     }
   }
@@ -827,6 +975,14 @@ export class AppService {
     if (this.#store.apps.get(app)?.state === 'deleting') {
       throw new ApiError(409, 'conflict', 'The app is being deleted.');
     }
+    if (this.#store.apps.unfinished().some((release) => release.app === app)) {
+      throw new ApiError(
+        409,
+        'conflict',
+        'The server is still cleaning up a release of this app that failed.',
+        'Try again in a minute.',
+      );
+    }
   }
 
   /** Releases a rollback can use, newest first: every kept one before the current one. */
@@ -866,7 +1022,8 @@ export class AppService {
   async #serviceStatus(release: ReleaseRecord, service: ServiceConfig): Promise<ServiceStatus> {
     const status: ServiceStatus = {
       name: service.name,
-      route: service.route,
+      // Routes with a token value are refused, so this only changes one that was stored in spite of that.
+      route: service.route === null ? null : replaceTokenValues(service.route),
       port: service.port,
       state: 'missing',
       exitCode: null,
@@ -903,6 +1060,8 @@ export class AppService {
     return this.#timer.now().toISOString();
   }
 }
+
+const NO_OUTPUT: Readonly<RecentOutput> = Object.freeze({ lines: [], truncated: false });
 
 function containerId(release: ReleaseRecord, service: string): string {
   const id = release.containers.get(service);
@@ -949,10 +1108,14 @@ function unavailable(kept: readonly ReleaseRecord[]): ApiError {
   );
 }
 
-/** Errors of reading a source and of queueing its builds, as answers to the request. */
+/**
+ * Errors of reading a source and of queueing its builds, as answers to the request. A message about the manifest can
+ * repeat a route or the name of a variable, which the author may have filled with a token.
+ */
 export function toBuildApiError(error: unknown): unknown {
   if (error instanceof BuildError) {
-    return new ApiError(error.code === 'not_found' ? 404 : 400, error.code, error.message);
+    const message = replaceTokenValues(error.message);
+    return new ApiError(error.code === 'not_found' ? 404 : 400, error.code, message);
   }
   if (error instanceof BuildsStoppingError) return serverStopping();
   return error;

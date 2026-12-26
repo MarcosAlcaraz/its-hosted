@@ -163,7 +163,16 @@ export function buildApp(options: AppOptions): FastifyInstance {
   if (apps !== undefined) {
     // Before the build queue starts: builds of a release that was interrupted must not run.
     app.addHook('onReady', async () => apps.start());
-    app.addHook('preClose', () => apps.stop());
+    // All at once, because each may have to wait for Docker or Caddy: together they fit in the time the server has to
+    // stop, one after another they may not.
+    app.addHook('preClose', async () => {
+      await Promise.all([
+        apps.stop(),
+        context.operations.stop(),
+        context.gateway?.stop(),
+        context.builds?.stop(),
+      ]);
+    });
   }
   const builds = context.builds;
   if (builds !== undefined) {

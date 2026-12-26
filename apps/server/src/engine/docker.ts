@@ -1,3 +1,4 @@
+import { addAbortSignal, type Readable } from 'node:stream';
 import Docker from 'dockerode';
 import { untilAborted } from '../abort.js';
 import {
@@ -13,6 +14,7 @@ import {
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
+  type StartOptions,
   type StopOptions,
 } from './engine.js';
 import {
@@ -67,16 +69,16 @@ export interface DockerClient {
     start(): Promise<unknown>;
     stop(options?: { t?: number }): Promise<unknown>;
     remove(options?: { force?: boolean }): Promise<unknown>;
-    /** Only finished answers, never a stream that follows the container. */
-    logs(options: {
-      stdout: true;
-      stderr: true;
-      tail: number;
-      follow: false;
-      abortSignal?: AbortSignal;
-    }): Promise<unknown>;
   };
   listContainers(options?: Docker.ContainerListOptions): Promise<Docker.ContainerInfo[]>;
+
+  /**
+   * Only to read the log of a container as a stream. dockerode's own `logs` streams only a log it follows without end,
+   * and otherwise returns the whole answer in one buffer, whatever its size.
+   */
+  modem: {
+    dial(request: LogRequest, callback: (error: unknown, answer: unknown) => void): void;
+  };
 
   createNetwork(options: Docker.NetworkCreateOptions): Promise<{ id: string }>;
   getNetwork(id: string): {
@@ -101,6 +103,16 @@ export interface DockerClient {
     remove(options: { noprune: true }): Promise<unknown>;
   };
   listImages(options?: Docker.ListImagesOptions): Promise<Docker.ImageInfo[]>;
+}
+
+/** A request for the log of a container, as docker-modem takes it. With `isStream`, the answer is a `Readable`. */
+export interface LogRequest {
+  path: `/containers/${string}/logs?`;
+  method: 'GET';
+  isStream: true;
+  statusCodes: Readonly<Record<number, true | string>>;
+  options: { stdout: true; stderr: true; tail: number; follow: false };
+  abortSignal?: AbortSignal;
 }
 
 export interface DockerEngineOptions extends PolicyOptions {
@@ -377,11 +389,11 @@ export class DockerContainerEngine implements ContainerEngine {
       }));
   }
 
-  async startContainer(idOrName: string): Promise<void> {
+  async startContainer(idOrName: string, options: StartOptions = {}): Promise<void> {
     const info = await this.ownedContainer(idOrName);
     // The labels say who owns the container, not how it runs: someone with Docker access can create a container with
     // this installation's labels and unsafe options. Docker starts what it stored, so the stored options are checked.
-    this.policy.assertStartable(info, idOrName);
+    this.policy.assertStartable(info, idOrName, options.limits);
     await this.assertPlainVolumes(info, idOrName);
     await this.assertOnReleaseNetwork(info, idOrName);
     await this.run(`start container ${idOrName}`, () => this.docker.getContainer(info.Id).start(), {
@@ -415,22 +427,34 @@ export class DockerContainerEngine implements ContainerEngine {
     );
   }
 
-  async containerLogs(idOrName: string, options: LogOptions): Promise<string> {
-    const { signal, tail } = options;
+  async containerLogs(idOrName: string, options: LogOptions): Promise<void> {
+    const { onOutput, signal, tail } = options;
     if (!Number.isInteger(tail) || tail < 1) {
       throw new EngineError('invalid_spec', 'The number of log lines must be a positive integer.');
     }
     const info = await this.ownedContainer(idOrName, signal);
-    const answer = await this.cancellable(`read the log of container ${idOrName}`, signal, () =>
-      this.docker.getContainer(info.Id).logs({
-        stdout: true,
-        stderr: true,
-        tail,
-        follow: false,
-        ...(signal === undefined ? {} : { abortSignal: signal }),
-      }),
-    );
-    return Buffer.isBuffer(answer) ? joinLogFrames(answer) : '';
+    await this.cancellable(`read the log of container ${idOrName}`, signal, async () => {
+      const answer = await this.openLog(info.Id, tail, signal);
+      if (signal !== undefined) addAbortSignal(signal, answer);
+      const frames = new LogFrames(onOutput);
+      for await (const chunk of answer) frames.write(chunk as Buffer);
+    });
+  }
+
+  private openLog(id: string, tail: number, signal: AbortSignal | undefined): Promise<Readable> {
+    return new Promise((resolve, reject) => {
+      this.docker.modem.dial(
+        {
+          path: `/containers/${id}/logs?`,
+          method: 'GET',
+          isStream: true,
+          statusCodes: { 200: true, 404: 'no such container', 500: 'server error' },
+          options: { stdout: true, stderr: true, tail, follow: false },
+          ...(signal === undefined ? {} : { abortSignal: signal }),
+        },
+        (error, answer) => (error ? reject(error) : resolve(answer as Readable)),
+      );
+    });
   }
 
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {
@@ -579,19 +603,39 @@ export class DockerContainerEngine implements ContainerEngine {
 const LOG_HEADER_BYTES = 8;
 
 /**
- * The text of a container's log. App containers have no terminal, so Docker sends their output in frames, each with a
- * header. The bytes are joined before they are read as text, because a character can be split between two frames.
+ * Takes the output out of a container's log as it comes. App containers have no terminal, so Docker sends their output
+ * in frames, each with a header. Headers and frames can be split anywhere between two chunks, and a frame can say it is
+ * 4 GiB long, so only the current header is held.
  */
-function joinLogFrames(answer: Buffer): string {
-  const parts: Buffer[] = [];
-  let offset = 0;
-  while (offset + LOG_HEADER_BYTES <= answer.length) {
-    const start = offset + LOG_HEADER_BYTES;
-    const end = start + answer.readUInt32BE(offset + 4);
-    parts.push(answer.subarray(start, end));
-    offset = end;
+class LogFrames {
+  readonly #onOutput: (chunk: Buffer) => void;
+  readonly #header = Buffer.alloc(LOG_HEADER_BYTES);
+  #headerBytes = 0;
+  /** Bytes of the current frame that are still to come. */
+  #left = 0;
+
+  constructor(onOutput: (chunk: Buffer) => void) {
+    this.#onOutput = onOutput;
   }
-  return Buffer.concat(parts).toString('utf8');
+
+  write(chunk: Buffer): void {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.#left > 0) {
+        const part = chunk.subarray(offset, offset + this.#left);
+        this.#onOutput(part);
+        this.#left -= part.length;
+        offset += part.length;
+        continue;
+      }
+      const copied = chunk.copy(this.#header, this.#headerBytes, offset);
+      this.#headerBytes += copied;
+      offset += copied;
+      if (this.#headerBytes < LOG_HEADER_BYTES) return;
+      this.#headerBytes = 0;
+      this.#left = this.#header.readUInt32BE(4);
+    }
+  }
 }
 
 function runningConflict(idOrName: string): EngineError {

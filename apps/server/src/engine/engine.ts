@@ -60,9 +60,19 @@ export interface StopOptions {
   signal?: AbortSignal;
 }
 
+export interface StartOptions {
+  /**
+   * The limits the container was created with. One that would now run with others, or with another restart policy, is
+   * refused with `unsafe_definition`: anyone with Docker access can change both on an existing container.
+   */
+  limits?: ResourceLimits;
+}
+
 export interface LogOptions {
   /** How many of the most recent lines to read. */
   tail: number;
+  /** Takes the output as it comes, both streams, in order. Untrusted text, cut at any byte. */
+  onOutput: (chunk: Buffer) => void;
   signal?: AbortSignal;
 }
 
@@ -118,11 +128,14 @@ export interface ContainerEngine {
    */
   inspectContainer(idOrName: string, options?: InspectOptions): Promise<ContainerDetails>;
   listContainers(filter?: LabelFilter): Promise<ContainerSummary[]>;
-  startContainer(idOrName: string): Promise<void>;
+  startContainer(idOrName: string, options?: StartOptions): Promise<void>;
   stopContainer(idOrName: string, options?: StopOptions): Promise<void>;
   removeContainer(idOrName: string, options?: RemoveOptions): Promise<void>;
-  /** The most recent output of a container, both streams, in order. Untrusted text. */
-  containerLogs(idOrName: string, options: LogOptions): Promise<string>;
+  /**
+   * Reads the most recent output of a container. A line can have any length, so the output is passed on in parts and
+   * never held as a whole: how much of it to keep is up to `onOutput`.
+   */
+  containerLogs(idOrName: string, options: LogOptions): Promise<void>;
 
   listImages(filter?: LabelFilter): Promise<ImageSummary[]>;
   removeImage(idOrName: string): Promise<void>;

@@ -260,7 +260,10 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         await expectEngineError(engine.stopContainer(foreign), 'not_owned');
         await expectEngineError(engine.startContainer(foreign), 'not_owned');
         await expectEngineError(engine.inspectContainer(foreign), 'not_owned');
-        await expectEngineError(engine.containerLogs(foreign, { tail: 10 }), 'not_owned');
+        await expectEngineError(
+          engine.containerLogs(foreign, { tail: 10, onOutput: () => {} }),
+          'not_owned',
+        );
         expect(await f.containerExists(foreign)).toBe(true);
       });
 

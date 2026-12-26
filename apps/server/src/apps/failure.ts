@@ -72,10 +72,3 @@ export function explainError(error: unknown): Explanation {
 export function engineCode(error: EngineError): ErrorCode {
   return error.code === 'limit_exceeded' ? 'limit_exceeded' : 'engine_failed';
 }
-
-const TRANSIENT: ReadonlySet<ErrorCode> = new Set(['engine_failed', 'gateway_failed', 'unhealthy']);
-
-/** Whether trying again later can help: Docker, the gateway or a service was not ready. */
-export function isTransient(error: unknown): boolean {
-  return error instanceof Error && TRANSIENT.has(explainError(error).code);
-}

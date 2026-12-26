@@ -12,6 +12,7 @@ import {
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
+  type StartOptions,
   type StopOptions,
 } from './engine.js';
 import {
@@ -363,7 +364,7 @@ export class FakeContainerEngine implements ContainerEngine {
       .map(toContainerSummary);
   }
 
-  async startContainer(idOrName: string): Promise<void> {
+  async startContainer(idOrName: string, options: StartOptions = {}): Promise<void> {
     const container = this.owned(this.host.containers, idOrName, 'Container');
     // Like the Docker engine, which checks the stored options: only containers the policy defined are started.
     if (!container.definition) {
@@ -374,7 +375,7 @@ export class FakeContainerEngine implements ContainerEngine {
       );
     }
     const stored = inspectView(container.id, container.definition);
-    this.policy.assertStartable(stored, idOrName);
+    this.policy.assertStartable(stored, idOrName, options.limits);
     // Like Docker, a container stays bound to the network id it was created on, never to a later one of that name.
     const networkId = container.labels[LABELS.network];
     const network = networkId ? this.host.networks.get(networkId) : undefined;
@@ -414,14 +415,14 @@ export class FakeContainerEngine implements ContainerEngine {
     this.host.containers.delete(container.id);
   }
 
-  async containerLogs(idOrName: string, options: LogOptions): Promise<string> {
+  async containerLogs(idOrName: string, options: LogOptions): Promise<void> {
     options.signal?.throwIfAborted();
     const { output } = this.owned(this.host.containers, idOrName, 'Container');
-    if (output === '') return '';
+    if (output === '') return;
     const lines = output.split('\n');
     const ended = lines.at(-1) === '';
     if (ended) lines.pop();
-    return lines.slice(-options.tail).join('\n') + (ended ? '\n' : '');
+    options.onOutput(Buffer.from(lines.slice(-options.tail).join('\n') + (ended ? '\n' : '')));
   }
 
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Operation } from '@its-hosted/contracts';
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 import { CLAIM_TIMEOUT_MS } from '../../src/apps/deletion.js';
+import { RECOVERY_RETRY_MAX_MS } from '../../src/apps/service.js';
 import { runCli } from '../../src/cli.js';
 import { loadConfig } from '../../src/config.js';
 import { EngineError } from '../../src/engine/errors.js';
@@ -16,6 +17,7 @@ import { addSource } from '../builds/fakes.js';
 import { SETTINGS } from '../gateway/settings.js';
 import { fakeTimer, type FakeTimer } from '../helpers.js';
 import {
+  before,
   GATEWAY,
   ImageBuilder,
   MANIFEST,
@@ -247,6 +249,33 @@ describe('app delete', () => {
     expect(deletions(server)).toHaveLength(1);
 
     engine.removeNetwork = remove;
+    await until(timer, () => server.store.apps.get('blog') === undefined);
+    expect(await owned('blog')).toBe(0);
+    expect(deletions(server).map(({ outcome }) => outcome)).toEqual(['accepted', 'succeeded']);
+  });
+
+  it('is finished however often it fails, also when the store fails at the very end', async () => {
+    const server = await serve();
+    await deploy(server, 'blog');
+    const tries: number[] = [];
+    let refuse = true;
+    before(server.store.audit, 'append', ({ action, outcome }) => {
+      if (action !== 'app.delete' || outcome !== 'succeeded') return;
+      tries.push(timer.now().getTime());
+      if (refuse) throw new Error('hunter2-do-not-repeat');
+    });
+    const result = await cli('app', 'delete', 'blog', '--confirm', 'blog');
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('The server tries again.');
+
+    await until(timer, () => tries.length === 8);
+    expect(server.store.apps.get('blog')?.state).toBe('deleting');
+    expect(server.store.apps.live('blog')?.name).toBe('r1');
+    // It waits longer after each failure, up to a limit.
+    const waits = tries.slice(1).map((time, index) => time - (tries[index] ?? 0));
+    expect(waits[2]).toBeGreaterThan(waits[1] ?? 0);
+    expect(waits.at(-1)).toBeLessThan(RECOVERY_RETRY_MAX_MS + 10_000);
+    refuse = false;
     await until(timer, () => server.store.apps.get('blog') === undefined);
     expect(await owned('blog')).toBe(0);
     expect(deletions(server).map(({ outcome }) => outcome)).toEqual(['accepted', 'succeeded']);

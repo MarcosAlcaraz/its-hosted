@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { LABELS } from '../engine/labels.js';
 import {
   BuildError,
+  type BuiltImage,
   type BuildJob,
   type BuildOptions,
   type Builder,
@@ -282,6 +283,16 @@ function parseEntrypoint(json: string): string[] | null | undefined {
 const hasDefaultFlags = (value: unknown): boolean =>
   isEmpty(value) || isDeepStrictEqual(value, DEFAULT_BUILDKITD_FLAGS);
 
+/** The digest of the manifest in the file of `--metadata-file`, or undefined when the builder did not report it. */
+function manifestDigest(json: string): string | undefined {
+  try {
+    const digest = (JSON.parse(json) as Record<string, unknown> | null)?.['containerimage.digest'];
+    return typeof digest === 'string' && IMAGE_ID.test(digest) ? digest : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** `differences` are fixed names of what was checked, never values Docker reported. */
 function conflict(container: string, differences: readonly string[] = []): BuildError {
   const which = differences.length === 0 ? '' : ` (${differences.join(', ')})`;
@@ -488,7 +499,7 @@ export class BuildxBuilder implements Builder {
   }
 
   /** Arguments that build one image on `builder` and load it into the engine. */
-  buildArgs(builder: string, job: BuildJob, iidFile: string): string[] {
+  buildArgs(builder: string, job: BuildJob, iidFile: string, metadataFile: string): string[] {
     const labels = Object.entries(job.labels)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
       .flatMap(([key, value]) => ['--label', `${key}=${value}`]);
@@ -507,6 +518,8 @@ export class BuildxBuilder implements Builder {
       'plain',
       '--iidfile',
       iidFile,
+      '--metadata-file',
+      metadataFile,
       job.context,
     ];
   }
@@ -549,7 +562,7 @@ export class BuildxBuilder implements Builder {
   }
 
   /** Builds on the container that passed the last check, by its id. */
-  async build(job: BuildJob, options: BuildOptions): Promise<{ imageId: string }> {
+  async build(job: BuildJob, options: BuildOptions): Promise<BuiltImage> {
     const builder = this.#ready;
     if (builder === undefined) {
       throw new BuildError('build_failed', 'The builder was not prepared.');
@@ -557,9 +570,11 @@ export class BuildxBuilder implements Builder {
     options.signal.throwIfAborted();
     const dir = await mkdtemp(join(tmpdir(), 'its-hosted-build-'));
     let imageId: string;
+    let imageDigest: string | undefined;
     try {
       const iidFile = join(dir, 'iid');
-      const run = await this.#run(this.buildArgs(builder, job, iidFile), options);
+      const metadataFile = join(dir, 'metadata.json');
+      const run = await this.#run(this.buildArgs(builder, job, iidFile, metadataFile), options);
       if (run.exitCode !== 0) throw new BuildError('build_failed', 'The build failed.');
       imageId = (await readFile(iidFile, 'utf8').catch(() => '')).trim();
       // Before the id is judged: a deadline that passed meanwhile is why the build ends.
@@ -567,12 +582,13 @@ export class BuildxBuilder implements Builder {
       if (!IMAGE_ID.test(imageId)) {
         throw new BuildError('build_failed', 'The builder did not report the id of the image.');
       }
+      imageDigest = manifestDigest(await readFile(metadataFile, 'utf8').catch(() => ''));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
     // The deadline may have passed while the id was read and the folder removed.
     options.signal.throwIfAborted();
-    return { imageId };
+    return { imageId, ...(imageDigest === undefined ? {} : { imageDigest }) };
   }
 
   /**
