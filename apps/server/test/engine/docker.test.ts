@@ -1,7 +1,9 @@
+import { randomBytes } from 'node:crypto';
 import type Docker from 'dockerode';
 import { describe, expect, it } from 'vitest';
 import {
   DockerContainerEngine,
+  LABELS,
   generateInstanceId,
   networkName,
   ownLabels,
@@ -16,7 +18,13 @@ interface StubObject {
   running?: boolean;
   /** For containers: the network named in the host config. For networks: attached running containers. */
   network?: string;
+  /** For containers: the id of the network Docker resolved at creation. */
+  networkId?: string;
   containers?: string[];
+}
+
+function networkId(): string {
+  return randomBytes(32).toString('hex');
 }
 
 class HttpError extends Error {
@@ -36,7 +44,11 @@ class StubDocker implements DockerClient {
   readonly images: StubObject[] = [];
   readonly changes: string[] = [];
   readonly listOptions: unknown[] = [];
+  readonly created: Docker.ContainerCreateOptions[] = [];
+  readonly imageRemoveOptions: unknown[] = [];
   failWith: unknown = null;
+  /** Runs after a network is inspected, to change the host between the engine's check and its next call. */
+  afterNetworkInspect: (() => void) | null = null;
 
   private find(list: StubObject[], idOrName: string): StubObject {
     if (this.failWith) throw this.failWith;
@@ -46,13 +58,19 @@ class StubDocker implements DockerClient {
   }
 
   async createContainer(options: Docker.ContainerCreateOptions) {
+    this.created.push(options);
+    // Like Docker, the network is resolved by id or name when the container is created.
+    const mode = options.HostConfig?.NetworkMode ?? 'default';
+    const network = this.networks.find((n) => n.id === mode || n.name === mode);
+    if (!network) throw new HttpError(404);
     this.changes.push(`create container ${options.name}`);
     const id = `c${this.containers.length}`;
     this.containers.push({
       id,
       name: options.name ?? id,
       labels: options.Labels ?? {},
-      network: options.HostConfig?.NetworkMode ?? 'default',
+      network: mode,
+      networkId: network.id,
     });
     return { id };
   }
@@ -66,7 +84,10 @@ class StubDocker implements DockerClient {
           Name: `/${c.name}`,
           State: { Status: c.running ? 'running' : 'created', Running: !!c.running },
           Config: { Labels: c.labels, Image: 'img' },
-          HostConfig: {},
+          HostConfig: { NetworkMode: c.network ?? 'default' },
+          NetworkSettings: {
+            Networks: c.networkId ? { [c.network ?? '']: { NetworkID: c.networkId } } : {},
+          },
         } as unknown as Docker.ContainerInspectInfo;
       },
       start: async () => void this.changes.push(`start ${idOrName}`),
@@ -92,7 +113,7 @@ class StubDocker implements DockerClient {
 
   async createNetwork(options: Docker.NetworkCreateOptions) {
     this.changes.push(`create network ${options.Name}`);
-    const id = `n${this.networks.length}`;
+    const id = networkId();
     this.networks.push({ id, name: options.Name, labels: options.Labels ?? {} });
     return { id };
   }
@@ -102,6 +123,7 @@ class StubDocker implements DockerClient {
       inspect: async () => {
         const n = this.find(this.networks, idOrName);
         const containers = Object.fromEntries((n.containers ?? []).map((c) => [c, {}]));
+        this.afterNetworkInspect?.();
         return {
           Id: n.id,
           Name: n.name,
@@ -145,7 +167,10 @@ class StubDocker implements DockerClient {
         const i = this.find(this.images, name);
         return { Id: i.id, Config: { Labels: i.labels } } as unknown as Docker.ImageInspectInfo;
       },
-      remove: async () => void this.changes.push(`remove image ${name}`),
+      remove: async (options: unknown) => {
+        this.imageRemoveOptions.push(options);
+        this.changes.push(`remove image ${name}`);
+      },
     };
   }
 
@@ -290,6 +315,80 @@ describe('DockerContainerEngine requests', () => {
     const created = await engine.createService(spec);
     expect(created).toMatchObject({ app: 'shop', service: 'web', state: 'created' });
     expect(client.changes).toEqual([`create container ${created.name}`]);
+  });
+
+  it('removes an image without pruning its untagged parents', async () => {
+    const { client, engine, instanceId } = setup();
+    client.images.push({ id: 'sha256:i', name: 'shop-web:1', labels: ownLabels(instanceId) });
+
+    await engine.removeImage('shop-web:1');
+    expect(client.changes).toEqual(['remove image sha256:i']);
+    expect(client.imageRemoveOptions).toEqual([{ noprune: true }]);
+  });
+
+  it('creates the container on the inspected network id, not on its name', async () => {
+    const { client, engine, instanceId } = setup();
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+
+    await engine.createService(spec);
+    const sent = client.created[0];
+    expect(sent?.HostConfig?.NetworkMode).toBe(network.id);
+    expect(Object.keys(sent?.NetworkingConfig?.EndpointsConfig ?? {})).toEqual([network.id]);
+    expect(sent?.Labels).toMatchObject({
+      ...ownLabels(instanceId, { app: 'shop', release: 'r1', service: 'web' }),
+      [LABELS.network]: network.id,
+    });
+  });
+
+  it('fails safely when the network is replaced between its check and the creation', async () => {
+    const { client, engine } = setup();
+    const original = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    client.afterNetworkInspect = () => {
+      client.networks.splice(0, client.networks.length, {
+        id: networkId(),
+        name: original.name,
+        labels: {},
+      });
+      client.afterNetworkInspect = null;
+    };
+    client.changes.length = 0;
+
+    await expectEngineError(engine.createService(spec), 'not_found');
+    expect(client.created.map((options) => options.HostConfig?.NetworkMode)).toEqual([original.id]);
+    expect(client.changes).toEqual([]);
+    expect(client.containers).toEqual([]);
+  });
+
+  it('refuses to start a container whose release network was replaced', async () => {
+    const { client, engine, instanceId } = setup();
+    const original = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    // The network is removed and created again under the same name, even with this release's labels.
+    client.networks.splice(0, client.networks.length, {
+      id: networkId(),
+      name: original.name,
+      labels: ownLabels(instanceId, { app: 'shop', release: 'r1' }),
+    });
+    client.changes.length = 0;
+
+    await expectEngineError(engine.startContainer(created.id), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('refuses to start a container that Docker would attach to another network', async () => {
+    const { client, engine } = setup();
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const container = client.containers.find((c) => c.id === created.id);
+    if (container) container.networkId = networkId();
+    client.changes.length = 0;
+
+    await expectEngineError(engine.startContainer(created.id), 'conflict');
+    expect(client.changes).toEqual([]);
+
+    if (container) container.networkId = network.id;
+    await engine.startContainer(created.id);
+    expect(client.changes).toEqual([`start ${created.id}`]);
   });
 
   it('refuses to remove a running container without force, or a network with containers', async () => {

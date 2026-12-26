@@ -12,11 +12,18 @@ import {
   type StopOptions,
   type VolumeSummary,
 } from './engine.js';
-import { EngineError, notOwned } from './errors.js';
+import {
+  EngineError,
+  isEngineError,
+  notOwned,
+  notReleaseNetwork,
+  releaseNetworkReplaced,
+} from './errors.js';
 import {
   LABELS,
   assertValidInstanceId,
   isOwned,
+  isOwnedByRelease,
   labelOrNull,
   labelSelectors,
   matchesFilter,
@@ -58,7 +65,8 @@ export interface DockerClient {
 
   getImage(name: string): {
     inspect(): Promise<Docker.ImageInspectInfo>;
-    remove(): Promise<unknown>;
+    /** `noprune` keeps untagged parent images, which may belong to someone else. */
+    remove(options: { noprune: true }): Promise<unknown>;
   };
   listImages(options?: Docker.ListImagesOptions): Promise<Docker.ImageInfo[]>;
 }
@@ -140,8 +148,10 @@ export class DockerContainerEngine implements ContainerEngine {
         filters: { label: labelSelectors(this.instanceId) },
       }),
     );
-    const attached = created.some((container) =>
-      [network.Name, network.Id].includes(container.HostConfig?.NetworkMode ?? ''),
+    const attached = created.some(
+      (container) =>
+        container.Labels[LABELS.network] === network.Id ||
+        [network.Name, network.Id].includes(container.HostConfig?.NetworkMode ?? ''),
     );
     if (attached || Object.keys(network.Containers ?? {}).length > 0) {
       throw new EngineError('conflict', `Network ${network.Name} still has containers attached.`);
@@ -152,13 +162,21 @@ export class DockerContainerEngine implements ContainerEngine {
   }
 
   async createService(spec: ServiceSpec): Promise<ContainerSummary> {
-    const definition = this.policy.build(spec);
-    await this.ownedNetwork(definition.HostConfig.NetworkMode);
+    const unbound = this.policy.build(spec);
+    const name = unbound.HostConfig.NetworkMode;
+    const app = unbound.Labels[LABELS.app] ?? '';
+    const release = unbound.Labels[LABELS.release] ?? '';
+    const network = await this.ownedNetwork(name);
+    if (network.Name !== name || !isOwnedByRelease(network.Labels, this.instanceId, app, release)) {
+      throw notReleaseNetwork(name, app, release);
+    }
+    // Docker gets the inspected id, not the reusable name: if the network is replaced after the check, creation fails.
+    const definition = this.policy.bindNetwork(unbound, network.Id);
     const created = await this.run(
       `create container ${definition.name}`,
       () => this.docker.createContainer(definition),
       {
-        notFound: `Image ${definition.Image} is not on this server.`,
+        notFound: `Image ${definition.Image} or network ${name} is not on this server.`,
         conflict: `Container ${definition.name} already exists.`,
       },
     );
@@ -217,6 +235,7 @@ export class DockerContainerEngine implements ContainerEngine {
 
   async startContainer(idOrName: string): Promise<void> {
     const info = await this.ownedContainer(idOrName);
+    await this.assertOnReleaseNetwork(info, idOrName);
     await this.run(`start container ${idOrName}`, () => this.docker.getContainer(info.Id).start(), {
       alreadyDone: true,
     });
@@ -284,9 +303,12 @@ export class DockerContainerEngine implements ContainerEngine {
       this.docker.getImage(idOrName).inspect(),
     );
     this.assertOwned(image.Config?.Labels, 'Image', idOrName);
-    await this.run(`remove image ${idOrName}`, () => this.docker.getImage(image.Id).remove(), {
-      conflict: `Image ${idOrName} is used by a container or has several tags.`,
-    });
+    // Without `noprune`, Docker also deletes untagged parent images, whose labels were never checked.
+    await this.run(
+      `remove image ${idOrName}`,
+      () => this.docker.getImage(image.Id).remove({ noprune: true }),
+      { conflict: `Image ${idOrName} is used by a container or has several tags.` },
+    );
   }
 
   private async ownedContainer(idOrName: string): Promise<Docker.ContainerInspectInfo> {
@@ -303,6 +325,43 @@ export class DockerContainerEngine implements ContainerEngine {
     );
     this.assertOwned(info.Labels, 'Network', idOrName);
     return info;
+  }
+
+  /**
+   * Before a start, checks that the container is still bound to the release network it was created on: the network
+   * with the recorded id still exists, belongs to the container's release, and is the only one Docker will attach.
+   * A network removed and created again under the same name is refused rather than joined.
+   */
+  private async assertOnReleaseNetwork(
+    info: Docker.ContainerInspectInfo,
+    idOrName: string,
+  ): Promise<void> {
+    const labels = info.Config.Labels;
+    const networkId = labels[LABELS.network];
+    const app = labels[LABELS.app];
+    const release = labels[LABELS.release];
+    if (!networkId || app === undefined || release === undefined) {
+      throw releaseNetworkReplaced(idOrName);
+    }
+    const network = await this.run(`inspect network of container ${idOrName}`, () =>
+      this.docker.getNetwork(networkId).inspect(),
+    ).catch((error: unknown) => {
+      throw isEngineError(error, 'not_found') ? releaseNetworkReplaced(idOrName) : error;
+    });
+    if (
+      network.Id !== networkId ||
+      !isOwnedByRelease(network.Labels, this.instanceId, app, release)
+    ) {
+      throw releaseNetworkReplaced(idOrName);
+    }
+    const names = [network.Id, network.Name];
+    if (!names.includes(info.HostConfig.NetworkMode ?? '')) throw releaseNetworkReplaced(idOrName);
+    for (const [key, endpoint] of Object.entries(info.NetworkSettings?.Networks ?? {})) {
+      const endpointId = (endpoint as { NetworkID?: string } | null)?.NetworkID;
+      if (!names.includes(key) || (endpointId && endpointId !== network.Id)) {
+        throw releaseNetworkReplaced(idOrName);
+      }
+    }
   }
 
   private assertOwned(labels: Labels | null | undefined, kind: string, idOrName: string): void {

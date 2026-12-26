@@ -6,6 +6,8 @@ export const LABELS = {
   app: 'its-hosted.app',
   release: 'its-hosted.release',
   service: 'its-hosted.service',
+  /** On containers: the id of the release network the container was created on. */
+  network: 'its-hosted.network',
 } as const;
 
 export type Labels = Readonly<Record<string, string>>;
@@ -30,6 +32,20 @@ export function assertValidInstanceId(value: string): void {
 /** True only when the object carries exactly this installation's instance label. */
 export function isOwned(labels: Labels | null | undefined, instanceId: string): boolean {
   return labels?.[LABELS.instance] === instanceId;
+}
+
+/** True only when the object is this installation's and carries exactly this app and release. */
+export function isOwnedByRelease(
+  labels: Labels | null | undefined,
+  instanceId: string,
+  app: string,
+  release: string,
+): boolean {
+  return (
+    isOwned(labels, instanceId) &&
+    labels?.[LABELS.app] === app &&
+    labels[LABELS.release] === release
+  );
 }
 
 export interface OwnerScope {

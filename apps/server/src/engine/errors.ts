@@ -31,3 +31,19 @@ export function notOwned(kind: string, idOrName: string): EngineError {
     "It's Hosted only changes objects it created.",
   );
 }
+
+export function notReleaseNetwork(name: string, app: string, release: string): EngineError {
+  return new EngineError(
+    'not_owned',
+    `Network ${name} does not belong to release ${release} of app ${app}.`,
+    'A service only joins the network created for its own release.',
+  );
+}
+
+export function releaseNetworkReplaced(container: string): EngineError {
+  return new EngineError(
+    'conflict',
+    `The release network of container ${container} was removed or replaced.`,
+    'Remove the container, create the release network again and recreate the service.',
+  );
+}

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FakeContainerEngine,
   FakeDockerHost,
+  LABELS,
   generateInstanceId,
   ownLabels,
 } from '../../src/engine/index.js';
@@ -18,6 +19,7 @@ describeEngineContract('fake', async () => {
     containerExists: async (id) => host.hasContainer(id),
     hostNetwork: async (options) => host.addNetwork(options),
     networkExists: async (id) => host.hasNetwork(id),
+    removeHostNetwork: async (id) => void host.networks.delete(id),
     hostVolume: async (labels) => host.addVolume(labels ? { labels } : {}),
     volumeExists: async (name) => host.hasVolume(name),
     hostImage: async (labels) => host.addImage(labels ? { labels } : {}),
@@ -48,7 +50,7 @@ describe('FakeContainerEngine', () => {
 
   it('stores the policy definition for each container', async () => {
     const engine = new FakeContainerEngine({ instanceId: generateInstanceId() });
-    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
     const container = await engine.createService({
       app: 'shop',
       release: 'r1',
@@ -58,9 +60,11 @@ describe('FakeContainerEngine', () => {
     });
 
     const definition = engine.host.definitionOf(container.id);
-    expect(definition?.Labels).toEqual(
-      ownLabels(engine.instanceId, { app: 'shop', release: 'r1', service: 'web' }),
-    );
+    expect(definition?.Labels).toEqual({
+      ...ownLabels(engine.instanceId, { app: 'shop', release: 'r1', service: 'web' }),
+      [LABELS.network]: network.id,
+    });
+    expect(definition?.HostConfig.NetworkMode).toBe(network.id);
     expect(definition?.HostConfig.Privileged).toBe(false);
   });
 

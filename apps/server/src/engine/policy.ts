@@ -59,8 +59,15 @@ export interface ContainerDefinition {
   };
 }
 
+/**
+ * Names join their parts with `_`, which app, release and service names cannot contain (see `NAME_PATTERN`), and the
+ * instance id has a fixed length. So two different scopes never get the same name: app `shop-api` with release `r1`
+ * and app `shop` with release `api-r1` stay apart.
+ */
+const NAME_SEPARATOR = '_';
+
 export function networkName(instanceId: string, app: string, release: string): string {
-  return `its-hosted-${instanceId}-${app}-${release}`;
+  return ['its-hosted-' + instanceId, app, release].join(NAME_SEPARATOR);
 }
 
 export function containerName(
@@ -69,8 +76,11 @@ export function containerName(
   release: string,
   service: string,
 ): string {
-  return `its-hosted-${instanceId}-${app}-${release}-${service}`;
+  return ['its-hosted-' + instanceId, app, release, service].join(NAME_SEPARATOR);
 }
+
+/** Ids of local Docker networks: 64 lowercase hex characters. Names such as `host` or `bridge` never match. */
+export const NETWORK_ID_PATTERN = /^[a-f0-9]{64}$/;
 
 export interface PolicyOptions {
   /** Limits applied when a service does not ask for its own. */
@@ -160,6 +170,21 @@ export class ContainerPolicy {
 
     assertSafeDefinition(definition, this.instanceId, this.maximums);
     return definition;
+  }
+
+  /**
+   * Returns a copy of the definition that joins the release network by the id the engine inspected and checked, and
+   * records that id in a label. A network created later under the same name is then never joined instead.
+   */
+  bindNetwork(definition: ContainerDefinition, networkId: string): ContainerDefinition {
+    if (!NETWORK_ID_PATTERN.test(networkId)) unsafe('the release network id is not valid');
+    const bound = structuredClone(definition);
+    const aliases = Object.values(bound.NetworkingConfig.EndpointsConfig)[0]?.Aliases ?? [];
+    bound.Labels[LABELS.network] = networkId;
+    bound.HostConfig.NetworkMode = networkId;
+    bound.NetworkingConfig = { EndpointsConfig: { [networkId]: { Aliases: [...aliases] } } };
+    assertSafeDefinition(bound, this.instanceId, this.maximums);
+    return bound;
   }
 }
 
@@ -258,7 +283,13 @@ export function assertSafeDefinition(
   }
   if (host['IpcMode'] !== 'private') unsafe('the IPC namespace must be private');
 
-  const network = networkName(instanceId, app, release);
+  // Before binding, the definition names its release network; after binding, it names the network id it was checked
+  // against, and the network label must carry that same id.
+  const boundId = labels[LABELS.network];
+  let network: string;
+  if (boundId === undefined) network = networkName(instanceId, app, release);
+  else if (typeof boundId === 'string' && NETWORK_ID_PATTERN.test(boundId)) network = boundId;
+  else unsafe('the release network id is not valid');
   if (host['NetworkMode'] !== network) unsafe('the container must join its release network only');
   const networking = definition['NetworkingConfig'];
   const endpoints = isRecord(networking) ? networking['EndpointsConfig'] : undefined;

@@ -12,11 +12,12 @@ import {
   type StopOptions,
   type VolumeSummary,
 } from './engine.js';
-import { EngineError, notOwned } from './errors.js';
+import { EngineError, notOwned, notReleaseNetwork, releaseNetworkReplaced } from './errors.js';
 import {
   LABELS,
   assertValidInstanceId,
   isOwned,
+  isOwnedByRelease,
   labelOrNull,
   matchesFilter,
   ownLabels,
@@ -38,6 +39,7 @@ interface FakeObject {
 
 interface FakeContainer extends FakeObject {
   image: string;
+  /** Id or name of the network the container joins, as Docker keeps it. */
   network: string | null;
   state: ContainerState;
   exitCode: number | null;
@@ -191,7 +193,7 @@ export class FakeContainerEngine implements ContainerEngine {
   async removeNetwork(idOrName: string): Promise<void> {
     const network = this.owned(this.host.networks, idOrName, 'Network');
     const inUse = [...this.host.containers.values()].some(
-      (container) => container.network === network.name,
+      (container) => container.network === network.id || container.network === network.name,
     );
     if (inUse) {
       throw new EngineError('conflict', `Network ${network.name} still has containers attached.`);
@@ -200,8 +202,15 @@ export class FakeContainerEngine implements ContainerEngine {
   }
 
   async createService(input: Parameters<ContainerEngine['createService']>[0]) {
-    const definition = this.policy.build(input);
-    const network = this.owned(this.host.networks, definition.HostConfig.NetworkMode, 'Network');
+    const unbound = this.policy.build(input);
+    const name = unbound.HostConfig.NetworkMode;
+    const app = unbound.Labels[LABELS.app] ?? '';
+    const release = unbound.Labels[LABELS.release] ?? '';
+    const network = this.owned(this.host.networks, name, 'Network');
+    if (network.name !== name || !isOwnedByRelease(network.labels, this.instanceId, app, release)) {
+      throw notReleaseNetwork(name, app, release);
+    }
+    const definition = this.policy.bindNetwork(unbound, network.id);
     if (findIn(this.host.containers, definition.name)) {
       throw new EngineError('conflict', `Container ${definition.name} already exists.`);
     }
@@ -211,7 +220,7 @@ export class FakeContainerEngine implements ContainerEngine {
       name: definition.name,
       labels: { ...definition.Labels },
       image: definition.Image,
-      network: network.name,
+      network: network.id,
       state: 'created',
       exitCode: null,
       definition: structuredClone(definition),
@@ -243,6 +252,18 @@ export class FakeContainerEngine implements ContainerEngine {
 
   async startContainer(idOrName: string): Promise<void> {
     const container = this.owned(this.host.containers, idOrName, 'Container');
+    // Like Docker, a container stays bound to the network id it was created on, never to a later one of that name.
+    const networkId = container.labels[LABELS.network];
+    const network = networkId ? this.host.networks.get(networkId) : undefined;
+    const app = container.labels[LABELS.app] ?? '';
+    const release = container.labels[LABELS.release] ?? '';
+    if (
+      !network ||
+      container.network !== network.id ||
+      !isOwnedByRelease(network.labels, this.instanceId, app, release)
+    ) {
+      throw releaseNetworkReplaced(idOrName);
+    }
     container.state = 'running';
     container.exitCode = null;
   }

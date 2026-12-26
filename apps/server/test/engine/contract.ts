@@ -23,6 +23,8 @@ export interface EngineFixtures {
   /** Creates a network outside the engine and returns its id. */
   hostNetwork(options?: { name?: string; labels?: Record<string, string> }): Promise<string>;
   networkExists(id: string): Promise<boolean>;
+  /** Removes a network outside the engine, as another program on the host could. */
+  removeHostNetwork(id: string): Promise<void>;
   /** Creates a volume outside the engine and returns its name. */
   hostVolume(labels?: Record<string, string>): Promise<string>;
   volumeExists(name: string): Promise<boolean>;
@@ -96,6 +98,27 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         expect(await f.networkExists(other)).toBe(true);
       });
 
+      it('keeps scopes apart whose parts would join to the same name', async () => {
+        const first = await engine.createNetwork({ app: 'shop-api', release: 'r1' });
+        await expectEngineError(
+          engine.createService(service({ app: 'shop', release: 'api-r1' })),
+          'not_found',
+        );
+        const second = await engine.createNetwork({ app: 'shop', release: 'api-r1' });
+        expect(second.name).not.toBe(first.name);
+
+        const a = await engine.createService(service({ app: 'shop-api', release: 'r1' }));
+        const b = await engine.createService(service({ app: 'shop', release: 'api-r1' }));
+        expect(a.name).not.toBe(b.name);
+
+        await engine.createNetwork({ app: 'shop', release: 'r1' });
+        const c = await engine.createService(service({ release: 'r1', service: 'api-web' }));
+        await engine.createNetwork({ app: 'shop', release: 'r1-api' });
+        const d = await engine.createService(service({ release: 'r1-api', service: 'web' }));
+        expect(c.name).not.toBe(d.name);
+        expect(await engine.listContainers()).toHaveLength(4);
+      });
+
       it('refuses to remove a network that still has containers', async () => {
         const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
         await engine.createService(service());
@@ -153,6 +176,30 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         await f.hostNetwork({ name: networkName(engine.instanceId, 'shop', 'r2') });
         await expectEngineError(engine.createService(service({ release: 'r2' })), 'not_owned');
         expect(await engine.listContainers()).toEqual([]);
+      });
+
+      it('refuses a network under the release name that carries another release', async () => {
+        await f.hostNetwork({
+          name: networkName(engine.instanceId, 'shop', 'r2'),
+          labels: ownLabels(engine.instanceId, { app: 'shop', release: 'r3' }),
+        });
+        await expectEngineError(engine.createService(service({ release: 'r2' })), 'not_owned');
+        expect(await engine.listContainers()).toEqual([]);
+      });
+
+      it('refuses to start a container whose release network was replaced', async () => {
+        const [original] = await engine.listNetworks({ app: 'shop', release: 'r1' });
+        if (!original) throw new Error('the release network is missing');
+        const created = await engine.createService(service());
+        // Removed and created again under the same name, even with this release's labels.
+        await f.removeHostNetwork(original.id);
+        await f.hostNetwork({
+          name: original.name,
+          labels: ownLabels(engine.instanceId, { app: 'shop', release: 'r1' }),
+        });
+
+        await expectEngineError(engine.startContainer(created.id), 'conflict');
+        expect((await engine.inspectContainer(created.id)).state).toBe('created');
       });
 
       it('starts, stops and removes a container', async () => {

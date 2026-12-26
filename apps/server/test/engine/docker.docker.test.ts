@@ -113,6 +113,9 @@ describeEngineContract('docker', async (): Promise<EngineFixtures> => {
       return network.id;
     },
     networkExists: (id) => exists(() => docker.getNetwork(id).inspect()),
+    removeHostNetwork: async (id) => {
+      await docker.getNetwork(id).remove();
+    },
     hostVolume: async (labels = {}) => {
       const name = `its-hosted-test-${suffix()}`;
       await docker.createVolume({ Name: name, Labels: labels });

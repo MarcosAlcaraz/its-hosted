@@ -11,9 +11,24 @@ The engine SHALL list, stop and remove only containers, networks, volumes and im
 - **WHEN** the host runs unrelated containers
 - **THEN** they do not appear in any result
 
+#### Scenario: Image removal
+- **WHEN** an own image is removed
+- **THEN** its untagged parent images are kept
+
 ### Requirement: Two installations
 The engine MUST NOT treat objects of another It's Hosted instance as its own.
 
 #### Scenario: Other instance
 - **WHEN** a container carries a different instance id
 - **THEN** it is treated as foreign
+
+### Requirement: Release network isolation
+A service MUST join only the network created for its own app and release, and MUST NOT join a network that replaced it.
+
+#### Scenario: Similar names
+- **WHEN** app `shop-api` has release `r1` and app `shop` has release `api-r1`
+- **THEN** each release gets its own network and container names, and a service of one never joins the other's network
+
+#### Scenario: Replaced network
+- **WHEN** a release network is removed and created again under the same name after a service was created on it
+- **THEN** starting the service is refused with code `conflict` and the container is not started

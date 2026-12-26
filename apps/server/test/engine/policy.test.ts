@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ContainerPolicy,
   EngineError,
+  LABELS,
   assertSafeDefinition,
   generateInstanceId,
   networkName,
@@ -79,7 +80,7 @@ describe('ContainerPolicy defaults', () => {
     expect(definition.Labels).toEqual(
       ownLabels(instanceId, { app: 'shop', release: 'r1', service: 'web' }),
     );
-    expect(definition.name).toBe(`its-hosted-${instanceId}-shop-r1-web`);
+    expect(definition.name).toBe(`its-hosted-${instanceId}_shop_r1_web`);
   });
 
   it('passes command, environment and the exposed port through', () => {
@@ -169,6 +170,30 @@ describe('ContainerPolicy input', () => {
     } catch (error) {
       expect((error as Error).message).not.toContain('secret-value');
     }
+  });
+});
+
+describe('ContainerPolicy network binding', () => {
+  const id = 'a'.repeat(64);
+
+  it('joins the checked network by id and records the id in a label', () => {
+    const bound = policy.bindNetwork(policy.build(base), id);
+    expect(bound.HostConfig.NetworkMode).toBe(id);
+    expect(bound.NetworkingConfig.EndpointsConfig).toEqual({ [id]: { Aliases: ['web'] } });
+    expect(bound.Labels[LABELS.network]).toBe(id);
+  });
+
+  it.each([['host'], ['bridge'], ['A'.repeat(64)], ['a'.repeat(63)]])(
+    'refuses %s as a network id',
+    (value) => {
+      expect(codeOf(() => policy.bindNetwork(policy.build(base), value))).toBe('unsafe_definition');
+    },
+  );
+
+  it('refuses a bound definition that joins another network than its label', () => {
+    const bound = policy.bindNetwork(policy.build(base), id);
+    bound.Labels[LABELS.network] = 'b'.repeat(64);
+    expect(codeOf(() => assertSafeDefinition(bound, instanceId))).toBe('unsafe_definition');
   });
 });
 
