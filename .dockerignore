@@ -7,8 +7,8 @@
 !apps/*/package.json
 !apps/server/tsconfig.build.json
 !apps/server/tsconfig.json
-!apps/server/src
+!apps/server/src/**/*.ts
 !packages/*/package.json
 !packages/*/tsconfig.build.json
 !packages/*/tsconfig.json
-!packages/*/src
+!packages/*/src/**/*.ts
