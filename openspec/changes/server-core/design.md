@@ -16,6 +16,10 @@ Every other part needs an authenticated API, durable state and a record of who d
 - Scopes: `read` and `deploy` (includes `read`). There is no admin scope over HTTP: admin actions use the CLI inside the server container.
 - Errors have the shape `{ error: { code, message, hint? } }`. Codes are stable and exported from `packages/contracts`.
 - Long operations return `202` with an operation id. `GET /v1/operations/:id` reports `queued`, `running`, `succeeded` or `failed`. Operations that were running when the server stopped become `failed` with code `interrupted`.
+- A server takes exclusive ownership of its data directory before it marks anything `interrupted`: it holds an exclusive SQLite lock on `server.lock`, which the operating system releases when the process ends, even after a crash. A second server refuses to start and changes nothing. The admin CLI does not take the lock.
+- Audit records are never written after the response. Routes make every change through `reply.audited(work)`, which runs the change and its record in one store transaction; long work is started with `operations.start` inside it and only begins once the operation is committed. Any other state-changing request (refused, failed, nothing changed) is recorded before its response is sent; if that fails, the client gets `500 internal` instead. The CLI commits each token change together with its record.
+- The CLI never records or prints a token name that fails validation: it may be a token value pasted by mistake. It records `(invalid name)` instead.
+- Logs carry allowlisted fields only. Errors are logged by type and code (`describeError`), never by message or stack. Fastify's request lines come from a `LogController` subclass that logs method, route pattern, status and duration, never the URL; the `req`, `res` and `err` serializers are replaced as a second barrier.
 
 ## Risks / Trade-offs
 - `node:sqlite` is younger than other drivers. The `Store` module keeps it replaceable.

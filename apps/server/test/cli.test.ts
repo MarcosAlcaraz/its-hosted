@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
 import { DATABASE_FILE, prepareServer } from '../src/start.js';
-import { hashToken } from '../src/tokens.js';
+import { generateToken, hashToken } from '../src/tokens.js';
 import { fakeClock, fakeSystem, tempDir } from './helpers.js';
 
 async function cli(dataDir: string, ...argv: string[]) {
@@ -88,5 +88,67 @@ describe('token revoke', () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe('invalid names', () => {
+  it('are never recorded or echoed, since they may be a token value pasted by mistake', async () => {
+    const dataDir = tempDir();
+    const value = generateToken();
+
+    const created = await cli(dataDir, 'token', 'create', '--name', value, '--scope', 'read');
+    const revoked = await cli(dataDir, 'token', 'revoke', value);
+
+    for (const result of [created, revoked]) {
+      expect(result.code).toBe(1);
+      expect(result.stdout + result.stderr).not.toContain(value);
+      expect(result.stderr).toContain('Invalid name');
+    }
+    const db = new DatabaseSync(join(dataDir, DATABASE_FILE));
+    expect(db.prepare('SELECT action, target, outcome, input FROM audit_log').all()).toEqual([
+      {
+        action: 'token.create',
+        target: '(invalid name)',
+        outcome: 'failed',
+        input: JSON.stringify({ name: '(invalid name)', scope: 'read' }),
+      },
+      {
+        action: 'token.revoke',
+        target: '(invalid name)',
+        outcome: 'failed',
+        input: JSON.stringify({ name: '(invalid name)' }),
+      },
+    ]);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    db.close();
+    expect(readFileSync(join(dataDir, DATABASE_FILE)).includes(value)).toBe(false);
+  });
+});
+
+describe('audit write failure', () => {
+  it('leaves no token created or revoked without its record', async () => {
+    const dataDir = tempDir();
+    await cli(dataDir, 'token', 'create', '--name', 'laptop', '--scope', 'read');
+    const db = new DatabaseSync(join(dataDir, DATABASE_FILE));
+    db.exec(`CREATE TRIGGER audit_fails BEFORE INSERT ON audit_log
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+
+    let stdout = '';
+    const io = {
+      env: { ITS_HOSTED_DATA_DIR: dataDir },
+      stdout: (text: string) => (stdout += text),
+      stderr: () => {},
+      clock: fakeClock(),
+    };
+    await expect(
+      runCli(['token', 'create', '--name', 'ci', '--scope', 'read'], io),
+    ).rejects.toThrow();
+    await expect(runCli(['token', 'revoke', 'laptop'], io)).rejects.toThrow();
+
+    expect(stdout).toBe('');
+    expect(db.prepare('SELECT name, revoked_at FROM tokens').all()).toEqual([
+      { name: 'laptop', revoked_at: null },
+    ]);
+    db.close();
   });
 });

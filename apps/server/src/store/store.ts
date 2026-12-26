@@ -51,7 +51,7 @@ export class Store {
     return userVersion(this.#db);
   }
 
-  /** Runs `work` in one write transaction. It must be synchronous. */
+  /** Runs `work` in one write transaction. It must be synchronous. Transactions may be nested. */
   transaction<T>(work: () => T): T {
     return inTransaction(this.#db, work);
   }
@@ -95,7 +95,20 @@ function migrate(db: DatabaseSync, migrations: readonly Migration[]): void {
   }
 }
 
+/** Inside another transaction, `work` runs in a savepoint and commits with the outer one. */
 function inTransaction<T>(db: DatabaseSync, work: () => T): T {
+  if (db.isTransaction) {
+    db.exec('SAVEPOINT nested');
+    try {
+      const result = work();
+      db.exec('RELEASE nested');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK TO nested');
+      db.exec('RELEASE nested');
+      throw error;
+    }
+  }
   db.exec('BEGIN IMMEDIATE');
   try {
     const result = work();

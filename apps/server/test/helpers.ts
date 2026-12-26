@@ -29,6 +29,24 @@ export const fakeSystem: SystemInfo = {
   disk: () => ({ freeBytes: 50_000, totalBytes: 100_000 }),
 };
 
+export interface LogCapture {
+  stream: { write(line: string): void };
+  /** Everything written so far. */
+  text(): string;
+  /** Each line parsed as JSON. */
+  entries(): Record<string, unknown>[];
+}
+
+/** Collects the lines a logger writes. */
+export function logCapture(): LogCapture {
+  const lines: string[] = [];
+  return {
+    stream: { write: (line) => void lines.push(line) },
+    text: () => lines.join(''),
+    entries: () => lines.map((line) => JSON.parse(line) as Record<string, unknown>),
+  };
+}
+
 /** A temporary directory removed after the current test. */
 export function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'its-hosted-test-'));

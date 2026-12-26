@@ -8,9 +8,12 @@ import type { TokenRecord } from './store/tokens.js';
 export const TOKEN_PREFIX = 'ih_';
 const TOKEN_PATTERN = /^ih_[A-Za-z0-9_-]{43}$/;
 
-export const TokenNameSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, {
-  error: 'use 1 to 63 lowercase letters, digits or hyphens, starting with a letter or digit',
-});
+export const TOKEN_NAME_RULE =
+  'use 1 to 63 lowercase letters, digits or hyphens, starting with a letter or digit';
+
+export const TokenNameSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9-]{0,62}$/, { error: TOKEN_NAME_RULE });
 
 /** Who made a request. Never holds the token value. */
 export interface AuthContext {

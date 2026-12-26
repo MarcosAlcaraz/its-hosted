@@ -4,6 +4,7 @@ export { runCli, type CliIo } from './cli.js';
 export { systemClock, type Clock } from './clock.js';
 export { ConfigError, loadConfig, type Config } from './config.js';
 export { ApiError, errorBody } from './errors.js';
+export { ServerLockedError } from './lock.js';
 export { OperationRunner } from './operations.js';
 export { prepareServer, startServer, type PreparedServer, type StartResult } from './start.js';
 export { Store, StoreError } from './store/store.js';

@@ -1,19 +1,26 @@
 import { SCOPES, type Scope } from '@its-hosted/contracts';
 import { Command, CommanderError, Option } from 'commander';
-import { z } from 'zod';
 import { systemClock, type Clock } from './clock.js';
 import { ConfigError, loadConfig } from './config.js';
 import { openDataStore } from './start.js';
 import type { AuditOutcome } from './store/audit.js';
 import type { Store } from './store/store.js';
 import type { TokenRecord } from './store/tokens.js';
-import { TokenNameSchema, TokenNameTakenError, TokenService } from './tokens.js';
+import { TOKEN_NAME_RULE, TokenNameSchema, TokenNameTakenError, TokenService } from './tokens.js';
 
 export interface CliIo {
   env: Readonly<Record<string, string | undefined>>;
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   clock?: Clock;
+}
+
+/** Recorded and shown instead of a name that is not valid, which could be a token value. */
+const INVALID_NAME = '(invalid name)';
+
+function parseName(value: string): string | undefined {
+  const parsed = TokenNameSchema.safeParse(value, { reportInput: false });
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** Raised by a command to stop with a message and a non-zero exit code. */
@@ -62,25 +69,34 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         .makeOptionMandatory(),
     )
     .action((options: { name: string; scope: Scope }) => {
-      const tokens = new TokenService(openStore(), clock);
-      const input = { name: options.name, scope: options.scope };
-      const name = TokenNameSchema.safeParse(options.name, { reportInput: false });
-      if (!name.success) {
-        record('token.create', options.name, 'failed', input);
-        throw new CliFailure(`Invalid name: ${z.prettifyError(name.error)}`);
+      const store = openStore();
+      const tokens = new TokenService(store, clock);
+      const name = parseName(options.name);
+      if (name === undefined) {
+        record('token.create', INVALID_NAME, 'failed', {
+          name: INVALID_NAME,
+          scope: options.scope,
+        });
+        throw new CliFailure(`Invalid name: ${TOKEN_NAME_RULE}.`);
       }
+      const input = { name, scope: options.scope };
+      let value: string;
       try {
-        const { token: value } = tokens.create(name.data, options.scope);
-        record('token.create', name.data, 'succeeded', input);
-        io.stdout(`${value}\n`);
-        io.stderr(
-          `Created token "${name.data}" with scope ${options.scope}. Store it now: it will not be shown again.\n`,
-        );
+        // The token and its audit record commit together: no token exists without its record.
+        value = store.transaction(() => {
+          const created = tokens.create(name, options.scope);
+          record('token.create', name, 'succeeded', input);
+          return created.token;
+        });
       } catch (error) {
         if (!(error instanceof TokenNameTakenError)) throw error;
-        record('token.create', name.data, 'failed', input);
+        record('token.create', name, 'failed', input);
         throw new CliFailure(`${error.message} Revoke it first or choose another name.`);
       }
+      io.stdout(`${value}\n`);
+      io.stderr(
+        `Created token "${name}" with scope ${options.scope}. Store it now: it will not be shown again.\n`,
+      );
     });
 
   token
@@ -94,10 +110,24 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     .command('revoke')
     .description('Revoke the active token with this name.')
     .argument('<name>', 'name of the token')
-    .action((name: string) => {
-      const revoked = new TokenService(openStore(), clock).revoke(name);
-      record('token.revoke', name, revoked ? 'succeeded' : 'failed', { name });
-      if (!revoked) throw new CliFailure(`There is no active token named "${name}".`);
+    .action((argument: string) => {
+      const store = openStore();
+      const name = parseName(argument);
+      if (name === undefined) {
+        // Never echo or record the argument: it may be a token value pasted by mistake.
+        record('token.revoke', INVALID_NAME, 'failed', { name: INVALID_NAME });
+        throw new CliFailure(`Invalid name: ${TOKEN_NAME_RULE}.`);
+      }
+      const tokens = new TokenService(store, clock);
+      const revoked = store.transaction(() => {
+        const changed = tokens.revoke(name);
+        if (changed) record('token.revoke', name, 'succeeded', { name });
+        return changed;
+      });
+      if (!revoked) {
+        record('token.revoke', name, 'failed', { name });
+        throw new CliFailure(`There is no active token named "${name}".`);
+      }
       io.stderr(`Revoked token "${name}".\n`);
     });
 

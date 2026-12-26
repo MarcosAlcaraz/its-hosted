@@ -28,16 +28,22 @@ export function toOperation(record: OperationRecord): Operation {
   return operation;
 }
 
+/** Called with an error that is not an `ApiError`. Log only `describeError(error)`. */
+export type UnexpectedErrorHandler = (error: unknown, operationId: string) => void;
+
 /**
  * Runs long work in the background and keeps its state in the store, so a client can read the
  * result after reconnecting. The work's result must not contain secret values.
+ *
+ * `start` may run inside a store transaction, such as `reply.audited`: the work only begins once
+ * the operation is committed, so a rolled-back operation never runs.
  */
 export class OperationRunner {
   readonly #store: Store;
   readonly #clock: Clock;
-  readonly #onUnexpectedError: (error: unknown) => void;
+  readonly #onUnexpectedError: UnexpectedErrorHandler;
 
-  constructor(store: Store, clock: Clock, onUnexpectedError: (error: unknown) => void = () => {}) {
+  constructor(store: Store, clock: Clock, onUnexpectedError: UnexpectedErrorHandler = () => {}) {
     this.#store = store;
     this.#clock = clock;
     this.#onUnexpectedError = onUnexpectedError;
@@ -67,7 +73,9 @@ export class OperationRunner {
   }
 
   async #run(id: string, work: () => Promise<unknown>): Promise<void> {
+    // Store transactions are synchronous, so by now the insert is either committed or rolled back.
     await Promise.resolve();
+    if (this.#store.operations.get(id) === undefined) return;
     try {
       this.#store.operations.update(id, { status: 'running', updatedAt: this.#now() });
       const result = await work();
@@ -78,7 +86,7 @@ export class OperationRunner {
       });
     } catch (error) {
       const known = error instanceof ApiError;
-      if (!known) this.#onUnexpectedError(error);
+      if (!known) this.#onUnexpectedError(error, id);
       try {
         this.#store.operations.update(id, {
           status: 'failed',
@@ -87,7 +95,7 @@ export class OperationRunner {
           errorMessage: known ? error.message : 'The operation failed.',
         });
       } catch (storeError) {
-        this.#onUnexpectedError(storeError);
+        this.#onUnexpectedError(storeError, id);
       }
     }
   }

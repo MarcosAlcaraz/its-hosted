@@ -1,18 +1,13 @@
 import { scopeAllows, type Scope } from '@its-hosted/contracts';
-import Fastify, {
-  type FastifyBaseLogger,
-  type FastifyInstance,
-  type FastifyRequest,
-  type FastifyServerOptions,
-} from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import type { z } from 'zod';
+import { installAudit } from './audit.js';
 import type { Clock } from './clock.js';
 import { ApiError, installErrorHandlers } from './errors.js';
+import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
 import { OperationRunner } from './operations.js';
-import { redact } from './redact.js';
 import { operationRoutes } from './routes/operations.js';
 import { serverRoutes } from './routes/server.js';
-import type { AuditOutcome } from './store/audit.js';
 import type { Store } from './store/store.js';
 import type { SystemInfo } from './system.js';
 import { TokenService, type AuthContext } from './tokens.js';
@@ -53,7 +48,8 @@ export interface AppOptions {
   clock: Clock;
   system: SystemInfo;
   version: string;
-  logger?: FastifyServerOptions['logger'];
+  /** Turns logging on. Off when omitted. */
+  log?: LogOptions;
   /** Extra route modules, added after the built-in ones. */
   routes?: readonly RouteModule[];
 }
@@ -62,15 +58,16 @@ const BUILT_IN_ROUTES: readonly RouteModule[] = [serverRoutes, operationRoutes];
 
 export function buildApp(options: AppOptions): FastifyInstance {
   const app = Fastify({
-    logger: options.logger ?? false,
+    logger: loggerOptions(options.log),
+    logController: new SafeLogController(),
     exposeHeadRoutes: false,
   }) as unknown as FastifyInstance;
   const context: ServerContext = {
     store: options.store,
     clock: options.clock,
     tokens: new TokenService(options.store, options.clock),
-    operations: new OperationRunner(options.store, options.clock, (error) =>
-      app.log.error({ err: error }, 'operation failed'),
+    operations: new OperationRunner(options.store, options.clock, (error, operationId) =>
+      app.log.error({ operationId, error: describeError(error) }, 'operation failed'),
     ),
     system: options.system,
     version: options.version,
@@ -88,7 +85,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
       requireDeclaredScopes(v1);
       authenticate(v1, context);
       validateBody(v1);
-      audit(v1, context);
+      installAudit(v1, context);
       for (const routes of [...BUILT_IN_ROUTES, ...(options.routes ?? [])]) routes(v1, context);
     },
     { prefix: '/v1' },
@@ -143,47 +140,4 @@ function validateBody(v1: FastifyInstance): void {
     }
     request.body = parsed.data;
   });
-}
-
-function outcomeFor(status: number): AuditOutcome {
-  if (status === 401 || status === 403) return 'denied';
-  if (status === 202) return 'accepted';
-  return status < 400 ? 'succeeded' : 'failed';
-}
-
-/** Records every state-changing request, refused ones included. */
-function audit(v1: FastifyInstance, context: ServerContext): void {
-  v1.addHook('onResponse', async (request, reply) => {
-    if (request.method === 'GET' || request.method === 'HEAD' || request.method === 'OPTIONS') {
-      return;
-    }
-    const config = request.routeOptions.config;
-    try {
-      const schema = config.body;
-      context.store.audit.append({
-        time: context.clock.now().toISOString(),
-        source: 'api',
-        tokenName: request.auth?.tokenName ?? null,
-        action: config.action ?? `${request.method} ${request.routeOptions.url ?? ''}`,
-        target: targetOf(request),
-        outcome: outcomeFor(reply.statusCode),
-        status: reply.statusCode,
-        input:
-          schema === undefined || request.body === undefined ? null : redact(schema, request.body),
-      });
-    } catch (error) {
-      (request.log as FastifyBaseLogger).error({ err: error }, 'audit record failed');
-    }
-  });
-}
-
-function targetOf(request: FastifyRequest): string {
-  const target = request.routeOptions.config.target;
-  const path = request.url.split('?', 1)[0] ?? request.url;
-  if (target === undefined) return path;
-  try {
-    return target(request);
-  } catch {
-    return path;
-  }
 }

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { ApiError } from '../src/errors.js';
 import { OperationRunner } from '../src/operations.js';
-import { prepareServer } from '../src/start.js';
+import { prepareServer, startServer } from '../src/start.js';
 import { TokenService } from '../src/tokens.js';
 import { fakeClock, fakeSystem, tempDir, testServer } from './helpers.js';
 
@@ -65,6 +65,37 @@ describe('operations', () => {
     } finally {
       await second.close();
     }
+  });
+
+  it("refuses a second server on the same data directory and leaves the first one's work running", async () => {
+    const dataDir = tempDir();
+    const config = loadConfig({ ITS_HOSTED_DATA_DIR: dataDir });
+    const clock = fakeClock();
+    const first = prepareServer(config, { clock, system: fakeSystem });
+    let stderr = '';
+    try {
+      const runner = new OperationRunner(first.store, clock);
+      const { operation } = runner.start(
+        { kind: 'deploy', target: 'shop', createdBy: null },
+        () => new Promise(() => {}),
+      );
+      await Promise.resolve();
+
+      const second = await startServer({
+        env: { ITS_HOSTED_DATA_DIR: dataDir, ITS_HOSTED_API_PORT: '1' },
+        stderr: (text) => (stderr += text),
+        clock,
+        system: fakeSystem,
+      });
+
+      expect(second).toEqual({ ok: false, exitCode: 1 });
+      expect(stderr).toContain('Another server is already using this data directory');
+      expect(runner.get(operation.id)?.status).toBe('running');
+    } finally {
+      await first.close();
+    }
+    // Closing releases the data directory for the next server.
+    await prepareServer(config, { clock, system: fakeSystem }).close();
   });
 
   it('stores the result of finished work and a safe error for failed work', async () => {

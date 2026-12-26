@@ -1,5 +1,6 @@
 import type { ErrorBody, ErrorCode } from '@its-hosted/contracts';
 import type { FastifyError, FastifyInstance } from 'fastify';
+import { describeError } from './logging.js';
 
 /** An error meant for the client. Its message must never contain secret values. */
 export class ApiError extends Error {
@@ -46,7 +47,7 @@ export function installErrorHandlers(app: FastifyInstance): void {
     if (status >= 400 && status < 500) {
       return reply.code(400).send(errorBody('invalid_request', 'The request is not valid.'));
     }
-    request.log.error({ err: error }, 'request failed');
+    request.log.error({ error: describeError(error) }, 'request failed');
     return reply.code(500).send(errorBody('internal', 'Internal error.'));
   });
 }

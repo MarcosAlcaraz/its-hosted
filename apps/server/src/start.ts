@@ -4,15 +4,22 @@ import type { FastifyInstance } from 'fastify';
 import { buildApp, type RouteModule } from './app.js';
 import { systemClock, type Clock } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
+import { ServerLock, ServerLockedError } from './lock.js';
+import type { LogStream } from './logging.js';
 import { Store } from './store/store.js';
 import { hostSystem, type SystemInfo } from './system.js';
 import { readVersion } from './version.js';
 
 export const DATABASE_FILE = 'its-hosted.db';
 
+/** Creates the data directory (owner only). */
+function ensureDataDir(dataDir: string): void {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+}
+
 /** Creates the data directory (owner only) and opens the database in it. */
 export function openDataStore(dataDir: string): Store {
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  ensureDataDir(dataDir);
   return Store.open(join(dataDir, DATABASE_FILE));
 }
 
@@ -20,8 +27,10 @@ export interface PrepareOptions {
   clock?: Clock;
   system?: SystemInfo;
   routes?: readonly RouteModule[];
-  /** Enables request logging. Off in tests. */
+  /** Enables logging. Off in tests. */
   log?: boolean;
+  /** Where log lines go when `log` is on. Defaults to standard output. */
+  logStream?: LogStream;
 }
 
 export interface PreparedServer {
@@ -30,30 +39,50 @@ export interface PreparedServer {
   close(): Promise<void>;
 }
 
-/** Opens the store, closes what the previous process left unfinished and builds the app. */
+/**
+ * Takes exclusive ownership of the data directory, opens the store, closes what the previous
+ * process left unfinished and builds the app. Throws `ServerLockedError`, before touching any
+ * state, if another server owns the data directory.
+ */
 export function prepareServer(config: Config, options: PrepareOptions = {}): PreparedServer {
   const clock = options.clock ?? systemClock;
-  const store = openDataStore(config.dataDir);
+  ensureDataDir(config.dataDir);
+  const lock = ServerLock.acquire(config.dataDir);
+  let store: Store | undefined;
   try {
+    store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
     const app = buildApp({
       store,
       clock,
       system: options.system ?? hostSystem(config.dataDir),
       version: readVersion(),
-      logger: options.log === true ? { level: config.logLevel } : false,
+      ...(options.log === true
+        ? {
+            log: {
+              level: config.logLevel,
+              ...(options.logStream === undefined ? {} : { stream: options.logStream }),
+            },
+          }
+        : {}),
       ...(options.routes === undefined ? {} : { routes: options.routes }),
     });
+    const opened = store;
     return {
       app,
-      store,
+      store: opened,
       close: async () => {
-        await app.close();
-        store.close();
+        try {
+          await app.close();
+        } finally {
+          opened.close();
+          lock.release();
+        }
       },
     };
   } catch (error) {
-    store.close();
+    store?.close();
+    lock.release();
     throw error;
   }
 }
@@ -77,7 +106,16 @@ export async function startServer(options: StartOptions): Promise<StartResult> {
     }
     throw error;
   }
-  const server = prepareServer(config, options);
+  let server: PreparedServer;
+  try {
+    server = prepareServer(config, options);
+  } catch (error) {
+    if (error instanceof ServerLockedError) {
+      options.stderr(`${error.message}\n`);
+      return { ok: false, exitCode: 1 };
+    }
+    throw error;
+  }
   try {
     await server.app.listen({ host: config.api.host, port: config.api.port });
   } catch (error) {
