@@ -31,7 +31,7 @@ export const BuildSchema = z.object({
   release: z.string(),
   service: z.string(),
   sourceId: z.string(),
-  /** The tag, `its-hosted-<instance>/<app>_<service>:<release>`. */
+  /** The tag, `its-hosted-<instance>/<app>_<service>:<release>-<random part of the build id>`. */
   image: z.string(),
   /** The id buildx reported for the built image, once the build succeeded. */
   imageId: z.string().optional(),

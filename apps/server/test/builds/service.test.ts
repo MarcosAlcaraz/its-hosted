@@ -173,6 +173,7 @@ describe('BuildService queue', () => {
     expect(after.service.get(running.id)).toMatchObject({
       status: 'failed',
       error: { code: 'interrupted' },
+      failure: { service: 'web', step: null, lines: [], untrusted: true },
     });
     expect((await resumed).job.image).toMatch(tagOf('api', 'r1'));
     expect(after.service.get(queued.id)?.status).toBe('running');
@@ -374,6 +375,7 @@ describe('BuildService queue', () => {
     expect(await service.wait(build.id, signal())).toMatchObject({
       status: 'failed',
       error: { code: 'invalid_manifest' },
+      failure: { service: 'web', step: null, lines: [], untrusted: true },
     });
     expect(builder.started).toHaveLength(0);
   });
@@ -419,6 +421,7 @@ describe('BuildService queue', () => {
       code: 'low_disk',
       message: 'Free disk space is under the minimum of 5120 MiB for builds.',
     });
+    expect(failed.failure).toEqual({ service: 'web', step: null, lines: [], untrusted: true });
     expect(builder.prunes).toBe(1);
     // Preparing could create the builder and pull its image: it never starts on a full disk.
     expect(builder.prepares).toBe(0);
@@ -522,7 +525,7 @@ describe('BuildService queue', () => {
 
     const failed = await service.wait(build.id, signal());
     expect(failed).toMatchObject({ status: 'failed', error: { code: 'build_failed' } });
-    expect(failed.failure).toBeUndefined();
+    expect(failed.failure).toEqual({ service: 'web', step: null, lines: [], untrusted: true });
     expect(service.log(build.id)?.text).toBe(
       '[its-hosted: the log of this build could not be stored]\n',
     );

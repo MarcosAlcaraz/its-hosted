@@ -39,7 +39,7 @@ Developers should not need Docker or a registry, and a build must not starve a m
   but before its id was collected. A prune after the build that the deadline stops
   does not change how the build ended.
 - When the result of a build cannot be stored (the transaction that stores it rolls back), it is stored once more with
-  a line saying the log is missing, and once more without any log or failure summary. If that fails too, the queue
+  a line saying the log is missing, and once more without any log; its failure summary then only names the service. If that fails too, the queue
   stops: no build starts or is queued, and every caller waiting for a build that has not ended gets
   `BuildQueueFailedError` instead of waiting forever. The next start fails that build with `interrupted`, as after a
   crash, and runs the queue again. The queue stops the same way when the transaction that moves the next build from
@@ -72,6 +72,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
 - Each CLI call runs under a small Node runner (`node -e`) that leads the call's process group and holds an exclusive
   SQLite lock on a file in `<data>/build-runs` while it lives. When the server dies without stopping the call, even by
   `SIGKILL`, the runner sees its standard input close, sends `SIGTERM` to the group and `SIGKILL` after the grace time.
+  When the CLI ends, for any reason, the runner reports its exit code and sends `SIGKILL` to the whole group, itself
+  included: what the CLI left behind ends with the same signal that frees the lock, also after a cancellation.
   If the server was already gone when the runner took its lock, the CLI never starts. At the next start the builder
   waits until every lock in that folder can be taken, then removes it. Only a lock file that no longer exists counts
   as released without being taken; a lock that cannot be opened for another reason (such as running out of file
@@ -131,7 +133,7 @@ Developers should not need Docker or a registry, and a build must not starve a m
   (`ih_…`) are replaced with `[redacted]` as the output arrives, also when one is split between chunks (the few bytes
   that could start a token are held back until the next chunk), and again after removing control characters. The live
   log, the stored log and the failure summary all come from that text. Logs are stored in
-  `build_logs` and removed with their builds by `removeRelease`. A failure summary holds the service, the step BuildKit
+  `build_logs` and removed with their builds by `removeRelease`. Every failed build has a failure summary, whatever its error code, also one a restart interrupted (its log is lost, so it has no lines). It holds the service, the step BuildKit
   reports as failed (found in the whole output as it comes, in bounded memory, so also when the log leaves its header out) and the last 80 lines, marked `untrusted`.
 - `GET /v1/builds/:id` and `GET /v1/builds/:id/log` need the `read` scope.
 - Settings: `ITS_HOSTED_BUILD_CONCURRENCY`, `ITS_HOSTED_BUILD_CPUS`, `ITS_HOSTED_BUILD_MEMORY_MIB`,

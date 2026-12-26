@@ -182,7 +182,9 @@ export class BuildRepository {
     const rows = this.#db
       .prepare(
         `UPDATE builds SET status = 'failed', finished_at = ?, error_code = 'interrupted',
-                           error_message = ?
+                           error_message = ?,
+                           failure = json_object('service', service, 'step', NULL,
+                                                 'lines', json_array(), 'untrusted', json('true'))
          WHERE status = 'running'
          RETURNING id`,
       )

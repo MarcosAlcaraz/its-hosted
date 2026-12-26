@@ -9,6 +9,7 @@ import {
   RelativePathSchema,
   SourceIdSchema,
   type Build,
+  type BuildFailure,
   type BuildLog,
   type Manifest,
 } from '@its-hosted/contracts';
@@ -543,26 +544,29 @@ export class BuildService {
   }
 
   /**
-   * Stores how the build ended. When that fails, it is stored once more without the log and the
-   * failure summary, with a line that says the log is missing. When that fails too, the queue
+   * Stores how the build ended. When that fails, it is stored once more without the log and
+   * with only the service in the failure summary, with a line that says the log is missing. When that fails too, the queue
    * stops (`BuildQueueFailedError`), so its memory never disagrees with the store for long.
    */
   #settle(record: BuildRecord, outcome: Outcome, log: BoundedLog): void {
     try {
       log.end();
-      this.#finish(record, outcome, log.snapshot(), log.failingStep);
+      const stored = log.snapshot();
+      const failure = summarizeFailure(record.service, log.failingStep, stored.text);
+      this.#finish(record, outcome, stored, failure);
+      return;
+    } catch (error) {
+      this.#onUnexpectedError(error);
+    }
+    const unknown = summarizeFailure(record.service, null, '');
+    try {
+      this.#finish(record, outcome, { text: UNSTORED_LOG, omittedBytes: 0 }, unknown);
       return;
     } catch (error) {
       this.#onUnexpectedError(error);
     }
     try {
-      this.#finish(record, outcome, { text: UNSTORED_LOG, omittedBytes: 0 });
-      return;
-    } catch (error) {
-      this.#onUnexpectedError(error);
-    }
-    try {
-      this.#finish(record, outcome, undefined);
+      this.#finish(record, outcome, undefined, unknown);
     } catch (error) {
       this.#onUnexpectedError(error);
       this.#failed ??= new BuildQueueFailedError();
@@ -570,12 +574,12 @@ export class BuildService {
     }
   }
 
-  /** With `step`, null when unknown, a failed build also gets a summary made from its log. */
+  /** Stores the end of a build. Every failed build keeps `failure`; one cancelled meanwhile does not. */
   #finish(
     record: BuildRecord,
     outcome: Outcome,
     stored: StoredLog | undefined,
-    step?: string | null,
+    failure: BuildFailure,
   ): void {
     this.#store.transaction(() => {
       // A cancellation committed before the build ended wins, even if its abort has not run yet.
@@ -583,12 +587,7 @@ export class BuildService {
         this.#store.builds.get(record.id)?.cancelRequested === true
           ? { status: 'cancelled' }
           : outcome;
-      const summarized =
-        step !== undefined &&
-        stored !== undefined &&
-        (end.errorCode === 'build_failed' || end.errorCode === 'build_timeout')
-          ? { failure: summarizeFailure(record.service, step, stored.text) }
-          : {};
+      const summarized = end.status === 'failed' ? { failure } : {};
       this.#store.builds.finish(
         record.id,
         { ...end, ...summarized, finishedAt: this.#now() },

@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { BuildJob } from '../../src/builds/builder.js';
 import {
   BUILDKIT_IMAGE,
@@ -758,6 +758,47 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     symlinkSync(join(tempDir(), 'missing', 'lock'), join(runDir, lock));
     await expect(builder.recover(new AbortController().signal)).rejects.toThrow();
     expect(readdirSync(runDir)).toEqual([lock]);
+  });
+
+  it('holds the lock until what the CLI left behind has ended, even if it ignores SIGTERM', async () => {
+    const dir = tempDir();
+    const runDir = join(dir, 'runs');
+    mkdirSync(runDir);
+    const leftFile = join(dir, 'left');
+    const cli = join(dir, 'docker');
+    // Ends at SIGTERM, unlike the process it started, which holds none of its pipes.
+    writeFileSync(
+      cli,
+      `#!/bin/sh
+(trap '' TERM; exec sleep 1000) </dev/null >/dev/null 2>&1 3>&- &
+echo $! > ${shellQuote(leftFile)}
+trap 'exit 0' TERM
+echo started
+while :; do sleep 0.05; done
+`,
+    );
+    chmodSync(cli, 0o755);
+    const lockFile = join(runDir, `${'c'.repeat(32)}.lock`);
+    // The grace time never passes, as when the server stops the call and dies before it kills it.
+    const runner = spawn(
+      process.execPath,
+      ['-e', RUNNER, lockFile, String(process.pid), '1000000', cli],
+      { detached: true, stdio: ['pipe', 'pipe', 'inherit', 'pipe'] },
+    );
+    await once(runner.stdout as NodeJS.ReadableStream, 'data');
+    const left = Number(readFileSync(leftFile, 'utf8'));
+    expect(alive(left)).toBe(true);
+
+    process.kill(-(runner.pid ?? 0), 'SIGTERM');
+    await new BuildxBuilder({
+      instanceId: INSTANCE_ID,
+      limits: LIMITS,
+      runDir,
+      stateDir: join(dir, 'state'),
+      timers: systemTimers,
+    }).recover(new AbortController().signal);
+    // Killed with the runner; the system may take a moment to collect it.
+    await vi.waitFor(() => expect(alive(left)).toBe(false));
   });
 
   it('stops a command when the server dies, and the next server waits until it has ended', async () => {

@@ -109,8 +109,10 @@ const PASSED_ENV = [
  * it exits, so a later server can tell whether the call still runs. When the server goes away
  * without stopping the call, even killed, its end of the runner's standard input closes: the runner
  * then stops the group with `SIGTERM` and kills it after the grace time. If the server had already
- * gone before the lock was taken, the CLI is never started. The runner prints nothing: its output
- * is the CLI's. A failure of its own is reported on file descriptor 3.
+ * gone before the lock was taken, the CLI is never started. When the CLI ends, for any reason, the
+ * runner kills what is left of the group together with itself, so the lock is never free while a
+ * process of the call may still work. The runner prints nothing: its output is the CLI's. The exit
+ * code of the CLI, or a failure of the runner, is reported on file descriptor 3.
  */
 export const RUNNER = `'use strict';
 const { spawn } = require('node:child_process');
@@ -141,8 +143,11 @@ child.once('error', () => {
   process.exit(70);
 });
 child.once('exit', (code) => {
-  // Also keeps the lock referenced, so it is held until the runner exits.
-  if (lock.isOpen && orphaned) killGroup('SIGKILL');
+  // Reported first: ending the group ends this runner too. Whatever the CLI left behind, even if
+  // it ignores SIGTERM, is killed by the same signal that releases the lock, never after it.
+  report('exit:' + (code ?? 1));
+  // Also keeps the lock referenced, so it is held until then.
+  if (lock.isOpen) killGroup('SIGKILL');
   process.exit(code ?? 1);
 });
 const orphan = () => {
@@ -921,7 +926,12 @@ export class BuildxBuilder implements Builder {
         throw new BuildError('build_failed', 'The Docker CLI could not be started.');
       }
       if (report.includes('runner_failed')) throw new Error('The Docker CLI runner failed.');
-      return { exitCode, stdout: Buffer.concat(captured).toString() };
+      // The runner ends with a signal, so the exit code of the CLI is the one it reported.
+      const reported = /exit:(\d+)/.exec(report)?.[1];
+      return {
+        exitCode: reported === undefined ? exitCode : Number(reported),
+        stdout: Buffer.concat(captured).toString(),
+      };
     } catch (error) {
       if (options.signal.aborted) throw options.signal.reason;
       throw error;
