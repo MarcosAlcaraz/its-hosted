@@ -6,13 +6,11 @@ import {
   LABELS,
   containerName,
   generateInstanceId,
+  networkName,
+  ownLabels,
+  type DockerClient,
 } from '../../src/engine/index.js';
-import {
-  describeEngineContract,
-  expectEngineError,
-  resolveVolumeLabels,
-  type EngineFixtures,
-} from './contract.js';
+import { describeEngineContract, expectEngineError, type EngineFixtures } from './contract.js';
 
 // Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts).
 const IMAGE = 'busybox:1.37';
@@ -121,13 +119,6 @@ describeEngineContract('docker', async (): Promise<EngineFixtures> => {
     removeHostNetwork: async (id) => {
       await docker.getNetwork(id).remove();
     },
-    hostVolume: async (labels) => {
-      const name = `its-hosted-test-${suffix()}`;
-      await docker.createVolume({ Name: name, Labels: resolveVolumeLabels(labels, name) });
-      host.volumes.add(name);
-      return name;
-    },
-    volumeExists: (name) => exists(() => docker.getVolume(name).inspect()),
     hostImage: async (labels = {}) => {
       // An image with labels, made the way a build would leave it: committed from a base image.
       const container = await docker.createContainer({ Image: IMAGE, Cmd: COMMAND });
@@ -173,5 +164,83 @@ describe('DockerContainerEngine next to unrelated containers', () => {
     const info = await docker.getContainer(unrelated).inspect();
     expect(info.State.Running).toBe(true);
     expect(info.Config.Labels).toEqual({ 'com.example.owner': 'someone-else' });
+  });
+});
+
+describe('DockerContainerEngine against changes on the host', () => {
+  const instanceId = generateInstanceId();
+  const host = new HostObjects();
+
+  afterEach(() => host.cleanup([instanceId]));
+
+  it('joins no network when the release network is replaced right before Docker starts', async () => {
+    const release = { app: 'shop', release: 'r1' };
+    const name = networkName(instanceId, 'shop', 'r1');
+    let replacement = '';
+    // The real client, except that the network is replaced after every engine check and before the start request.
+    const client = new Proxy(docker, {
+      get(target, key) {
+        const value: unknown = Reflect.get(target, key);
+        if (typeof value !== 'function') return value;
+        if (key !== 'getContainer') return value.bind(target) as unknown;
+        return (id: string) => {
+          const container = target.getContainer(id);
+          return {
+            inspect: () => container.inspect(),
+            start: async () => {
+              await target.getNetwork(name).remove();
+              const labels = ownLabels(instanceId, release);
+              replacement = (await target.createNetwork({ Name: name, Labels: labels })).id;
+              return container.start() as Promise<unknown>;
+            },
+          };
+        };
+      },
+    }) as unknown as DockerClient;
+    const engine = new DockerContainerEngine({ instanceId, client });
+    await engine.createNetwork(release);
+    const { id } = await engine.createService({
+      ...release,
+      service: 'web',
+      image: IMAGE,
+      command: COMMAND,
+    });
+
+    await expectEngineError(engine.startContainer(id), 'not_found');
+
+    expect(replacement).not.toBe('');
+    const info = await docker.getContainer(id).inspect();
+    expect(info.State.Running).toBe(false);
+    const joined = Object.values(info.NetworkSettings.Networks).map((n) => n.NetworkID);
+    expect(joined).not.toContain(replacement);
+    const network = (await docker.getNetwork(replacement).inspect()) as { Containers?: object };
+    expect(Object.keys(network.Containers ?? {})).toEqual([]);
+  });
+
+  it('starts a service whose image declares a volume', async () => {
+    const base = await docker.createContainer({ Image: IMAGE, Cmd: COMMAND });
+    const image = (await base.commit({
+      repo: `its-hosted-test-${suffix()}`,
+      tag: 'latest',
+      changes: 'VOLUME /data',
+    })) as { Id: string };
+    await base.remove({ force: true });
+    host.images.add(image.Id);
+    const engine = new DockerContainerEngine({ instanceId });
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const { id } = await engine.createService({
+      app: 'shop',
+      release: 'r1',
+      service: 'web',
+      image: image.Id,
+      command: COMMAND,
+    });
+
+    await engine.startContainer(id);
+
+    const info = await docker.getContainer(id).inspect();
+    expect(info.State.Running).toBe(true);
+    for (const mount of info.Mounts) host.volumes.add(mount.Name ?? '');
+    expect(info.Mounts.map((mount) => mount.Destination)).toEqual(['/data']);
   });
 });

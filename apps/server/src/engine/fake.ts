@@ -10,7 +10,6 @@ import {
   type NetworkSummary,
   type RemoveOptions,
   type StopOptions,
-  type VolumeSummary,
 } from './engine.js';
 import { EngineError, notOwned, notReleaseNetwork, releaseNetworkReplaced } from './errors.js';
 import {
@@ -18,7 +17,6 @@ import {
   assertValidInstanceId,
   isOwned,
   isOwnedByRelease,
-  isOwnedVolume,
   labelOrNull,
   matchesFilter,
   ownLabels,
@@ -68,7 +66,6 @@ export interface HostObjectInput {
 export class FakeDockerHost {
   readonly containers = new Map<string, FakeContainer>();
   readonly networks = new Map<string, FakeObject>();
-  readonly volumes = new Map<string, FakeObject>();
   readonly images = new Map<string, FakeImage>();
 
   /** Adds a container created outside the engine, for example by another program on the host. */
@@ -99,12 +96,6 @@ export class FakeDockerHost {
     return id;
   }
 
-  addVolume(input: HostObjectInput = {}): string {
-    const name = input.name ?? `host-volume-${newId().slice(0, 8)}`;
-    this.volumes.set(name, { id: name, name, labels: { ...input.labels } });
-    return name;
-  }
-
   addImage(input: { tags?: string[]; labels?: Record<string, string> } = {}): string {
     const id = `sha256:${newId()}`;
     this.images.set(id, {
@@ -122,10 +113,6 @@ export class FakeDockerHost {
 
   hasNetwork(idOrName: string): boolean {
     return findIn(this.networks, idOrName) !== undefined;
-  }
-
-  hasVolume(name: string): boolean {
-    return this.volumes.has(name);
   }
 
   hasImage(idOrTag: string): boolean {
@@ -303,36 +290,6 @@ export class FakeContainerEngine implements ContainerEngine {
       );
     }
     this.host.containers.delete(container.id);
-  }
-
-  async listVolumes(filter?: LabelFilter): Promise<VolumeSummary[]> {
-    return [...this.host.volumes.values()]
-      .filter(
-        (volume) =>
-          matchesFilter(volume.labels, this.instanceId, filter) &&
-          isOwnedVolume(volume.labels, this.instanceId, volume.name),
-      )
-      .map((volume) => ({ name: volume.name, app: volume.labels[LABELS.app] ?? null }));
-  }
-
-  async removeVolume(name: string): Promise<void> {
-    const volume = this.host.volumes.get(name);
-    if (!volume) throw new EngineError('not_found', `Volume ${name} does not exist.`);
-    // Like the Docker engine, which deletes a volume only through a prune filtered on these labels.
-    if (!isOwnedVolume(volume.labels, this.instanceId, volume.name)) throw notOwned('Volume', name);
-    // That prune would also delete other volumes with the same labels, so the engine refuses when one exists.
-    const twins = [...this.host.volumes.values()].filter(
-      (other) =>
-        other.name !== volume.name && isOwnedVolume(other.labels, this.instanceId, volume.name),
-    );
-    if (twins.length > 0) {
-      throw new EngineError(
-        'conflict',
-        `Another volume carries the labels of volume ${name}, so it cannot be removed alone.`,
-        "Remove the other volume outside It's Hosted first.",
-      );
-    }
-    this.host.volumes.delete(volume.id);
   }
 
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {

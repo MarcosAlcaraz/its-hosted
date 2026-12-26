@@ -15,6 +15,14 @@ Every app container MUST run without privileged mode, host network, host PID, IP
 - **WHEN** a start is requested for a container that carries this installation's labels but whose stored configuration has privileged mode, a host mount, a device, a published port, a host namespace, an added capability, a missing limit or log limits other than the policy's
 - **THEN** the start is refused with code `unsafe_definition` and the container is not started
 
+#### Scenario: Unsafe volume at start
+- **WHEN** a start is requested for a container that mounts a named volume, or a volume that uses another driver or local driver options
+- **THEN** the start is refused with code `unsafe_definition` and the container is not started
+
+#### Scenario: Volume declared by the image
+- **WHEN** an image declares a volume and Docker created it as a plain anonymous volume
+- **THEN** the container starts
+
 ### Requirement: Bounded logs
 App container logs SHALL be rotated so that they cannot fill the disk.
 

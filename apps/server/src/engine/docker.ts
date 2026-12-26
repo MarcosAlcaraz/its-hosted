@@ -10,7 +10,6 @@ import {
   type NetworkSummary,
   type RemoveOptions,
   type StopOptions,
-  type VolumeSummary,
 } from './engine.js';
 import {
   EngineError,
@@ -24,7 +23,6 @@ import {
   assertValidInstanceId,
   isOwned,
   isOwnedByRelease,
-  isOwnedVolume,
   labelOrNull,
   labelSelectors,
   matchesFilter,
@@ -35,6 +33,7 @@ import {
 import {
   ContainerPolicy,
   assertBoundToNetwork,
+  assertPlainVolume,
   networkName,
   type PolicyOptions,
 } from './policy.js';
@@ -61,20 +60,10 @@ export interface DockerClient {
   };
   listNetworks(options?: Docker.NetworkListOptions): Promise<Docker.NetworkInspectInfo[]>;
 
-  /**
-   * Volumes have no id, and deleting one by name would hit whichever volume holds the name at that moment. So there is
-   * no plain removal here: volumes are deleted only through a prune that Docker filters on their labels, and only
-   * after a listing shows that no other volume carries those labels.
-   */
+  /** Only to check the volumes of a container before it starts. The engine creates and deletes none. */
   getVolume(name: string): {
     inspect(): Promise<Docker.VolumeInspectInfo>;
   };
-  listVolumes(options?: Docker.VolumeListOptions): Promise<{
-    Volumes: Docker.VolumeInspectInfo[] | null;
-  }>;
-  pruneVolumes(options: {
-    filters: { label: string[]; all: ['true'] };
-  }): Promise<{ VolumesDeleted?: string[] | null }>;
 
   getImage(name: string): {
     inspect(): Promise<Docker.ImageInspectInfo>;
@@ -251,6 +240,7 @@ export class DockerContainerEngine implements ContainerEngine {
     // The labels say who owns the container, not how it runs: someone with Docker access can create a container with
     // this installation's labels and unsafe options. Docker starts what it stored, so the stored options are checked.
     this.policy.assertStartable(info, idOrName);
+    await this.assertPlainVolumes(info, idOrName);
     await this.assertOnReleaseNetwork(info, idOrName);
     await this.run(`start container ${idOrName}`, () => this.docker.getContainer(info.Id).start(), {
       alreadyDone: true,
@@ -279,62 +269,6 @@ export class DockerContainerEngine implements ContainerEngine {
       () => this.docker.getContainer(info.Id).remove({ force: options.force ?? false }),
       { conflict: runningConflict(idOrName) },
     );
-  }
-
-  async listVolumes(filter?: LabelFilter): Promise<VolumeSummary[]> {
-    const result = await this.run('list volumes', () =>
-      this.docker.listVolumes({ filters: { label: labelSelectors(this.instanceId, filter) } }),
-    );
-    return (result.Volumes ?? [])
-      .filter(
-        (volume) =>
-          matchesFilter(volume.Labels, this.instanceId, filter) &&
-          isOwnedVolume(volume.Labels, this.instanceId, volume.Name),
-      )
-      .map((volume) => ({ name: volume.Name, app: labelOrNull(volume.Labels, LABELS.app) }));
-  }
-
-  /**
-   * Volumes have no id to pin, so the deletion itself carries the ownership check: Docker prunes only unused volumes
-   * whose labels name this installation and this volume. If the volume is replaced after the inspection, the
-   * replacement lacks those labels and is never deleted.
-   *
-   * The prune cannot filter on the volume name, so it would also delete any other volume that carries the same labels,
-   * for example a copy made with its labels. The engine lists the volumes those labels select and prunes only when the
-   * checked volume is the only one; otherwise it refuses and deletes nothing.
-   */
-  async removeVolume(name: string): Promise<void> {
-    const volume = await this.ownedVolume(name);
-    const selectors = [`${LABELS.instance}=${this.instanceId}`, `${LABELS.volume}=${volume.Name}`];
-    const listed = await this.run('list volumes', () =>
-      this.docker.listVolumes({ filters: { label: selectors } }),
-    );
-    // Docker may ignore the filter, so the labels are matched again here.
-    const selected = (listed.Volumes ?? []).filter((candidate) =>
-      isOwnedVolume(candidate.Labels, this.instanceId, volume.Name),
-    );
-    if (selected.some((candidate) => candidate.Name !== volume.Name)) {
-      throw new EngineError(
-        'conflict',
-        `Another volume carries the labels of volume ${name}, so it cannot be removed alone.`,
-        "Remove the other volume outside It's Hosted first.",
-      );
-    }
-    const report = await this.run(`remove volume ${name}`, () =>
-      this.docker.pruneVolumes({ filters: { label: selectors, all: ['true'] } }),
-    );
-    const deleted = report.VolumesDeleted ?? [];
-    if (deleted.some((deletedName) => deletedName !== volume.Name)) {
-      // Only possible if a volume with the same labels was created between the listing and the prune.
-      throw new EngineError(
-        'engine_failed',
-        `Docker removed more than volume ${name}: another volume with its labels appeared during the removal.`,
-      );
-    }
-    if (deleted.includes(volume.Name)) return;
-    // Docker skipped it: the volume is in use, was removed by someone else, or was replaced by a foreign one.
-    await this.ownedVolume(name);
-    throw new EngineError('conflict', `Volume ${name} is used by a container.`);
   }
 
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {
@@ -373,14 +307,21 @@ export class DockerContainerEngine implements ContainerEngine {
     return info;
   }
 
-  private async ownedVolume(name: string): Promise<Docker.VolumeInspectInfo> {
-    const volume = await this.run(`inspect volume ${name}`, () =>
-      this.docker.getVolume(name).inspect(),
-    );
-    if (volume.Name !== name || !isOwnedVolume(volume.Labels, this.instanceId, volume.Name)) {
-      throw notOwned('Volume', name);
+  /**
+   * The policy has already refused every mount except volumes the image declares. Those are created by Docker, but a
+   * volume driver or the options of the local driver can still expose a host path, so each one is looked up. A volume
+   * cannot be replaced afterwards: Docker keeps the volumes of a container, started or not, until it is removed.
+   */
+  private async assertPlainVolumes(
+    info: Docker.ContainerInspectInfo,
+    idOrName: string,
+  ): Promise<void> {
+    for (const { Name: name } of info.Mounts ?? []) {
+      const volume = await this.run(`inspect volumes of container ${idOrName}`, () =>
+        this.docker.getVolume(name ?? '').inspect(),
+      );
+      assertPlainVolume(volume, name, idOrName);
     }
-    return volume;
   }
 
   private async ownedNetwork(idOrName: string): Promise<Docker.NetworkInspectInfo> {

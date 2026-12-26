@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Only own objects
-The engine SHALL list, stop and remove only containers, networks, volumes and images that carry this installation's instance label.
+The engine SHALL list, stop and remove only containers, networks and images that carry this installation's instance label. It MUST NOT delete volumes.
 
 #### Scenario: Foreign container
 - **WHEN** a removal is requested for a container without the label
@@ -10,14 +10,6 @@ The engine SHALL list, stop and remove only containers, networks, volumes and im
 #### Scenario: Listing
 - **WHEN** the host runs unrelated containers
 - **THEN** they do not appear in any result
-
-#### Scenario: Replaced volume
-- **WHEN** an own volume is removed and replaced by a volume without this installation's labels after the engine checked it
-- **THEN** the replacement is not deleted and the removal is refused with code `not_owned`
-
-#### Scenario: Volume labels copied to another volume
-- **WHEN** an own volume is removed while a volume under another name carries the same instance and volume labels
-- **THEN** the removal is refused with code `conflict` and neither volume is deleted
 
 #### Scenario: Image removal
 - **WHEN** an own image is removed

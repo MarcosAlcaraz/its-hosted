@@ -421,6 +421,29 @@ const MUST_BE_EMPTY = [
   ['VolumeDriver', 'a volume driver'],
 ] as const;
 
+/** The names Docker gives to anonymous volumes. */
+const ANONYMOUS_VOLUME_PATTERN = /^[a-f0-9]{64}$/;
+
+/**
+ * Checks a volume mounted by a container as Docker stored it. Only plain volumes in Docker's own storage are
+ * accepted: the options of the local driver can mount a host path, a device or a remote share.
+ */
+export function assertPlainVolume(volume: unknown, name: unknown, idOrName: string): void {
+  if (
+    !isRecord(volume) ||
+    volume['Name'] !== name ||
+    volume['Driver'] !== 'local' ||
+    volume['Scope'] !== 'local' ||
+    !isEmpty(volume['Options'])
+  ) {
+    throw new EngineError(
+      'unsafe_definition',
+      `Refused to start container ${idOrName}: a volume outside Docker's own storage.`,
+      'Remove the container and create the service again.',
+    );
+  }
+}
+
 /**
  * Checks a container as Docker stored it before it is started. Ownership labels prove nothing about how a container
  * runs, so this refuses any option the policy would not have produced. The network is checked by the engine, against
@@ -445,12 +468,24 @@ export function assertSafeContainer(
   for (const [key, reason] of MUST_BE_EMPTY) {
     if (!isEmpty(host[key])) refuse(reason);
   }
-  // Mounts as Docker resolved them. Only anonymous volumes declared by the image may appear; they live in Docker's
-  // own storage, never in a host path.
+  // Mounts as Docker resolved them. With `Binds`, `Mounts` and `VolumesFrom` empty, only the anonymous volumes the
+  // image declares may appear. The engine then checks each volume with `assertPlainVolume`.
+  const config = info['Config'];
+  const declared = isRecord(config) ? config['Volumes'] : undefined;
   const mounts = info['Mounts'] ?? [];
   if (!Array.isArray(mounts)) refuse('mounts');
   for (const mount of mounts) {
     if (!isRecord(mount) || mount['Type'] !== 'volume') refuse('host mounts');
+    const target = mount['Destination'];
+    if (
+      typeof target !== 'string' ||
+      !isRecord(declared) ||
+      !Object.hasOwn(declared, target) ||
+      !ANONYMOUS_VOLUME_PATTERN.test(String(mount['Name'])) ||
+      mount['Driver'] !== 'local'
+    ) {
+      refuse('a volume that is not an anonymous one declared by the image');
+    }
   }
   checkHostConfig(host, maximums, refuse);
 }

@@ -63,6 +63,7 @@ describe('ContainerPolicy defaults', () => {
     expect(host.PortBindings).toEqual({});
     expect(host.IpcMode).toBe('private');
     expect(host.CgroupnsMode).toBe('private');
+    expect(host.RestartPolicy).toEqual({ Name: 'on-failure', MaximumRetryCount: 5 });
     expect(host).not.toHaveProperty('PidMode');
     expect(host).not.toHaveProperty('Binds');
     expect(host).not.toHaveProperty('Mounts');

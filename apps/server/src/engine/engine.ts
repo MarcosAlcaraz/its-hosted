@@ -33,11 +33,6 @@ export interface NetworkSummary {
   release: string;
 }
 
-export interface VolumeSummary {
-  name: string;
-  app: string | null;
-}
-
 export interface ImageSummary {
   id: string;
   tags: string[];
@@ -75,9 +70,6 @@ export interface ContainerEngine {
   startContainer(idOrName: string): Promise<void>;
   stopContainer(idOrName: string, options?: StopOptions): Promise<void>;
   removeContainer(idOrName: string, options?: RemoveOptions): Promise<void>;
-
-  listVolumes(filter?: LabelFilter): Promise<VolumeSummary[]>;
-  removeVolume(name: string): Promise<void>;
 
   listImages(filter?: LabelFilter): Promise<ImageSummary[]>;
   removeImage(idOrName: string): Promise<void>;
