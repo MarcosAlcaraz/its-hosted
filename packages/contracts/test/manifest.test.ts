@@ -178,6 +178,20 @@ services:
     }
   });
 
+  it('refuses keys that are not text instead of letting them replace the text key', () => {
+    const service = '{ path: ., dockerfile: Dockerfile }';
+    for (const [typed, text] of [
+      ['true', '"true"'],
+      ['12', '"12"'],
+      ['null', '"null"'],
+    ]) {
+      const both = `name: shop\nservices:\n  ${text}: ${service}\n  ${typed}: ${service}\n`;
+      expect(issuesOf(both)).toEqual([
+        expect.stringMatching(/^line 4, column 3: uses a key that is not plain text/),
+      ]);
+    }
+  });
+
   it('refuses a service or variable named __proto__ instead of dropping it, without repeating it', () => {
     const services = issuesOf(`
 name: shop

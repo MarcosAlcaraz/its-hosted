@@ -267,22 +267,23 @@ export function parseManifest(text: string): Manifest {
 }
 
 /**
- * Keys that are lists, maps, aliases or other values that are not plain text. A JS object cannot
- * hold them as keys, and turning them into text would quote what they contain.
+ * Keys that are not text: lists, maps, aliases, and plain `true`, `1` or `null`. A JS object cannot
+ * hold them as keys. Turned into text, a list would quote what it contains, and `true` would
+ * silently replace the service or field named `"true"`.
  */
 function unsupportedKeys(document: Document, lineCounter: LineCounter): string[] {
   const issues: string[] = [];
   visit(document, {
     Pair(_, pair) {
       const key: unknown = pair.key;
-      const plain =
-        key === null || (isScalar(key) && (key.value === null || typeof key.value !== 'object'));
-      if (plain) return;
+      if (isScalar(key) && typeof key.value === 'string') return;
       const offset = (key as { range?: [number, number, number] } | undefined)?.range?.[0];
       const position = offset === undefined ? undefined : lineCounter.linePos(offset);
       const where =
         position === undefined ? '(top level)' : `line ${position.line}, column ${position.col}`;
-      issues.push(`${where}: uses a key that is not plain text, such as a list, a map or an alias`);
+      issues.push(
+        `${where}: uses a key that is not plain text, such as a list, a map, an alias, a number or true`,
+      );
     },
   });
   return issues;

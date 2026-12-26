@@ -30,6 +30,10 @@ Deploying must work from a local folder, without a git remote or a registry, and
   can leave out more than Docker would. The preview lists the files that look like secrets and stayed local. An ignore
   file is opened once, like an archive file (no links followed, `O_NONBLOCK`), and read through that descriptor only if
   it is a regular file with one name; otherwise it is not read, and the walk reports it unless a rule leaves it out.
+  All rules are rewritten relative to the project folder and kept in one list, deeper ones last, so a folder that a deeper
+  file includes again comes back with its content. The selection was compared with `git ls-files` on 400 random projects.
+- A tar must close with its end marker. Without it the archive was cut short and is refused, even in a complete gzip.
+- Manifest keys must be text: a plain `true` or `1` would silently replace the service named `"true"` or `"1"`.
 - The archive holds regular files only, in path order, with owner 0, mode 0644 or 0755, the time 1980-01-01 and PAX headers
   for long paths. Each file is opened without following links and with `O_NONBLOCK`, so a file replaced by a pipe cannot
   hang packing, and the open file must still be a regular file with one name, the size selected and the same device and

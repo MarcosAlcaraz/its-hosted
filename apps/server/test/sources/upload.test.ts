@@ -4,13 +4,14 @@ import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { SourceUploadedSchema, type ErrorBody } from '@its-hosted/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { SourceLimits } from '../../src/config.js';
 import { MAX_PATH_BYTES } from '../../src/sources/extract.js';
 import { SourceService } from '../../src/sources/service.js';
 import { tempDir, testServer } from '../helpers.js';
-import { archiveOf, type TestEntry } from './archive.js';
+import { archiveOf, tarOf, type TestEntry } from './archive.js';
 
 const LIMITS: SourceLimits = {
   maxUploadBytes: 256 * 1024,
@@ -240,6 +241,47 @@ describe('POST /v1/sources', () => {
       expect(errorOf(response.body).code).toBe('invalid_archive');
     }
     expect(contents()).toEqual([]);
+  });
+
+  it('refuses a tar that is cut short or has sizes that are not valid, inside a complete gzip', async () => {
+    const { upload, contents, store } = setup();
+    const tar = tarOf([
+      { path: 'a.txt', body: 'x'.repeat(2000) },
+      { path: 'b.txt', body: 'y' },
+    ]);
+    /** The archive with the size field of its second entry replaced and its checksum made valid. */
+    const withSize = (field: Buffer): Buffer => {
+      const copy = Buffer.from(tar);
+      const header = copy.subarray(512 + 2048, 512 + 2048 + 512);
+      field.copy(header, 124);
+      header.fill(' ', 148, 156);
+      const sum = header.reduce((total, byte) => total + byte, 0);
+      header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'latin1');
+      return copy;
+    };
+    // The change itself is sound: the same size written again is accepted.
+    expect((await upload(gzipSync(withSize(Buffer.from('00000000001\0'))))).statusCode).toBe(201);
+    const [kept] = store.sources.ids();
+    const before = contents();
+
+    for (const [name, payload] of Object.entries({
+      'cut inside a body': tar.subarray(0, 512 + 1000),
+      'cut inside a header': tar.subarray(0, 512 + 2048 + 100),
+      'no end blocks': tar.subarray(0, 512 + 2048),
+      'negative size': withSize(Buffer.alloc(12, 0xff)),
+      'huge size': withSize(Buffer.from([0x80, ...Array<number>(11).fill(0xff)])),
+      'size that is not octal': withSize(Buffer.from('-0000000001\0')),
+    })) {
+      const response = await upload(gzipSync(payload));
+      expect(response.statusCode, name).toBe(400);
+      expect({ name, status: response.statusCode, code: errorOf(response.body).code }).toEqual({
+        name,
+        status: 400,
+        code: 'invalid_archive',
+      });
+    }
+    expect(contents()).toEqual(before);
+    expect(store.sources.ids()).toEqual([kept]);
   });
 
   it('stops a decompression bomb, removes the partial folder and answers source_too_large', async () => {

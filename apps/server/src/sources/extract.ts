@@ -106,11 +106,9 @@ class EntryWriter {
   }
 
   async end(): Promise<void> {
-    if (!this.#ended) {
-      this.#parser.end();
-      await this.#drain();
-    }
-    if (!this.#ended) throw invalid('The archive ends before its last entry.');
+    // The empty blocks that close a tar were not seen: it was cut short, and a missing entry would
+    // go unnoticed. The parser alone accepts an archive cut between entries or inside a header.
+    if (!this.#ended) throw invalid('The archive ends before its end marker.');
     if (this.files === 0) throw invalid('The archive has no files.');
   }
 
@@ -162,6 +160,10 @@ class EntryWriter {
           ? 'The archive contains a link. Only regular files and folders are accepted.'
           : 'The archive contains an entry that is not a regular file or folder.',
       );
+    }
+    // The size is added to the total, so a negative or missing one must never reach it.
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0) {
+      throw invalid('The archive contains an entry with a size that is not valid.');
     }
     // Checked before the path is split, so a long PAX path costs no more than its own length.
     if (Buffer.byteLength(entry.path) > MAX_PATH_BYTES) {

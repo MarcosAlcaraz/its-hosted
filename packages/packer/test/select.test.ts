@@ -145,6 +145,35 @@ describe('selectFiles', () => {
     ]);
   });
 
+  it('includes a folder again with its content when a deeper ignore file says so', async () => {
+    const root = tempDir();
+    writeTree(root, {
+      '.gitignore': 'build/\n*.log\n',
+      'build/root.js': '',
+      'web/.gitignore': '!build/\n',
+      'web/build/app.js': '',
+      'web/build/deep/more.js': '',
+      'web/build/app.log': '',
+      'web/build/deep/.gitignore': 'more.js\n!*.log\n',
+      'web/build/deep/kept.log': '',
+      'a[b]*/.gitignore': '# note\n/\n!build/   \n/only-here\n',
+      'a[b]*/build/x.js': '',
+      'a[b]*/only-here': '',
+      'a[b]*/sub/only-here': '',
+      'ab/build/x.js': '',
+    });
+    expect(await selected(root)).toEqual([
+      '.gitignore',
+      'a[b]*/.gitignore',
+      'a[b]*/build/x.js',
+      'a[b]*/sub/only-here',
+      'web/.gitignore',
+      'web/build/app.js',
+      'web/build/deep/.gitignore',
+      'web/build/deep/kept.log',
+    ]);
+  });
+
   it('lists files in path order with their size and execute bit', async () => {
     const root = tempDir();
     writeTree(root, { 'a/b': 'xx', 'a-c': 'x', 'run.sh*': '#!/bin/sh\n' });

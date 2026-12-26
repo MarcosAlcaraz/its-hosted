@@ -45,25 +45,43 @@ export interface Selection {
   secretFiles: string[];
 }
 
-interface Rules {
-  /** The folder the rules belong to, relative to the root. `''` for the root. */
-  base: string;
-  rules: Ignore;
-}
-
 /** Orders paths by their UTF-16 code units, the same on every machine. */
 export function comparePaths(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
- * Reads the ignore files of `dir`. Each is opened once, without following a link or waiting on a
- * pipe, and read through that descriptor only if it is a regular file with one name, so a file
- * replaced after a check cannot be read instead. A link, pipe or other special ignore file is not
- * read; the walk reports it unless an ignore rule leaves it out.
+ * One line of an ignore file in the folder `base`, written as a rule of the project folder.
+ * `undefined` for blank lines, comments and rules that match nothing.
  */
-async function readRules(dir: string, base: string): Promise<Rules | undefined> {
-  let rules: Ignore | undefined;
+function rebase(line: string, base: string): string | undefined {
+  let pattern = line;
+  // Git drops spaces at the end unless a backslash keeps them.
+  while (pattern.endsWith(' ') && !/(?<!\\)(?:\\\\)*\\ $/.test(pattern)) {
+    pattern = pattern.slice(0, -1);
+  }
+  if (pattern.startsWith('#')) return undefined;
+  const negated = pattern.startsWith('!');
+  if (negated) pattern = pattern.slice(1);
+  if (/^\/*$/.test(pattern)) return undefined;
+  // A `/` anywhere but at the end ties the rule to the folder; otherwise it applies at any depth.
+  const tied = pattern.slice(0, -1).includes('/');
+  const folder = base.replace(/[\\*?[\]]/g, '\\$&');
+  const local = pattern.startsWith('/') ? pattern.slice(1) : pattern;
+  return `${negated ? '!' : ''}/${folder}/${tied ? '' : '**/'}${local}`;
+}
+
+/**
+ * Adds the ignore files of `dir` to the rules of the folders above it. Each is opened once,
+ * without following a link or waiting on a pipe, and read through that descriptor only if it is a
+ * regular file with one name, so a file replaced after a check cannot be read instead. A link,
+ * pipe or other special ignore file is not read; the walk reports it unless a rule leaves it out.
+ *
+ * All rules are kept in one list relative to the project folder, deeper ones last. That gives
+ * Git's precedence, also for the content of a folder that a deeper file includes again.
+ */
+async function readRules(dir: string, base: string, inherited: Ignore): Promise<Ignore> {
+  let rules = inherited;
   for (const name of IGNORE_FILES) {
     const shown = base === '' ? name : `${base}/${name}`;
     const handle = await openNoFollow(join(dir, name), shown);
@@ -76,23 +94,27 @@ async function readRules(dir: string, base: string): Promise<Rules | undefined> 
     } finally {
       await onPath(shown, () => handle.close());
     }
-    // Git matches case-sensitively unless `core.ignoreCase` is set, so `!Public.json` does not
-    // bring back `public.json`. The library is case-insensitive by default.
-    if (text !== undefined) rules = (rules ?? ignore({ ignorecase: false })).add(text);
+    if (text === undefined) continue;
+    const own =
+      base === ''
+        ? text
+        : text
+            .replace(/^\uFEFF/, '')
+            .split(/\r?\n/)
+            .flatMap((line) => rebase(line, base) ?? [])
+            // As objects, so a folder name with a line break stays inside one rule.
+            .map((pattern) => ({ pattern }));
+    rules = newRules().add(rules).add(own);
   }
-  return rules === undefined ? undefined : { base, rules };
+  return rules;
 }
 
-/** Git's precedence: rules in a deeper folder, and later rules in a file, win. */
-function isIgnored(stack: readonly Rules[], path: string, isDirectory: boolean): boolean {
-  let ignored = false;
-  for (const { base, rules } of stack) {
-    const local = base === '' ? path : path.slice(base.length + 1);
-    const result = rules.test(isDirectory ? `${local}/` : local);
-    if (result.ignored) ignored = true;
-    else if (result.unignored) ignored = false;
-  }
-  return ignored;
+/**
+ * Git matches case-sensitively unless `core.ignoreCase` is set, so `!Public.json` does not bring
+ * back `public.json`. The library is case-insensitive by default.
+ */
+function newRules(): Ignore {
+  return ignore({ ignorecase: false });
 }
 
 /**
@@ -111,13 +133,8 @@ export async function selectFiles(root: string): Promise<Selection> {
   const links: string[] = [];
   const special: string[] = [];
 
-  const walk = async (
-    dir: string,
-    relative: string,
-    inherited: readonly Rules[],
-  ): Promise<void> => {
-    const own = await readRules(dir, relative);
-    const stack = own === undefined ? inherited : [...inherited, own];
+  const walk = async (dir: string, relative: string, inherited: Ignore): Promise<void> => {
+    const rules = await readRules(dir, relative, inherited);
     const entries: Dirent[] = await onPath(relative === '' ? '.' : relative, () =>
       readdir(dir, { withFileTypes: true }),
     );
@@ -132,10 +149,10 @@ export async function selectFiles(root: string): Promise<Selection> {
         continue;
       }
       if (entry.isDirectory()) {
-        if (!isIgnored(stack, path, true)) await walk(join(dir, entry.name), path, stack);
+        if (!rules.ignores(`${path}/`)) await walk(join(dir, entry.name), path, rules);
         continue;
       }
-      if (isIgnored(stack, path, false)) continue;
+      if (rules.ignores(path)) continue;
       if (entry.isSymbolicLink()) {
         links.push(path);
       } else if (entry.isFile()) {
@@ -157,7 +174,7 @@ export async function selectFiles(root: string): Promise<Selection> {
       }
     }
   };
-  await walk(root, '', []);
+  await walk(root, '', newRules());
   // The walk visits a folder before a sibling such as `a-b`, which sorts before `a/`.
   files.sort((a, b) => comparePaths(a.path, b.path));
   secretFiles.sort(comparePaths);
