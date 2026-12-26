@@ -90,6 +90,7 @@ export class BoundedLog {
   readonly #headLimit: number;
   readonly #tailLimit: number;
   readonly #redactor = new TokenRedactor();
+  readonly #steps = new StepTracker();
   #head: Buffer[] = [];
   #headBytes = 0;
   #tail: Buffer[] = [];
@@ -112,10 +113,17 @@ export class BoundedLog {
   /** Adds what was held back to tell whether it was a token. Call it once the output has ended. */
   end(): void {
     this.#keep(this.#redactor.end());
+    this.#steps.end();
+  }
+
+  /** The step that failed, from the whole output, or null when the builder reported none. */
+  get failingStep(): string | null {
+    return this.#steps.step;
   }
 
   #keep(chunk: Buffer): void {
     if (chunk.length === 0) return;
+    this.#steps.write(chunk);
     this.#totalBytes += chunk.length;
     let rest = chunk;
     if (this.#headBytes < this.#headLimit) {
@@ -192,32 +200,77 @@ const STEP_ERROR = /^#(\d+) ERROR: /;
 /** ` > [build 3/5] RUN pnpm build:` in the summary BuildKit prints after a failure. */
 const FAILED_STEP = /^ *> (\[[^\]\n]*\] .*?):?$/;
 
-/** The failing step, from the plain progress output of `docker buildx build`. */
-export function failingStep(lines: readonly string[]): string | null {
-  const headers = new Map<string, string>();
-  let failedId: string | undefined;
-  let quoted: string | undefined;
-  for (const line of lines) {
-    const header = STEP_HEADER.exec(line);
-    if (header !== null && !headers.has(header[1] as string)) {
-      headers.set(header[1] as string, header[2] as string);
+/** Bytes of one output line that are read to find a step. A step header is far shorter. */
+const MAX_STEP_LINE_BYTES = 4096;
+/** Steps whose headers are remembered. When a build has more, the oldest are forgotten. */
+const MAX_STEPS = 1000;
+
+/**
+ * Finds the failing step in the plain progress output of `docker buildx build`, as it comes and in
+ * bounded memory. It reads the whole output, so it also knows a step whose header is in the part
+ * the stored log leaves out.
+ */
+class StepTracker {
+  readonly #headers = new Map<string, string>();
+  #failedId: string | undefined;
+  #quoted: string | undefined;
+  #line: Buffer[] = [];
+  #lineBytes = 0;
+
+  write(chunk: Buffer): void {
+    let rest = chunk;
+    for (let end = rest.indexOf(0x0a); end >= 0; end = rest.indexOf(0x0a)) {
+      this.#hold(rest.subarray(0, end));
+      this.end();
+      rest = rest.subarray(end + 1);
     }
-    const error = STEP_ERROR.exec(line);
-    if (error !== null) failedId = error[1];
-    const failed = FAILED_STEP.exec(line);
-    if (failed !== null) quoted = failed[1];
+    this.#hold(rest);
   }
-  const step = (failedId === undefined ? undefined : headers.get(failedId)) ?? quoted;
-  return step === undefined ? null : shorten(step, MAX_STEP);
+
+  /** Reads the line held so far, as at a line break or at the end of the output. */
+  end(): void {
+    if (this.#lineBytes === 0) return;
+    const line = sanitize(Buffer.concat(this.#line).toString()).trimEnd();
+    this.#line = [];
+    this.#lineBytes = 0;
+    this.#read(line);
+  }
+
+  /** The step that failed: by its id, or as BuildKit quotes it after the failure. */
+  get step(): string | null {
+    const failed = this.#failedId === undefined ? undefined : this.#headers.get(this.#failedId);
+    return failed ?? this.#quoted ?? null;
+  }
+
+  #hold(part: Buffer): void {
+    const kept = part.subarray(0, MAX_STEP_LINE_BYTES - this.#lineBytes);
+    if (kept.length === 0) return;
+    // A copy, so a short line does not keep the whole chunk it came in.
+    this.#line.push(Buffer.from(kept));
+    this.#lineBytes += kept.length;
+  }
+
+  #read(line: string): void {
+    const [, id, header] = STEP_HEADER.exec(line) ?? [];
+    if (id !== undefined && header !== undefined && !this.#headers.has(id)) {
+      this.#headers.set(id, shorten(header, MAX_STEP));
+      const oldest = this.#headers.keys().next();
+      if (this.#headers.size > MAX_STEPS && !oldest.done) this.#headers.delete(oldest.value);
+    }
+    const failedId = STEP_ERROR.exec(line)?.[1];
+    if (failedId !== undefined) this.#failedId = failedId;
+    const quoted = FAILED_STEP.exec(line)?.[1];
+    if (quoted !== undefined) this.#quoted = shorten(quoted, MAX_STEP);
+  }
 }
 
 /** What an agent needs to fix a failed build: the service, the step and the last lines. */
-export function summarizeFailure(service: string, log: string): BuildFailure {
+export function summarizeFailure(service: string, step: string | null, log: string): BuildFailure {
   const lines = log.split('\n');
   while (lines.length > 0 && lines.at(-1)?.trim() === '') lines.pop();
   return {
     service,
-    step: failingStep(lines),
+    step,
     lines: lines.slice(-FAILURE_LINES).map((line) => shorten(line, MAX_SUMMARY_LINE)),
     untrusted: true,
   };

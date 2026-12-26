@@ -541,6 +541,8 @@ export class BuildxBuilder implements Builder {
       const run = await this.#run(this.buildArgs(builder, job, iidFile), options);
       if (run.exitCode !== 0) throw new BuildError('build_failed', 'The build failed.');
       imageId = (await readFile(iidFile, 'utf8').catch(() => '')).trim();
+      // Before the id is judged: a deadline that passed meanwhile is why the build ends.
+      options.signal.throwIfAborted();
       if (!IMAGE_ID.test(imageId)) {
         throw new BuildError('build_failed', 'The builder did not report the id of the image.');
       }

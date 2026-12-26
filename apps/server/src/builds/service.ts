@@ -32,9 +32,19 @@ export function newBuildId(): string {
   return `bld_${randomBytes(16).toString('hex')}`;
 }
 
-/** The image tag of a service. `_` cannot appear in names, so two apps never share a tag. */
-export function imageName(instanceId: string, app: string, service: string, release: string) {
-  return `its-hosted-${instanceId}/${app}_${service}:${release}`;
+/**
+ * The image tag of one build. `_` cannot appear in names, so two apps never share a tag. It ends
+ * with the 128 random bits of the build's id, so no image can have it before the build: loading
+ * the result never takes a tag away from an image of someone else, or of an earlier build.
+ */
+export function imageName(
+  instanceId: string,
+  app: string,
+  service: string,
+  release: string,
+  buildId: string,
+): string {
+  return `its-hosted-${instanceId}/${app}_${service}:${release}-${buildId.replace('bld_', '')}`;
 }
 
 export interface BuildSettings {
@@ -308,7 +318,7 @@ export class BuildService {
       sourceId: request.sourceId,
       context: service.path,
       dockerfile: service.dockerfile,
-      image: imageName(this.#instanceId, app, request.service, request.release),
+      image: imageName(this.#instanceId, app, request.service, request.release, id),
       createdBy: request.createdBy,
       createdAt: now,
     });
@@ -540,19 +550,19 @@ export class BuildService {
   #settle(record: BuildRecord, outcome: Outcome, log: BoundedLog): void {
     try {
       log.end();
-      this.#finish(record, outcome, log.snapshot(), true);
+      this.#finish(record, outcome, log.snapshot(), log.failingStep);
       return;
     } catch (error) {
       this.#onUnexpectedError(error);
     }
     try {
-      this.#finish(record, outcome, { text: UNSTORED_LOG, omittedBytes: 0 }, false);
+      this.#finish(record, outcome, { text: UNSTORED_LOG, omittedBytes: 0 });
       return;
     } catch (error) {
       this.#onUnexpectedError(error);
     }
     try {
-      this.#finish(record, outcome, undefined, false);
+      this.#finish(record, outcome, undefined);
     } catch (error) {
       this.#onUnexpectedError(error);
       this.#failed ??= new BuildQueueFailedError();
@@ -560,11 +570,12 @@ export class BuildService {
     }
   }
 
+  /** With `step`, null when unknown, a failed build also gets a summary made from its log. */
   #finish(
     record: BuildRecord,
     outcome: Outcome,
     stored: StoredLog | undefined,
-    summarize: boolean,
+    step?: string | null,
   ): void {
     this.#store.transaction(() => {
       // A cancellation committed before the build ended wins, even if its abort has not run yet.
@@ -573,10 +584,10 @@ export class BuildService {
           ? { status: 'cancelled' }
           : outcome;
       const summarized =
-        summarize &&
+        step !== undefined &&
         stored !== undefined &&
         (end.errorCode === 'build_failed' || end.errorCode === 'build_timeout')
-          ? { failure: summarizeFailure(record.service, stored.text) }
+          ? { failure: summarizeFailure(record.service, step, stored.text) }
           : {};
       this.#store.builds.finish(
         record.id,

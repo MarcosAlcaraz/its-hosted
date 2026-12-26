@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto';
 import { EngineError, releaseNetworkReplaced } from './errors.js';
-import { LABELS, assertValidInstanceId, isOwned, ownLabels } from './labels.js';
+import { LABELS, assertValidInstanceId, isOwned, isOwnedByRelease, ownLabels } from './labels.js';
 import {
   DEFAULT_MAXIMUMS,
   DEFAULT_RESOURCES,
   MIN_CPUS,
   MIN_MEMORY_MIB,
   MIN_PIDS,
+  NAME_PATTERN,
   parseServiceSpec,
   type ResourceLimits,
   type ServiceResources,
@@ -81,8 +83,67 @@ export function containerName(
   return ['its-hosted-' + instanceId, app, release, service].join(NAME_SEPARATOR);
 }
 
+/**
+ * The host name other containers on the release network, the gateway included, use to reach a service. A container
+ * name can be 150 characters long, more than the 63 a DNS label allows, so the alias is the instance id and the first
+ * 128 bits of a SHA-256 of app, release and service: always 60 characters, made of letters, digits and dashes only.
+ * The parts are joined with `/`, which names cannot contain, so different scopes hash different input; the instance id
+ * keeps two installations on one Docker engine apart.
+ */
+export function serviceAlias(
+  instanceId: string,
+  app: string,
+  release: string,
+  service: string,
+): string {
+  const digest = createHash('sha256').update([app, release, service].join('/')).digest('hex');
+  return `its-hosted-${instanceId}-${digest.slice(0, 32)}`;
+}
+
 /** Ids of local Docker networks: 64 lowercase hex characters. Names such as `host` or `bridge` never match. */
 export const NETWORK_ID_PATTERN = /^[a-f0-9]{64}$/;
+
+/** A release network by id, with the app and release it must belong to. */
+export interface ReleaseNetworkRef {
+  id: string;
+  app: string;
+  release: string;
+}
+
+/** Checks network ids and scope names, and drops repeated references. */
+export function releaseNetworkRefs(networks: readonly ReleaseNetworkRef[]): ReleaseNetworkRef[] {
+  const unique = new Map<string, ReleaseNetworkRef>();
+  for (const { id, app, release } of networks) {
+    if (!NETWORK_ID_PATTERN.test(id)) {
+      throw new EngineError('invalid_spec', 'A release network id is not valid.');
+    }
+    if (!NAME_PATTERN.test(app) || !NAME_PATTERN.test(release)) {
+      throw new EngineError(
+        'invalid_spec',
+        'The app or release of a release network is not valid.',
+      );
+    }
+    unique.set(`${id}/${app}/${release}`, { id, app, release });
+  }
+  return [...unique.values()];
+}
+
+/**
+ * Whether a network is the release network of this installation for the given app and release: owned, labelled with
+ * that app and release, and named as the engine names that release's network. A network of another app, release or
+ * installation, or one that copies the labels under another name, is not.
+ */
+export function isReleaseNetwork(
+  instanceId: string,
+  scope: { app: string; release: string },
+  name: string,
+  labels: Readonly<Record<string, string>> | null | undefined,
+): boolean {
+  return (
+    isOwnedByRelease(labels, instanceId, scope.app, scope.release) &&
+    name === networkName(instanceId, scope.app, scope.release)
+  );
+}
 
 export interface PolicyOptions {
   /** Limits applied when a service does not ask for its own. */
@@ -165,7 +226,14 @@ export class ContainerPolicy {
         RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 5 },
       },
       NetworkingConfig: {
-        EndpointsConfig: { [network]: { Aliases: [spec.service] } },
+        EndpointsConfig: {
+          [network]: {
+            Aliases: [
+              spec.service,
+              serviceAlias(this.instanceId, spec.app, spec.release, spec.service),
+            ],
+          },
+        },
       },
     };
     if (spec.command) definition.Cmd = [...spec.command];
@@ -200,6 +268,7 @@ export class ContainerPolicy {
    */
   assertStartable(info: unknown, idOrName: string): void {
     assertSafeContainer(info, idOrName, this.maximums);
+    assertServiceIdentity(info, this.instanceId, idOrName);
   }
 }
 
@@ -319,6 +388,16 @@ export function assertSafeDefinition(
   // A bound endpoint pins the network id; an unbound one has nothing to pin yet.
   if (endpoint['NetworkID'] !== (boundId === undefined ? undefined : network)) {
     unsafe('the endpoint must name the release network id');
+  }
+  // The gateway reaches a service by its alias, so no container may take another service's name or alias.
+  const aliases = endpoint['Aliases'];
+  const expected = [service, serviceAlias(instanceId, app, release, service)];
+  if (
+    !Array.isArray(aliases) ||
+    aliases.length !== expected.length ||
+    aliases.some((alias, index) => alias !== expected[index])
+  ) {
+    unsafe('the network aliases must be the service name and its alias');
   }
 
   checkHostConfig(host, maximums, unsafe);
@@ -488,6 +567,62 @@ export function assertSafeContainer(
     }
   }
   checkHostConfig(host, maximums, refuse);
+}
+
+/** Docker's short container id: the first 12 characters of the id. */
+const SHORT_ID_LENGTH = 12;
+
+/**
+ * Checks the name and network aliases of a stored container before it starts. The gateway dials a service by its
+ * alias, and anyone with Docker access can copy this installation's labels, so a container could otherwise answer for
+ * another service. The container must have the name the engine gives its service, and each endpoint must carry the
+ * service name and its alias. The only other alias accepted is the container's short id, which Docker adds itself to
+ * the stored aliases before API 1.45; it names this container only.
+ */
+export function assertServiceIdentity(info: unknown, instanceId: string, idOrName: string): void {
+  const refuse: Refuse = (reason) => {
+    throw new EngineError(
+      'unsafe_definition',
+      `Refused to start container ${idOrName}: ${reason}.`,
+      'Remove the container and create the service again.',
+    );
+  };
+  if (!isRecord(info)) refuse('Docker did not describe it');
+  const config = info['Config'];
+  const labels = isRecord(config) ? config['Labels'] : undefined;
+  const app = isRecord(labels) ? labels[LABELS.app] : undefined;
+  const release = isRecord(labels) ? labels[LABELS.release] : undefined;
+  const service = isRecord(labels) ? labels[LABELS.service] : undefined;
+  if (typeof app !== 'string' || typeof release !== 'string' || typeof service !== 'string') {
+    refuse('app, release and service labels are required');
+  }
+  // The labels are copied, not proven: a service label that is another service's 60-character alias would make that
+  // alias one of the expected ones. Names the specification refuses never reach the expected identity.
+  if (![app, release, service].every((name) => NAME_PATTERN.test(name))) {
+    refuse('its app, release and service labels are not valid names');
+  }
+  if (info['Name'] !== `/${containerName(instanceId, app, release, service)}`) {
+    refuse('it does not have the name of its service');
+  }
+  const id = info['Id'];
+  const expected = [service, serviceAlias(instanceId, app, release, service)];
+  const allowed = new Set([
+    ...expected,
+    typeof id === 'string' ? id.slice(0, SHORT_ID_LENGTH) : '',
+  ]);
+  const settings = info['NetworkSettings'];
+  const endpoints = isRecord(settings) ? settings['Networks'] : undefined;
+  // How many endpoints there are, and on which network, is checked by `assertBoundToNetwork`.
+  for (const endpoint of Object.values(isRecord(endpoints) ? endpoints : {})) {
+    const aliases = isRecord(endpoint) ? endpoint['Aliases'] : undefined;
+    if (
+      !Array.isArray(aliases) ||
+      !expected.every((alias) => aliases.includes(alias)) ||
+      !aliases.every((alias) => typeof alias === 'string' && alias !== '' && allowed.has(alias))
+    ) {
+      refuse('the network aliases must be the service name and its alias');
+    }
+  }
 }
 
 /**

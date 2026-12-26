@@ -6,6 +6,8 @@ import { buildRoutes } from './builds/routes.js';
 import { BuildService, type BuildServiceOptions } from './builds/service.js';
 import type { Clock } from './clock.js';
 import { ApiError, installErrorHandlers, notFound } from './errors.js';
+import type { Gateway } from './gateway/gateway.js';
+import { PortAllocator, type PortRange } from './gateway/ports.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
 import { OperationRunner } from './operations.js';
 import { describeIssue } from './redact.js';
@@ -47,6 +49,10 @@ export interface ServerContext {
   version: string;
   /** When this process started, for the uptime. */
   startedAt: Date;
+  /** Private ports of apps. */
+  ports: PortAllocator;
+  /** The Caddy gateway, or `null` when none is configured. */
+  gateway: Gateway | null;
 }
 
 /** Adds routes under `/v1`. Each route must declare `config.scope`. */
@@ -61,6 +67,10 @@ export interface AppOptions {
   log?: LogOptions;
   /** Extra route modules, added after the built-in ones. */
   routes?: readonly RouteModule[];
+  /** Range of private ports. Defaults to 20000-20099. */
+  privatePorts?: PortRange;
+  /** The gateway. The app stops it when it closes. */
+  gateway?: Gateway | null;
   /** Enables `POST /v1/sources`, storing sources in `dir`. `rename` is for tests. */
   sources?: Pick<SourceServiceOptions, 'dir' | 'limits' | 'rename'>;
   /** Enables the build queue and `GET /v1/builds/:id[/log]`. Needs `sources`. */
@@ -96,6 +106,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
     builds: undefined,
     version: options.version,
     startedAt: options.clock.now(),
+    ports: new PortAllocator(options.store, options.clock, options.privatePorts),
+    gateway: options.gateway ?? null,
   };
   if (options.builds !== undefined) {
     const sourceService = context.sources;
@@ -111,8 +123,10 @@ export function buildApp(options: AppOptions): FastifyInstance {
     });
   }
 
-  // Closing the app waits for running work, so the store and the server lock outlive it.
-  app.addHook('onClose', () => context.operations.stop());
+  // Closing the app waits for running work and gateway requests, so the store and the server lock outlive them.
+  app.addHook('onClose', async () => {
+    await Promise.all([context.operations.stop(), context.gateway?.stop()]);
+  });
   const sources = context.sources;
   if (sources !== undefined) {
     app.addHook('onReady', () => sources.start());

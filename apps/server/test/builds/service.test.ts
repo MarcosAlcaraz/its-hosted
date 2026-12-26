@@ -76,6 +76,11 @@ function fileStore(): Shared & { db: DatabaseSync } {
   return { store, dir, source: addSource(store, dir), db: new DatabaseSync(file) };
 }
 
+/** The tag of a build of a service of `shop`: it ends with the random part of the build's id. */
+function tagOf(service: string, release: string): RegExp {
+  return new RegExp(`^its-hosted-${INSTANCE_ID}/shop_${service}:${release}-[0-9a-f]{32}$`);
+}
+
 describe('BuildService queue', () => {
   it('keeps the second build queued until the first finishes, with concurrency 1', async () => {
     const { service, builder, enqueue, source, errors } = setup();
@@ -90,7 +95,7 @@ describe('BuildService queue', () => {
     expect(first.job).toEqual({
       context: join(source.path, 'web'),
       dockerfile: join(source.path, 'web', 'Dockerfile'),
-      image: `its-hosted-${INSTANCE_ID}/shop_web:r1`,
+      image: expect.stringMatching(tagOf('web', 'r1')) as string,
       labels: {
         [LABELS.instance]: INSTANCE_ID,
         [LABELS.app]: 'shop',
@@ -169,7 +174,7 @@ describe('BuildService queue', () => {
       status: 'failed',
       error: { code: 'interrupted' },
     });
-    expect((await resumed).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+    expect((await resumed).job.image).toMatch(tagOf('api', 'r1'));
     expect(after.service.get(queued.id)?.status).toBe('running');
     expect(after.errors).toEqual([]);
   });
@@ -195,7 +200,7 @@ describe('BuildService queue', () => {
     recovered();
     await started;
     expect(after.service.get(left.id)?.error?.code).toBe('interrupted');
-    expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+    expect((await after.builder.next()).job.image).toMatch(tagOf('api', 'r1'));
   });
 
   it('settles a wait that began during the recovery once the leftover build is interrupted', async () => {
@@ -478,7 +483,7 @@ describe('BuildService queue', () => {
     expect(builder.started).toHaveLength(0);
     expect(builder.prunes).toBe(0);
     expect(builder.deadlines[0]?.cleared).toBe(true);
-    expect((await builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+    expect((await builder.next()).job.image).toMatch(tagOf('api', 'r1'));
     expect(service.get(next.id)?.status).toBe('running');
     expect(errors).toEqual([]);
   });
@@ -550,7 +555,7 @@ describe('BuildService queue', () => {
     const after = setup({}, shared);
     await after.service.start();
     expect(after.service.get(build.id)?.error?.code).toBe('interrupted');
-    expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+    expect((await after.builder.next()).job.image).toMatch(tagOf('api', 'r1'));
   });
 
   it('stops the queue and settles every waiter when a build cannot start running', async () => {
@@ -574,7 +579,7 @@ describe('BuildService queue', () => {
     shared.db.exec('DROP TRIGGER no_start');
     const after = setup({}, shared);
     await after.service.start();
-    expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_web:r1`);
+    expect((await after.builder.next()).job.image).toMatch(tagOf('web', 'r1'));
   });
 
   it('removes the builds and logs of a release, once they have ended', async () => {

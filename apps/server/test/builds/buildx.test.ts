@@ -10,6 +10,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BuildJob } from '../../src/builds/builder.js';
@@ -83,8 +84,8 @@ function containerOf(running: boolean, change: Record<string, unknown> = {}) {
 }
 
 interface Behaviour {
-  /** What `buildx build` does. */
-  build?: 'succeed' | 'fail' | 'hang';
+  /** What `buildx build` does. `pipe` leaves a pipe where the image id should be. */
+  build?: 'succeed' | 'fail' | 'hang' | 'pipe';
   /** Whether `buildx build` ignores `SIGTERM`, like a stuck process. */
   ignoreSigterm?: boolean;
   /** Whether `container create` hangs, like a slow start of the engine. */
@@ -210,6 +211,8 @@ if (behaviour === 'hang') {
 } else if (behaviour === 'fail') {
   process.stderr.write('#5 ERROR: process did not complete successfully: exit code: 2\\n');
   process.exit(1);
+} else if (behaviour === 'pipe') {
+  require('node:child_process').execFileSync('mkfifo', [args[args.indexOf('--iidfile') + 1]]);
 } else {
   fs.writeFileSync(args[args.indexOf('--iidfile') + 1], ${JSON.stringify(IMAGE_ID)} + '\\n');
 }
@@ -627,6 +630,29 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     expect(alive(create?.pid ?? 0)).toBe(false);
     expect(pending.size).toBe(0);
     expect(existsSync(builder.recordFile)).toBe(false);
+  });
+
+  it('fails with build_timeout when the deadline passes while an unusable image id is read', async () => {
+    const { builder, recorded, fire } = setup({ ...ready, build: 'pipe' });
+    const deadline = builder.startDeadline(new AbortController().signal);
+    const limited = { signal: deadline.signal, onOutput: () => {} };
+    await builder.prepare(limited);
+    const result = builder.build(JOB, limited);
+    result.catch(() => {});
+    const iidFile = (): string => {
+      const args = recorded().find((call) => call.args[1] === 'build')?.args ?? [];
+      return args[args.indexOf('--iidfile') + 1] ?? '';
+    };
+    while (!existsSync(iidFile())) await new Promise((resolve) => setImmediate(resolve));
+
+    // Opens once the builder reads the pipe, so the deadline passes during that read.
+    const pipe = await open(iidFile(), 'w');
+    fire(TIMEOUT_MS);
+    await pipe.writeFile('not an image id');
+    await pipe.close();
+
+    await expect(result).rejects.toMatchObject({ code: 'build_timeout' });
+    deadline.clear();
   });
 
   it('stops counting when the deadline is cleared, and follows the signal it started with', () => {

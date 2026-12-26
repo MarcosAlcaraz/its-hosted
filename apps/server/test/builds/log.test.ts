@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BoundedLog, failingStep, MIN_LOG_BYTES, sanitize } from '../../src/builds/log.js';
+import { BoundedLog, MIN_LOG_BYTES, sanitize } from '../../src/builds/log.js';
 
 /** The stored log of `chunks`, after asserting that it fits in `max` bytes as UTF-8. */
 function stored(max: number, chunks: Buffer[]) {
@@ -113,18 +113,42 @@ describe('sanitize', () => {
   });
 });
 
-describe('failingStep', () => {
-  it('falls back to the step BuildKit quotes after a failure when its first line was left out', () => {
+describe('failing step', () => {
+  function stepOf(chunks: string[]): string | null {
+    const log = new BoundedLog(1000);
+    for (const chunk of chunks) log.append(Buffer.from(chunk));
+    log.end();
+    return log.failingStep;
+  }
+
+  it('is known even when the stored log leaves out the line that opens it', () => {
+    const log = new BoundedLog(1000);
+    const noise = (step: number) =>
+      Array.from({ length: 200 }, (_, index) => `#${step} 0.${index} output\n`).join('');
+    log.append(Buffer.from(`#7 [build 2/5] COPY . .\n${noise(7)}#8 [build 3`));
+    log.append(Buffer.from(`/5] RUN pnpm \x1b[1mbuild\r\n${noise(8)}`));
+    log.append(Buffer.from('#8 ERROR: process did not complete successfully: exit code: 2'));
+    log.end();
+
+    expect(log.snapshot().text).not.toContain('[build 3/5]');
+    expect(log.failingStep).toBe('[build 3/5] RUN pnpm build');
+  });
+
+  it('is the one BuildKit quotes after the failure when its header never came', () => {
     expect(
-      failingStep([
-        '[its-hosted: 100 bytes of output left out]',
-        '#8 ERROR: process "/bin/sh -c pnpm build" did not complete successfully: exit code: 2',
-        '------',
-        ' > [build 3/5] RUN pnpm build:',
-        '0.512 error TS2322',
-        '------',
+      stepOf([
+        '#8 ERROR: process "/bin/sh -c pnpm build" did not complete successfully: exit code: 2\n',
+        '------\n > [build 3/5] RUN pnpm build:\n0.512 error TS2322\n------\n',
       ]),
     ).toBe('[build 3/5] RUN pnpm build');
-    expect(failingStep(['ERROR: failed to read dockerfile'])).toBeNull();
+    expect(stepOf(['ERROR: failed to read dockerfile\n'])).toBeNull();
+  });
+
+  it('keeps few and short headers, however many and long the lines are', () => {
+    const steps = Array.from({ length: 1500 }, (_, id) => `#${id} [step ${id}] RUN true\n`);
+    expect(stepOf([...steps, '#0 ERROR: failed\n'])).toBeNull();
+    expect(stepOf([...steps, '#1499 ERROR: failed\n'])).toBe('[step 1499] RUN true');
+    const long = stepOf([`#1 [a 1/1] RUN ${'x'.repeat(100_000)}\n`, '#1 ERROR: failed\n']);
+    expect(long?.length).toBeLessThanOrEqual(513);
   });
 });

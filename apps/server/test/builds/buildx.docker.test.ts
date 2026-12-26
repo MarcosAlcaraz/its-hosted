@@ -143,6 +143,11 @@ describe('docker buildx', () => {
   it(
     'builds a small image with its labels and reports the failing step of a broken one',
     async () => {
+      const foreignTag = `its-hosted-${instanceId}/shop_web:r1`;
+      expect(spawnSync('docker', ['pull', '--quiet', 'busybox:1.36']).status).toBe(0);
+      expect(spawnSync('docker', ['tag', 'busybox:1.36', foreignTag]).status).toBe(0);
+      const foreignId = imageIdOf(foreignTag);
+
       const store = Store.open(':memory:');
       const dir = tempDir();
       const source = addSource(store, dir);
@@ -173,7 +178,12 @@ describe('docker buildx', () => {
       expect(built.status).toBe('succeeded');
       expect(built.imageId).toMatch(/^sha256:[0-9a-f]{64}$/);
       const image = await docker.getImage(built.image).inspect();
-      expect(image.RepoTags).toContain(`its-hosted-${instanceId}/shop_web:r1`);
+      expect(image.RepoTags).toEqual([built.image]);
+      expect(built.image).toMatch(
+        new RegExp(`^its-hosted-${instanceId}/shop_web:r1-[0-9a-f]{32}$`),
+      );
+      // Not even an image under the name of the release loses its tag.
+      expect(imageIdOf(foreignTag)).toBe(foreignId);
       expect(image.Config.Labels).toMatchObject({
         [LABELS.instance]: instanceId,
         [LABELS.app]: 'shop',
@@ -193,7 +203,13 @@ describe('docker buildx', () => {
         [LABELS.instance]: instanceId,
         [LABELS.builder]: builder.name,
       });
-      expect(readFileSync(builder.recordFile, 'utf8')).toBe(`${buildkit.Id}\n`);
+      const [id, digest = '', imageId, ...rest] = readFileSync(builder.recordFile, 'utf8')
+        .trim()
+        .split('\n');
+      expect(id).toBe(buildkit.Id);
+      expect(buildkit.Config.Image).toBe(pinnedImage(digest));
+      expect(imageId).toBe(buildkit.Image);
+      expect(rest).toEqual([]);
 
       const failed = await service.wait(api.id, signal);
       expect(failed.error?.code).toBe('build_failed');

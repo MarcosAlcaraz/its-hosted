@@ -7,6 +7,7 @@ import {
   generateInstanceId,
   networkName,
   ownLabels,
+  serviceAlias,
   type ContainerDefinition,
   type EngineErrorCode,
 } from '../../src/engine/index.js';
@@ -70,12 +71,28 @@ describe('ContainerPolicy defaults', () => {
     expect(host).not.toHaveProperty('Devices');
   });
 
-  it('joins only its release network, reachable by service name', () => {
+  it('joins only its release network, reachable by service name and by its alias', () => {
     const network = networkName(instanceId, 'shop', 'r1');
     expect(host.NetworkMode).toBe(network);
     expect(definition.NetworkingConfig.EndpointsConfig).toEqual({
-      [network]: { Aliases: ['web'] },
+      [network]: { Aliases: ['web', serviceAlias(instanceId, 'shop', 'r1', 'web')] },
     });
+  });
+
+  it('gives each service an alias that fits in one DNS label, also with the longest names', () => {
+    const long = (letter: string) => letter.repeat(40);
+    const alias = serviceAlias(instanceId, long('a'), long('b'), long('c'));
+
+    expect(alias).toMatch(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/);
+    expect(alias).toHaveLength(60);
+    expect(serviceAlias(instanceId, long('a'), long('b'), long('c'))).toBe(alias);
+    // Scopes that a plain join would mix up get different aliases.
+    expect(serviceAlias(instanceId, 'shop-api', 'r1', 'web')).not.toBe(
+      serviceAlias(instanceId, 'shop', 'api-r1', 'web'),
+    );
+    expect(serviceAlias(generateInstanceId(), 'shop', 'r1', 'web')).not.toBe(
+      serviceAlias(instanceId, 'shop', 'r1', 'web'),
+    );
   });
 
   it('carries the ownership labels and a name scoped to the installation', () => {
@@ -204,7 +221,7 @@ describe('ContainerPolicy network binding', () => {
     const bound = policy.bindNetwork(policy.build(base), id);
     expect(bound.HostConfig.NetworkMode).toBe(id);
     expect(bound.NetworkingConfig.EndpointsConfig).toEqual({
-      [id]: { Aliases: ['web'], NetworkID: id },
+      [id]: { Aliases: ['web', serviceAlias(instanceId, 'shop', 'r1', 'web')], NetworkID: id },
     });
     expect(bound.Labels[LABELS.network]).toBe(id);
   });
@@ -225,7 +242,10 @@ describe('ContainerPolicy network binding', () => {
   it('refuses a bound endpoint that does not pin the network id', () => {
     for (const pinned of [{}, { NetworkID: '' }, { NetworkID: 'b'.repeat(64) }]) {
       const bound = policy.bindNetwork(policy.build(base), id);
-      bound.NetworkingConfig.EndpointsConfig[id] = { Aliases: ['web'], ...pinned };
+      bound.NetworkingConfig.EndpointsConfig[id] = {
+        Aliases: ['web', serviceAlias(instanceId, 'shop', 'r1', 'web')],
+        ...pinned,
+      };
       expect(codeOf(() => assertSafeDefinition(bound, instanceId))).toBe('unsafe_definition');
     }
   });
@@ -244,6 +264,17 @@ describe('assertSafeDefinition', () => {
     ['privileged mode', (d) => (hostConfig(d)['Privileged'] = true)],
     ['host network', (d) => (hostConfig(d)['NetworkMode'] = 'host')],
     ['another network', (d) => (hostConfig(d)['NetworkMode'] = 'bridge')],
+    [
+      "another service's alias",
+      (d) => {
+        const endpoint = Object.values(d.NetworkingConfig.EndpointsConfig)[0];
+        if (endpoint) endpoint.Aliases = ['web', serviceAlias(instanceId, 'shop', 'r1', 'api')];
+      },
+    ],
+    [
+      'an extra network alias',
+      (d) => Object.values(d.NetworkingConfig.EndpointsConfig)[0]?.Aliases.push('api'),
+    ],
     [
       'an extra network endpoint',
       (d) => (d.NetworkingConfig.EndpointsConfig['bridge'] = { Aliases: [] }),

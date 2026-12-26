@@ -1,9 +1,10 @@
 export { PRODUCT_NAME } from '@its-hosted/contracts';
 export { buildApp, type AppOptions, type RouteModule, type ServerContext } from './app.js';
 export { runCli, type CliIo } from './cli.js';
-export { systemClock, type Clock } from './clock.js';
+export { systemClock, systemTimer, type Clock, type Timer } from './clock.js';
 export { ConfigError, loadConfig, type Config } from './config.js';
 export { ApiError, errorBody } from './errors.js';
+export * from './gateway/index.js';
 export { ServerLockedError } from './lock.js';
 export { OperationRunner } from './operations.js';
 export { prepareServer, startServer, type PreparedServer, type StartResult } from './start.js';

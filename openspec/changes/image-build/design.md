@@ -15,7 +15,7 @@ Developers should not need Docker or a registry, and a build must not starve a m
 - Builds call `docker buildx build` with an argument array, never a shell, on a dedicated BuildKit container with memory and CPU limits that the server creates and records (see Implementation notes).
 - Defaults: concurrency 1, 2 CPUs, 2 GiB, 15 minutes. All configurable.
 - The Dockerfile must be inside the uploaded source. Entitlements such as `security.insecure` and `network.host` are never granted.
-- Images are named `its-hosted/<app>-<service>:<release>` and labelled with the instance id.
+- Images are named after their app, service, release and build (see Implementation notes) and labelled with the instance id.
 - The build cache has a size limit (default 10 GiB), and builds are refused when free disk is under 5 GiB.
 
 ## Risks / Trade-offs
@@ -23,7 +23,7 @@ Developers should not need Docker or a registry, and a build must not starve a m
 - Builds have internet access because they install packages. A malicious dependency can read the project source.
 
 ## Implementation notes
-- The queue lives in the `builds` table (migration 3), in request order. `enqueue` and `cancel` are synchronous so a
+- The queue lives in the `builds` table (migration 5), in request order. `enqueue` and `cancel` are synchronous so a
   caller runs them inside `reply.audited`; starting or aborting a build happens only after that commit, and a running
   build is cancelled through a stored `cancel_requested` flag that is read after the commit. Status changes of a running
   build are internal bookkeeping without an audit record. At start, the builder first waits until every command the
@@ -58,9 +58,11 @@ Developers should not need Docker or a registry, and a build must not starve a m
   immutable handle for a folder; uploads never create links there. The source is marked as used when the build is queued and when it starts,
   and the source sweep never removes a source that a queued or running build needs, however long it waited, including
   while the server was down.
-- The image tag is `its-hosted-<instance>/<app>_<service>:<release>`, not `its-hosted/<app>-<service>`: `_` cannot appear
+- The image tag is `its-hosted-<instance>/<app>_<service>:<release>-<random part of the build id>`, not `its-hosted/<app>-<service>`: `_` cannot appear
   in names, so app `a-b` with service `c` and app `a` with service `b-c` never share a tag, and two installations on one
-  engine never share one either. App and service names must end with a letter or digit to form a valid tag.
+  engine never share one either. Loading an image moves its tag, also away from an image of someone else, and Docker has
+  no way to load only when the tag is free. The 128 random bits make the tag new for every build, so no image has it
+  before, whatever its labels. The deploy pipeline reads the tag from the build and never derives it. App and service names must end with a letter or digit to form a valid tag.
 - `docker buildx` runs with an argument array, with only `PATH`, `HOME`, `TMPDIR` and the `DOCKER_*` variables of the
   server's environment, and the server's own `BUILDX_CONFIG`. A timeout or abort sends `SIGTERM` to its process group and `SIGKILL` after 10
   seconds. `--allow` is never passed and BuildKit runs without `--allow-insecure-entitlement`, so it refuses
@@ -130,12 +132,12 @@ Developers should not need Docker or a registry, and a build must not starve a m
   that could start a token are held back until the next chunk), and again after removing control characters. The live
   log, the stored log and the failure summary all come from that text. Logs are stored in
   `build_logs` and removed with their builds by `removeRelease`. A failure summary holds the service, the step BuildKit
-  reports as failed and the last 80 lines, marked `untrusted`.
+  reports as failed (found in the whole output as it comes, in bounded memory, so also when the log leaves its header out) and the last 80 lines, marked `untrusted`.
 - `GET /v1/builds/:id` and `GET /v1/builds/:id/log` need the `read` scope.
 - Settings: `ITS_HOSTED_BUILD_CONCURRENCY`, `ITS_HOSTED_BUILD_CPUS`, `ITS_HOSTED_BUILD_MEMORY_MIB`,
   `ITS_HOSTED_BUILD_TIMEOUT_SECONDS`, `ITS_HOSTED_BUILD_CACHE_MAX_MIB`, `ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB`.
   `ITS_HOSTED_BUILD_TIMEOUT_SECONDS` is at most 2147483: Node runs a timer of more than 2^31 - 1 ms after about 1 ms, so
   a longer limit is refused when the configuration is read.
-- The instance id is created at the first start and kept in the `settings` table.
+- The builder uses the installation's stored instance id, the one in the labels of its networks and containers.
 - There is no server image in the repository yet. The image that ships the Docker CLI with buildx comes with the
   installer.

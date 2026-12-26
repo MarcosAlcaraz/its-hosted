@@ -72,13 +72,42 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 3,
-    name: 'builds',
+    name: 'gateway routing',
     sql: `
-      CREATE TABLE settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
+      -- A private port belongs to its app until the app is deleted.
+      CREATE TABLE app_ports (
+        app TEXT PRIMARY KEY,
+        port INTEGER NOT NULL UNIQUE CHECK (port BETWEEN 1 AND 65535),
+        assigned_at TEXT NOT NULL
       ) STRICT;
 
+      -- The routes the gateway serves now. A stopped app keeps its port and has none.
+      CREATE TABLE gateway_routes (
+        app TEXT NOT NULL REFERENCES app_ports (app) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        upstream_release TEXT NOT NULL,
+        upstream_service TEXT NOT NULL,
+        upstream_port INTEGER NOT NULL CHECK (upstream_port BETWEEN 1 AND 65535),
+        upstream_network TEXT NOT NULL,
+        PRIMARY KEY (app, path)
+      ) STRICT;
+    `,
+  },
+  {
+    version: 4,
+    name: 'installation',
+    sql: `
+      -- One row: the id in the labels of every Docker object of this installation. Set at the first start, never changed.
+      CREATE TABLE installation (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        instance_id TEXT NOT NULL
+      ) STRICT;
+    `,
+  },
+  {
+    version: 5,
+    name: 'builds',
+    sql: `
       CREATE TABLE builds (
         id TEXT PRIMARY KEY,
         seq INTEGER NOT NULL UNIQUE,

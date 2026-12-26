@@ -14,6 +14,8 @@ describe('loadConfig', () => {
       api: { host: '127.0.0.1', port: 8470 },
       dataDir: '/var/lib/its-hosted',
       logLevel: 'info',
+      privatePorts: { first: 20000, last: 20099 },
+      gateway: null,
       sources: { maxUploadBytes: 524_288_000, maxExtractedBytes: 2_147_483_648, maxFiles: 50_000 },
       builds: {
         concurrency: 1,
@@ -41,6 +43,8 @@ describe('loadConfig', () => {
       api: { host: '::1', port: 9000 },
       dataDir: '/srv/data',
       logLevel: 'warn',
+      privatePorts: { first: 20000, last: 20099 },
+      gateway: null,
       sources: { ...DEFAULT_SOURCE_LIMITS, maxFiles: 100 },
       builds: { ...DEFAULT_BUILD_SETTINGS, cpus: 1.5, concurrency: 2 },
     });
@@ -65,6 +69,101 @@ describe('loadConfig', () => {
         variable: 'ITS_HOSTED_BUILD_TIMEOUT_SECONDS',
         message: 'expected a positive integer of at most 2147483',
       },
+    ]);
+  });
+
+  it('uses the gateway when its admin socket is set', () => {
+    const config = loadConfig({
+      ITS_HOSTED_PRIVATE_PORTS: '21000-21009',
+      ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock',
+      ITS_HOSTED_GATEWAY_EDGE_ADDRESS: '10.1.0.2',
+      ITS_HOSTED_EDGE_SUBNET: '10.1.0.0/24',
+    });
+
+    expect(config.privatePorts).toEqual({ first: 21000, last: 21009 });
+    expect(config.gateway).toEqual({
+      adminSocket: '/run/its-hosted-gateway/admin.sock',
+      edgeAddress: '10.1.0.2',
+      controlAddress: '10.237.11.2',
+      probePort: 8480,
+      privateBind: '127.0.0.1',
+      edgeSubnet: '10.1.0.0/24',
+    });
+  });
+
+  it('refuses a private port range or admin socket it cannot use, without repeating them', () => {
+    let caught: unknown;
+    try {
+      loadConfig({
+        ITS_HOSTED_PRIVATE_PORTS: '80-90',
+        ITS_HOSTED_GATEWAY_SOCKET: '/run/admin.sock|0777',
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ConfigError);
+    const message = (caught as ConfigError).message;
+    expect(message).toContain('ITS_HOSTED_PRIVATE_PORTS');
+    expect(message).toContain('ITS_HOSTED_GATEWAY_SOCKET');
+    expect(message).not.toContain('80-90');
+    expect(message).not.toContain('|0777');
+  });
+});
+
+describe('loadConfig gateway addresses', () => {
+  function issues(env: Record<string, string>): string[] {
+    try {
+      loadConfig({ ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock', ...env });
+    } catch (error) {
+      if (error instanceof ConfigError) return error.issues.map((issue) => issue.variable);
+      throw error;
+    }
+    return [];
+  }
+
+  it.each(['0.0.0.0', '::'])('refuses the unspecified address %s for every listener', (value) => {
+    expect(
+      issues({
+        ITS_HOSTED_GATEWAY_EDGE_ADDRESS: value,
+        ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: value,
+        ITS_HOSTED_PRIVATE_BIND: value,
+      }),
+    ).toEqual([
+      'ITS_HOSTED_GATEWAY_EDGE_ADDRESS',
+      'ITS_HOSTED_GATEWAY_CONTROL_ADDRESS',
+      'ITS_HOSTED_PRIVATE_BIND',
+    ]);
+  });
+
+  it.each(['127.0.0.1', '192.168.1.20', '100.64.0.7', '::1'])(
+    'accepts the private bind %s, where the gateway can serve clients',
+    (value) => {
+      expect(issues({ ITS_HOSTED_PRIVATE_BIND: value })).toEqual([]);
+    },
+  );
+
+  it.each(['fd00::20', '2001:db8::20', 'fe80::1', '::ffff:192.168.1.20'])(
+    'refuses the IPv6 private bind %s, where Docker would hide every client behind the edge address',
+    (value) => {
+      let message = '';
+      try {
+        loadConfig({
+          ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock',
+          ITS_HOSTED_PRIVATE_BIND: value,
+        });
+      } catch (error) {
+        if (error instanceof ConfigError) message = error.message;
+      }
+
+      expect(message).toContain('ITS_HOSTED_PRIVATE_BIND: expected an IPv4 address or ::1');
+      expect(message).not.toContain(value);
+    },
+  );
+
+  it('refuses an edge address outside the edge subnet', () => {
+    expect(issues({ ITS_HOSTED_EDGE_SUBNET: '10.9.0.0/24' })).toEqual([
+      'ITS_HOSTED_GATEWAY_EDGE_ADDRESS',
     ]);
   });
 });
