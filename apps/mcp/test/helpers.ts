@@ -7,11 +7,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -20,6 +22,7 @@ import { ListRootsRequestSchema, type CallToolResult } from '@modelcontextprotoc
 import { onTestFinished } from 'vitest';
 import { startApps, type AppsServer } from '../../server/test/apps/harness.js';
 import { fakeTimer, type FakeTimer } from '../../server/test/helpers.js';
+import { runCli } from '../src/cli.js';
 import { ServerConnection } from '../src/connection.js';
 import { ItsHostedMcp, POLL_MS } from '../src/server.js';
 
@@ -123,6 +126,45 @@ export async function listeningServer(): Promise<AppsServer & { port: number; to
     port: (server.app.server.address() as AddressInfo).port,
     token: server.bearer('deploy').replace('Bearer ', ''),
   };
+}
+
+export interface RunningCommand {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  stderr: PassThrough;
+  /** Resolves with the exit code. */
+  ended: Promise<number>;
+}
+
+/**
+ * Starts the `its-hosted` command. It is stopped after the current test, also when that one failed half way: a server
+ * waits for the connections of the command before it closes.
+ */
+export function startCommand(
+  argv: readonly string[],
+  { config, ssh, signal }: { config?: string; ssh?: FakeSsh; signal?: AbortSignal } = {},
+): RunningCommand {
+  const base = tempDir();
+  if (config !== undefined) symlinkSync(config, join(base, 'its-hosted'));
+  const [stdin, stdout, stderr] = [new PassThrough(), new PassThrough(), new PassThrough()];
+  const finished = new AbortController();
+  const ended = runCli(argv, {
+    env: { ...process.env, XDG_CONFIG_HOME: base },
+    cwd: base,
+    homes: [base],
+    version: '1.2.3',
+    stdin,
+    stdout,
+    stderr,
+    signal: signal === undefined ? finished.signal : AbortSignal.any([signal, finished.signal]),
+    timer: testTimer(),
+    sshCommand: ssh?.command ?? NO_SSH,
+  });
+  onTestFinished(async () => {
+    finished.abort();
+    await ended.catch(() => {});
+  });
+  return { stdin, stdout, stderr, ended };
 }
 
 export interface ToolAnswer {

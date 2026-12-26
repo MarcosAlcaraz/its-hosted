@@ -1,42 +1,18 @@
-import { chmodSync, readFileSync, symlinkSync } from 'node:fs';
+import { chmodSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import type { PassThrough } from 'node:stream';
 import { parseManifest } from '@its-hosted/contracts';
 import { describe, expect, it } from 'vitest';
-import { runCli } from '../src/cli.js';
 import { EXAMPLE_MANIFEST } from '../src/project.js';
 import { CLIENTS, setupSnippet } from '../src/setup.js';
-import {
-  configFolder,
-  fakeSsh,
-  listeningServer,
-  NO_SSH,
-  tempDir,
-  testTimer,
-  TOKEN,
-  type FakeSsh,
-} from './helpers.js';
+import { configFolder, fakeSsh, listeningServer, startCommand, TOKEN } from './helpers.js';
 
 /** Runs the command until it ends. */
 async function run(
-  argv: readonly string[],
-  { config, ssh, signal }: { config?: string; ssh?: FakeSsh; signal?: AbortSignal } = {},
+  ...command: Parameters<typeof startCommand>
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const base = tempDir();
-  if (config !== undefined) symlinkSync(config, join(base, 'its-hosted'));
-  const [stdin, stdout, stderr] = [new PassThrough(), new PassThrough(), new PassThrough()];
-  const code = await runCli(argv, {
-    env: { ...process.env, XDG_CONFIG_HOME: base },
-    cwd: base,
-    homes: [base],
-    version: '1.2.3',
-    stdin,
-    stdout,
-    stderr,
-    signal: signal ?? new AbortController().signal,
-    timer: testTimer(),
-    sshCommand: ssh?.command ?? NO_SSH,
-  });
+  const { stdout, stderr, ended } = startCommand(...command);
+  const code = await ended;
   const text = (stream: PassThrough): string => String(stream.read() ?? '');
   return { code, stdout: text(stdout), stderr: text(stderr) };
 }
