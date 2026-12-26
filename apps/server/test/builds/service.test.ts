@@ -1,5 +1,15 @@
-import { realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { BuildError } from '../../src/builds/builder.js';
@@ -22,12 +32,14 @@ interface Shared {
   store: Store;
   dir: string;
   source: ReturnType<typeof addSource>;
+  copies?: string;
 }
 
 /** A service on a fresh store, or on the store and sources of an earlier one (a restart). */
 function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
   const store = shared?.store ?? Store.open(':memory:');
   const dir = shared?.dir ?? tempDir();
+  const copies = shared?.copies ?? tempDir();
   const clock = fakeClock();
   const builder = new FakeBuilder();
   let freeBytes = 50 * GIB;
@@ -43,6 +55,7 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
     builder,
     instanceId: INSTANCE_ID,
     sourcesDir: dir,
+    copiesDir: copies,
     settings: { concurrency: 1, minFreeDiskBytes: 5 * GIB, ...settings },
     onUnexpectedError: (error) => errors.push(error),
   });
@@ -58,7 +71,7 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
   const setFreeDisk = (bytes: number) => {
     freeBytes = bytes;
   };
-  return { dir, store, clock, builder, service, source, enqueue, setFreeDisk, errors };
+  return { dir, copies, store, clock, builder, service, source, enqueue, setFreeDisk, errors };
 }
 
 function signal(): AbortSignal {
@@ -83,7 +96,7 @@ function tagOf(service: string, release: string): RegExp {
 
 describe('BuildService queue', () => {
   it('keeps the second build queued until the first finishes, with concurrency 1', async () => {
-    const { service, builder, enqueue, source, errors } = setup();
+    const { service, builder, enqueue, errors } = setup();
     service.start();
     const web = enqueue('web');
     const api = enqueue('api');
@@ -93,8 +106,8 @@ describe('BuildService queue', () => {
     expect(service.get(web.id)?.status).toBe('running');
     expect(service.get(api.id)?.status).toBe('queued');
     expect(first.job).toEqual({
-      context: join(source.path, 'web'),
-      dockerfile: join(source.path, 'web', 'Dockerfile'),
+      context: expect.any(String) as string,
+      dockerfile: join(first.job.context, 'Dockerfile'),
       image: expect.stringMatching(tagOf('web', 'r1')) as string,
       labels: {
         [LABELS.instance]: INSTANCE_ID,
@@ -407,7 +420,61 @@ describe('BuildService queue', () => {
     expect((await service.readManifest(source.id)).name).toBe('shop');
     service.start();
     enqueue('web');
-    expect((await builder.next()).job.context).toBe(join(realpathSync(moved), source.id, 'web'));
+    const { job } = await builder.next();
+    expect(readFileSync(job.dockerfile, 'utf8')).toBe(
+      readFileSync(join(moved, source.id, 'web', 'Dockerfile'), 'utf8'),
+    );
+  });
+
+  it('builds from a private copy of what it checked, whatever is put in its place later', async () => {
+    const { service, builder, enqueue, source, copies } = setup();
+    const web = join(source.path, 'web');
+    mkdirSync(join(web, 'src'));
+    writeFileSync(join(web, 'src', 'run.sh'), 'checked', { mode: 0o755 });
+    const elsewhere = tempDir();
+    writeFileSync(join(elsewhere, 'Dockerfile'), 'FROM elsewhere\n');
+    // After the check and before the build, the context becomes a link to another folder.
+    builder.onPrepare = () => {
+      renameSync(web, join(source.path, 'moved'));
+      symlinkSync(elsewhere, web, 'dir');
+    };
+    service.start();
+    const build = enqueue('web');
+    const { job, succeed } = await builder.next();
+
+    expect(dirname(job.context)).toBe(copies);
+    expect(statSync(job.context).mode & 0o777).toBe(0o700);
+    expect(readFileSync(job.dockerfile, 'utf8')).not.toContain('elsewhere');
+    const script = join(job.context, 'src', 'run.sh');
+    expect(readFileSync(script, 'utf8')).toBe('checked');
+    expect(statSync(script).mode & 0o777).toBe(0o755);
+
+    succeed();
+    await service.wait(build.id, signal());
+    expect(readdirSync(copies)).toEqual([]);
+  });
+
+  it('refuses a source where a link was put after the check, and removes the copy', async () => {
+    const { service, builder, enqueue, source, copies } = setup();
+    builder.onPrepare = () => symlinkSync('/etc', join(source.path, 'web', 'src'), 'dir');
+    service.start();
+    const build = enqueue('web');
+    expect(await service.wait(build.id, signal())).toMatchObject({
+      status: 'failed',
+      error: { code: 'invalid_manifest' },
+    });
+    expect(builder.started).toHaveLength(0);
+    expect(readdirSync(copies)).toEqual([]);
+  });
+
+  it('removes at the start only the copies its previous process left', async () => {
+    const { service, copies } = setup();
+    const left = join(copies, `its-hosted-${INSTANCE_ID}-context-abc123`);
+    const other = join(copies, 'its-hosted-fedcba9876543210-context-abc123');
+    for (const dir of [left, other]) mkdirSync(dir);
+    await service.start();
+    expect(existsSync(left)).toBe(false);
+    expect(existsSync(other)).toBe(true);
   });
 
   it('refuses to build on low disk after trying to prune the cache', async () => {

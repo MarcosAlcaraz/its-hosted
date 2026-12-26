@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
-import { isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { mkdtemp, readdir, realpath, rm, type FileHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
 import {
   ManifestError,
   MANIFEST_FILE,
@@ -20,6 +20,7 @@ import type { BuildEnd, BuildRecord, StoredLog } from '../store/builds.js';
 import type { Store } from '../store/store.js';
 import type { SystemInfo } from '../system.js';
 import { BuildError, type Builder, type BuildJob } from './builder.js';
+import { copyFolder, NotPlainError, openFolder, openUnder } from './source-files.js';
 import { BoundedLog, MAX_LOG_BYTES, summarizeFailure } from './log.js';
 
 const MIB = 1024 * 1024;
@@ -71,6 +72,11 @@ export interface BuildServiceOptions {
    * id, which must be a folder itself, not a link.
    */
   sourcesDir: string;
+  /**
+   * Where the private copy of what each build reads is made, outside the folder of the sources.
+   * Defaults to the temporary folder of the system.
+   */
+  copiesDir?: string;
   settings: BuildSettings;
   onUnexpectedError?: BuildErrorHandler;
 }
@@ -142,11 +148,6 @@ export function toBuild(record: BuildRecord): Build {
   return build;
 }
 
-function inside(root: string, path: string): boolean {
-  const rest = relative(root, path);
-  return rest === '' || (!rest.startsWith('..') && !isAbsolute(rest));
-}
-
 /** The build context and Dockerfile, as paths inside the project, or undefined if they leave it. */
 function confinedPaths(path: string, dockerfile: string): { context: string; file: string } | null {
   if (!RelativePathSchema.safeParse(path).success) return null;
@@ -175,6 +176,7 @@ export class BuildService {
   readonly #builder: Builder;
   readonly #instanceId: string;
   readonly #sourcesDir: string;
+  readonly #copiesDir: string;
   readonly #settings: Required<BuildSettings>;
   readonly #onUnexpectedError: BuildErrorHandler;
   readonly #running = new Map<string, RunningBuild>();
@@ -197,6 +199,7 @@ export class BuildService {
     this.#builder = options.builder;
     this.#instanceId = options.instanceId;
     this.#sourcesDir = options.sourcesDir;
+    this.#copiesDir = options.copiesDir ?? tmpdir();
     this.#settings = { maxLogBytes: MAX_LOG_BYTES, ...options.settings };
     this.#onUnexpectedError = options.onUnexpectedError ?? (() => {});
   }
@@ -214,6 +217,7 @@ export class BuildService {
     if (this.#stopping.signal.aborted) return;
     try {
       await this.#builder.recover(this.#stopping.signal);
+      await this.#removeCopies();
     } catch (error) {
       if (this.#stopping.signal.aborted) return;
       throw error;
@@ -247,14 +251,13 @@ export class BuildService {
     if (!SourceIdSchema.safeParse(sourceId).success || !this.#store.sources.get(sourceId)) {
       throw new BuildError('not_found', 'There is no source with this id.');
     }
-    const path = join(await this.#sourceRoot(sourceId), MANIFEST_FILE);
+    const root = await this.#openSource(sourceId);
     let text: string;
     try {
       // Opened without following a link, and checked on what was opened.
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const file = await openUnder(root, MANIFEST_FILE, 'file');
       try {
         const stats = await file.stat();
-        if (!stats.isFile()) throw new Error('not a file');
         if (stats.size > MAX_MANIFEST_BYTES) {
           throw new BuildError('invalid_manifest', `${MANIFEST_FILE} is larger than 256 KiB.`);
         }
@@ -270,6 +273,8 @@ export class BuildService {
     } catch (error) {
       if (error instanceof BuildError) throw error;
       throw new BuildError('invalid_manifest', `The source has no ${MANIFEST_FILE} file.`);
+    } finally {
+      await root.close();
     }
     try {
       return parseManifest(text);
@@ -499,8 +504,11 @@ export class BuildService {
     const limited = deadline.signal;
     let outcome: Outcome;
     let built = false;
+    let context: FileHandle | undefined;
+    let copy: string | undefined;
     try {
-      const job = await this.#job(record);
+      const source = await this.#openContext(record);
+      context = source.context;
       // Disk first: preparing may create the builder and pull its image. The prune it may need
       // never creates anything.
       await this.#checkDisk(limited);
@@ -508,7 +516,19 @@ export class BuildService {
       // Again right before the build: the image and state volume the preparation may have added
       // can take what was left above the minimum.
       await this.#checkDisk(limited);
+      copy = await mkdtemp(join(this.#copiesDir, this.#copyPrefix));
+      await this.#copy(record, context, copy, limited);
       built = true;
+      const job: BuildJob = {
+        context: copy,
+        dockerfile: join(copy, source.dockerfile),
+        image: record.image,
+        labels: ownLabels(this.#instanceId, {
+          app: record.app,
+          release: record.release,
+          service: record.service,
+        }),
+      };
       const { imageId } = await this.#builder.build(job, { signal: limited, onOutput });
       // A build whose deadline passed while its result was collected did not succeed.
       limited.throwIfAborted();
@@ -516,6 +536,9 @@ export class BuildService {
     } catch (error) {
       outcome = this.#failure(error, signal);
       built &&= outcome.errorCode === 'build_failed' || outcome.errorCode === 'build_timeout';
+    } finally {
+      await context?.close();
+      if (copy !== undefined) await this.#removeCopy(copy);
     }
     // Each build adds to the cache: bring it back under its limit, within what is left of the
     // deadline. A prune the deadline stops does not change how the build ended.
@@ -596,66 +619,114 @@ export class BuildService {
     });
   }
 
-  /** Paths of the build, checked on disk: a folder and a file of the source, reached without links. */
-  async #job(record: BuildRecord): Promise<BuildJob> {
+  /**
+   * Opens the build context of a source and checks its Dockerfile, neither reached through a link.
+   * The open folder is the one that was checked, whatever is put in its place later.
+   */
+  async #openContext(record: BuildRecord): Promise<{ context: FileHandle; dockerfile: string }> {
     const used = this.#store.transaction(() =>
       this.#store.sources.markUsed(record.sourceId, this.#now()),
     );
     if (!used) throw new BuildError('not_found', 'The source of this build was removed.');
-    const paths = confinedPaths(record.context, record.dockerfile);
-    const outside = new BuildError(
-      'invalid_manifest',
-      `The Dockerfile and the build context of service ${record.service} must be inside the source.`,
-    );
-    if (paths === null) throw outside;
-    const root = await this.#sourceRoot(record.sourceId);
-    const context = resolve(root, paths.context);
-    const dockerfile = resolve(root, paths.file);
-    if (!inside(root, context) || !inside(root, dockerfile)) throw outside;
-    if (!(await isPlain(context, 'folder'))) {
+    if (confinedPaths(record.context, record.dockerfile) === null) {
       throw new BuildError(
         'invalid_manifest',
-        `The build context of service ${record.service} is not a folder of the source.`,
+        `The Dockerfile and the build context of service ${record.service} must be inside the source.`,
       );
     }
-    if (!(await isPlain(dockerfile, 'file'))) {
-      throw new BuildError(
-        'invalid_manifest',
-        `The Dockerfile of service ${record.service} is not a file of the source.`,
-      );
-    }
-    return {
-      context,
-      dockerfile,
-      image: record.image,
-      labels: ownLabels(this.#instanceId, {
-        app: record.app,
-        release: record.release,
-        service: record.service,
-      }),
+    const refuse = (what: string) => (error: unknown) => {
+      if (!(error instanceof NotPlainError)) throw error;
+      throw new BuildError('invalid_manifest', what);
     };
+    const root = await this.#openSource(record.sourceId);
+    let context: FileHandle;
+    try {
+      context = await openUnder(root, record.context, 'folder').catch(
+        refuse(`The build context of service ${record.service} is not a folder of the source.`),
+      );
+    } finally {
+      await root.close();
+    }
+    try {
+      const file = await openUnder(context, record.dockerfile, 'file').catch(
+        refuse(`The Dockerfile of service ${record.service} is not a file of the source.`),
+      );
+      await file.close();
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+    return { context, dockerfile: posix.normalize(record.dockerfile) };
   }
 
   /**
-   * The folder of a source, checked on disk: the subfolder named by its id of the sources folder,
-   * itself a folder and not a link, so nothing it leads to is outside the sources folder. The
-   * returned path has no link in it, and the paths of the build are checked against it.
+   * Copies the build context to a folder only the server's user can enter. Docker reads the copy
+   * by its path, so changing the uploaded source after it was checked changes nothing it reads.
    */
-  async #sourceRoot(sourceId: string): Promise<string> {
+  async #copy(
+    record: BuildRecord,
+    context: FileHandle,
+    copy: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      await copyFolder(context, copy, signal);
+    } catch (error) {
+      if (error instanceof NotPlainError) {
+        throw new BuildError(
+          'invalid_manifest',
+          `The build context of service ${record.service} has something that is not a regular file or folder.`,
+        );
+      }
+      if ((error as NodeJS.ErrnoException).code === 'ENOSPC') {
+        throw new BuildError('low_disk', 'There is no room for the temporary copy of the source.');
+      }
+      throw error;
+    }
+  }
+
+  get #copyPrefix(): string {
+    return `its-hosted-${this.#instanceId}-context-`;
+  }
+
+  /** Removes the copies a previous process left. Called once nothing it started runs any more. */
+  async #removeCopies(): Promise<void> {
+    for (const entry of await readdir(this.#copiesDir)) {
+      if (entry.startsWith(this.#copyPrefix)) await this.#removeCopy(join(this.#copiesDir, entry));
+    }
+  }
+
+  /** A copy that cannot be removed does not change how its build ended. The next start tries again. */
+  async #removeCopy(copy: string): Promise<void> {
+    try {
+      await rm(copy, { recursive: true, force: true });
+    } catch (error) {
+      this.#onUnexpectedError(error);
+    }
+  }
+
+  /**
+   * Opens the folder of a source: the subfolder named by its id of the sources folder, itself a
+   * folder and not a link, so nothing under it is outside the sources folder.
+   */
+  async #openSource(sourceId: string): Promise<FileHandle> {
     const missing = new BuildError(
       'not_found',
       'The source of this build is not a folder of the uploads.',
     );
     if (!SourceIdSchema.safeParse(sourceId).success) throw missing;
-    let base: string;
+    let base: FileHandle | undefined;
     try {
-      base = await realpath(this.#sourcesDir);
-    } catch {
-      throw missing;
+      // Only the folder the admin configured may be a link.
+      base = await openFolder(await realpath(this.#sourcesDir));
+      return await openUnder(base, sourceId, 'folder');
+    } catch (error) {
+      if (error instanceof NotPlainError) throw missing;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missing;
+      throw error;
+    } finally {
+      await base?.close();
     }
-    const root = join(base, sourceId);
-    if (!inside(base, root) || root === base || !(await isPlain(root, 'folder'))) throw missing;
-    return root;
   }
 
   /** Refuses to build on a nearly full disk, after trying to make room in the build cache. */
@@ -685,16 +756,5 @@ export class BuildService {
 
   #now(): string {
     return this.#clock.now().toISOString();
-  }
-}
-
-/** True when `path` is a folder or a regular file and no part of it is a link. */
-async function isPlain(path: string, kind: 'folder' | 'file'): Promise<boolean> {
-  try {
-    const stats = await lstat(path);
-    if (kind === 'folder' ? !stats.isDirectory() : !stats.isFile()) return false;
-    return (await realpath(path)) === path;
-  } catch {
-    return false;
   }
 }
