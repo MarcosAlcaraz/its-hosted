@@ -15,8 +15,10 @@ checks:
 limits:
   fixAttempts: 3
   minutesPerChange: 90
-  costUsdPerChange: 15
-  costUsdPerRun: 60
+  # Effectively unlimited: the maintainer runs on subscriptions. Time and fix attempts still apply.
+  # Using an API key? Lower these first.
+  costUsdPerChange: 1000
+  costUsdPerRun: 1000
 run:
   concurrency: 2
   dependencies: wait
