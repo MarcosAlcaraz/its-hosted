@@ -1,5 +1,5 @@
 {
-  "source": "44d75f1db79482a4dc4bdcb150d85f2f31120cf23391fa098fdf6bac6bf881f0",
+  "source": "74f09c3890e8f6983d6c3f0d0842358d16935680b41eb0b602966e8e43eca4ad",
   "config": {
     "name": "its-hosted",
     "networks": {
@@ -794,6 +794,7 @@
           "ITS_HOSTED_PRIVATE_PORTS": "20000-20099"
         },
         "image": "its-hosted/server:dev",
+        "init": true,
         "networks": {
           "api": {},
           "control": {}

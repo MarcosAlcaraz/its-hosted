@@ -1,0 +1,10 @@
+# What the server image needs is its source, and nothing else of this folder.
+.git
+.ferrum
+.claude
+**/node_modules
+**/dist
+**/coverage
+**/.env
+**/.env.*
+**/*.log

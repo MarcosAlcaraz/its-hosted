@@ -87,7 +87,7 @@ Si la clave tiene contraseña, cárgala en `ssh-agent`: el cliente nunca la pide
 En el servidor:
 
 ```sh
-node apps/server/dist/bin/admin.js token create --name laptop --scope deploy
+docker compose -f deploy/compose.yaml exec server its-hosted-admin token create --name laptop --scope deploy
 ```
 
 En tu equipo, guárdalo en un archivo que solo tú puedas leer, con el nombre del perfil (aquí `home`):

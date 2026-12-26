@@ -2,10 +2,12 @@
 
 [English](README.md)
 
-`compose.yaml` ejecuta el servidor de It's Hosted y su pasarela Caddy. Hasta que exista el instalador (hito 2),
-construye tú la imagen del servidor y define `ITS_HOSTED_SERVER_IMAGE`.
+`compose.yaml` ejecuta el servidor de It's Hosted y su pasarela Caddy. Necesitas Linux con Docker Engine
+28 o posterior y su complemento Compose. Hasta que exista el instalador (hito 2), construye la imagen del servidor desde
+un clon de este repositorio:
 
 ```sh
+docker build -f deploy/Dockerfile -t its-hosted/server:dev .
 docker compose -f deploy/compose.yaml up -d
 ```
 
@@ -56,11 +58,11 @@ Cambia las subredes solo si chocan con una red que ya usas.
 
 ## Eliminar una app
 
-Los clientes no pueden eliminar apps. Usa la CLI de administración junto al servidor en marcha
-(`node apps/server/dist/bin/admin.js` hasta que exista el instalador) y repite el nombre de la app:
+Los clientes no pueden eliminar apps. Usa la CLI de administración dentro del servidor en marcha y repite el
+nombre de la app:
 
 ```sh
-node apps/server/dist/bin/admin.js app delete blog --confirm blog
+docker compose -f deploy/compose.yaml exec server its-hosted-admin app delete blog --confirm blog
 ```
 
 Esto elimina sus contenedores, redes, imágenes, versiones y dirección privada. No se puede deshacer. El registro de
