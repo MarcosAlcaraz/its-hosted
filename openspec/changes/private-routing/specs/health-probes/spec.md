@@ -11,6 +11,18 @@ A release SHALL be probed through the gateway before it receives traffic, with a
 - **WHEN** a check of the new release fails or reaches its time limit
 - **THEN** the previous release keeps the traffic and its stored routes, and the release's probe targets are removed
 
+#### Scenario: Probe target that could not be removed
+- **WHEN** Caddy refuses or cannot receive the removal of a release's probe targets
+- **THEN** the next check of the running configuration removes them
+
+#### Scenario: Two activations of one app
+- **WHEN** an app's activation starts while an earlier one is still probing
+- **THEN** it waits for the earlier one, and the app ends with the release activated last
+
+#### Scenario: Cancelled activation
+- **WHEN** the caller cancels an activation before its routes are stored, even while Caddy loads them
+- **THEN** the previous release keeps the traffic and its stored routes
+
 #### Scenario: Route without a probe
 - **WHEN** a route to a service the app does not serve yet is set without an activation
 - **THEN** it is refused with `GATEWAY_NOT_PROBED` and nothing is loaded

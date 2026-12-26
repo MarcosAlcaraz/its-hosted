@@ -119,6 +119,10 @@ export interface ActivationResult {
  * committed only after Caddy has loaded it. When the answer to a change is lost, Caddy may run it anyway, so the
  * committed configuration is loaded again before the change fails. A route to a service the app does not serve yet is
  * only loaded by `activate`, once that service passed its probe through the gateway.
+ *
+ * The operations of one app (`activate`, `setRoutes`, `releaseApp`) run one after another, in call order. An older
+ * activation can therefore never replace a newer one, or give traffic to an app that was deleted and created again
+ * while its probes ran. Other apps do not wait for those probes.
  */
 export class Gateway {
   readonly settings: Readonly<GatewaySettings>;
@@ -132,10 +136,15 @@ export class Gateway {
   readonly #restoreTimeoutMs: number;
   readonly #onError: (error: unknown) => void;
   readonly #stopping = new AbortController();
-  #probes = new Map<string, ProbeTarget>();
+  /**
+   * The probe targets Caddy should have, by release and service. Each belongs to one running activation. Only
+   * serialized steps change it.
+   */
+  readonly #probes = new Map<string, ProbeTarget>();
   #queue: Promise<unknown> = Promise.resolve();
   #watcher: Promise<void> | undefined;
-  readonly #activations = new Set<Promise<unknown>>();
+  /** The last operation of each app that has one running or waiting. */
+  readonly #appQueues = new Map<string, Promise<unknown>>();
 
   constructor(options: GatewayOptions) {
     if (!isValidInstanceId(options.instanceId))
@@ -200,8 +209,9 @@ export class Gateway {
    * Gives an app's traffic to a candidate release once it passed its checks. Each routed service becomes a probe
    * target and is probed through the gateway, as real traffic will reach it; each service without a port must keep
    * running. Only when every check passed are the routes loaded and stored, in one step, as `setRoutes` does. A failed
-   * or timed-out check, a stop or a failed load leaves the previous release with the traffic. The probe targets are
-   * removed again in every case. Invalid routes and health paths are refused before anything is probed.
+   * or timed-out check, a cancellation, a stop or a failed load leaves the previous release with the traffic. The probe
+   * targets are removed again in every case. Invalid routes and health paths, networks of another scope and a release
+   * and service that another activation is probing are refused before anything is loaded.
    */
   activate(
     app: string,
@@ -211,7 +221,7 @@ export class Gateway {
     const wanted = activation.routes.map(copyRoute);
     const health = new Map(Object.entries(activation.health ?? {}));
     const running = [...(activation.running ?? [])];
-    const work = (async () => {
+    return this.#forApp(app, async () => {
       if (this.#store.routing.portOf(app) === undefined) {
         throw invalidConfig('The app has no private port.');
       }
@@ -229,14 +239,7 @@ export class Gateway {
         running,
         signal === undefined ? stop : AbortSignal.any([stop, signal]),
       );
-    })();
-    // `stop` waits for running activations, so their probes end before the store and Caddy are released.
-    this.#activations.add(work);
-    void work.then(
-      () => this.#activations.delete(work),
-      () => this.#activations.delete(work),
-    );
-    return work;
+    });
   }
 
   /**
@@ -249,16 +252,9 @@ export class Gateway {
    */
   setRoutes(app: string, routes: readonly Route[]): Promise<void> {
     const wanted = routes.map(copyRoute);
-    return this.#serial((signal) => this.#switchRoutes(app, wanted, new Set(), signal));
-  }
-
-  /**
-   * Makes a service of a release reachable on the probe listener before it receives traffic, once Caddy has joined its
-   * release network. A release and service that another target already uses are refused, so no probe can reach the
-   * wrong container.
-   */
-  async addProbeTarget(target: ProbeTarget): Promise<void> {
-    await this.#addProbeTarget(copyTarget(target));
+    return this.#forApp(app, () =>
+      this.#serial((signal) => this.#switchRoutes(app, wanted, new Set(), signal)),
+    );
   }
 
   /**
@@ -268,39 +264,24 @@ export class Gateway {
    * whether the app had a port.
    */
   releaseApp(app: string): Promise<boolean> {
-    return this.#serial(async (signal) => {
-      const port = this.#store.routing.portOf(app);
-      if (port === undefined) return false;
-      const committed = this.state();
-      const next = {
-        apps: committed.apps.filter((entry) => entry.app !== app),
-        probes: committed.probes,
-      };
-      const candidate = this.#build(next);
-      await this.#prepare([], [next, committed], signal);
-      await this.#apply(candidate, signal);
-      await this.#commit(() => {
-        this.#store.routing.deleteApp(app);
-      });
-      return true;
-    });
+    return this.#forApp(app, () => this.#serial((signal) => this.#releaseApp(app, signal)));
   }
 
-  /** Removes a probe target. A target with the same release and service but another app or upstream is left alone. */
-  removeProbeTarget(target: ProbeTarget): Promise<void> {
-    return this.#serial(async (signal) => {
-      const key = probeKey(target);
-      const existing = this.#probes.get(key);
-      if (existing === undefined || !sameTarget(existing, target)) return;
-      const probes = new Map(this.#probes);
-      probes.delete(key);
-      const committed = this.state();
-      const next = { apps: committed.apps, probes: [...probes.values()] };
-      const candidate = this.#build(next);
-      await this.#prepare([], [next, committed], signal);
-      await this.#apply(candidate, signal);
-      this.#probes = probes;
-    });
+  async #releaseApp(app: string, signal: AbortSignal): Promise<boolean> {
+    const port = this.#store.routing.portOf(app);
+    if (port === undefined) return false;
+    const committed = this.state();
+    const next = {
+      apps: committed.apps.filter((entry) => entry.app !== app),
+      probes: committed.probes,
+    };
+    const candidate = this.#build(next);
+    await this.#prepare([], [next, committed], signal);
+    await this.#apply(candidate, signal);
+    await this.#commit(() => {
+      this.#store.routing.deleteApp(app);
+    }, signal);
+    return true;
   }
 
   /**
@@ -321,7 +302,7 @@ export class Gateway {
   async stop(): Promise<void> {
     this.#stopping.abort(new GatewayError('GATEWAY_STOPPED', 'The server is stopping.'));
     await this.#watcher;
-    await Promise.allSettled([...this.#activations]);
+    await Promise.allSettled([...this.#appQueues.values()]);
     await this.#queue;
   }
 
@@ -350,8 +331,8 @@ export class Gateway {
   }
 
   /**
-   * Probes the candidate's services through the gateway and switches the traffic only when every check passed. The
-   * probe targets it added are removed afterwards, whatever happened.
+   * Probes the candidate's services through the gateway and switches the traffic only when every check passed. Its
+   * probe targets are removed afterwards, whatever happened.
    */
   async #activate(
     app: string,
@@ -361,23 +342,20 @@ export class Gateway {
     running: readonly RunningCheck[],
     signal: AbortSignal,
   ): Promise<ActivationResult> {
-    signal.throwIfAborted();
-    const added: ProbeTarget[] = [];
+    await this.#serial((queued) => this.#addProbeTargets(targets, queued), signal);
     try {
-      for (const target of targets) {
-        if (await this.#addProbeTarget(target)) added.push(target);
-      }
       const results = await this.#runChecks(targets, health, running, signal);
       if (!results.every((result) => result.healthy)) return { activated: false, results };
       const passed = new Set(targets.map((target) => upstreamKey(target.upstream)));
-      await this.#serial((queued) => this.#switchRoutes(app, wanted, passed, queued));
+      await this.#serial((queued) => this.#switchRoutes(app, wanted, passed, queued), signal);
       return { activated: true, results };
     } finally {
-      for (const target of added) {
-        await this.removeProbeTarget(target).catch((error: unknown) => {
+      // Without the caller's signal: a cancelled activation is cleaned up too.
+      await this.#serial((queued) => this.#removeProbeTargets(targets, queued)).catch(
+        (error: unknown) => {
           if (!this.#stopping.signal.aborted) this.#onError(error);
-        });
-      }
+        },
+      );
     }
   }
 
@@ -455,28 +433,38 @@ export class Gateway {
         throw new GatewayError('GATEWAY_CONFLICT', 'The app changed while its routes loaded.');
       }
       this.#store.routing.setRoutes(app, wanted);
-    });
+    }, signal);
   }
 
-  /** Adds a probe target in one serialized step. Returns false when the same target was already there. */
-  #addProbeTarget(wanted: ProbeTarget): Promise<boolean> {
-    return this.#serial(async (signal) => {
-      const key = probeKey(wanted);
-      const existing = this.#probes.get(key);
-      if (existing !== undefined) {
-        if (sameTarget(existing, wanted)) return false;
-        throw invalidConfig('Another probe target already uses this release and service.');
-      }
-      const probes = new Map(this.#probes).set(key, wanted);
-      const committed = this.state();
-      const next = { apps: committed.apps, probes: [...probes.values()] };
-      const candidate = this.#build(next);
-      const required = upstreamNetworks({ apps: [], probes: [wanted] });
-      await this.#prepare(required, [next, committed], signal);
-      await this.#apply(candidate, signal);
-      this.#probes = probes;
-      return true;
-    });
+  /**
+   * Adds an activation's probe targets in one load, or none of them. A release and service that another activation is
+   * probing are refused, so a probe can never reach another container than the one it was meant for. Every release
+   * network is checked and joined before the load.
+   */
+  async #addProbeTargets(targets: readonly ProbeTarget[], signal: AbortSignal): Promise<void> {
+    if (targets.length === 0) return;
+    if (targets.some((target) => this.#probes.has(probeKey(target)))) {
+      throw invalidConfig('Another activation is probing this release and service.');
+    }
+    const committed = this.state();
+    const next = { apps: committed.apps, probes: [...committed.probes, ...targets] };
+    const candidate = this.#build(next);
+    const required = upstreamNetworks({ apps: [], probes: targets });
+    await this.#prepare(required, [next, committed], signal);
+    await this.#apply(candidate, signal);
+    for (const target of targets) this.#probes.set(probeKey(target), target);
+  }
+
+  /**
+   * Removes an activation's probe targets. They leave the wanted state before Caddy is asked, so when it refuses or
+   * cannot be reached, every later load and the background check remove them.
+   */
+  async #removeProbeTargets(targets: readonly ProbeTarget[], signal: AbortSignal): Promise<void> {
+    if (targets.length === 0) return;
+    for (const target of targets) this.#probes.delete(probeKey(target));
+    const state = this.state();
+    await this.#prepare([], [state], signal);
+    await this.#apply(this.#build(state), signal);
   }
 
   /**
@@ -512,7 +500,7 @@ export class Gateway {
     );
   }
 
-  /** Copies: the committed targets change only through `addProbeTarget` and `removeProbeTarget`. */
+  /** Copies: only an activation changes the wanted targets. */
   #probeList(): ProbeTarget[] {
     return [...this.#probes.values()].map(copyTarget);
   }
@@ -536,10 +524,11 @@ export class Gateway {
 
   /**
    * Stores a change that Caddy already runs. If storing fails, Caddy gets the stored state back, also while the server
-   * stops, or the next check restores it.
+   * stops, or the next check restores it. The same happens to a change cancelled after Caddy loaded it.
    */
-  async #commit(change: () => void): Promise<void> {
+  async #commit(change: () => void, signal: AbortSignal): Promise<void> {
     try {
+      signal.throwIfAborted();
       this.#store.transaction(change);
     } catch (error) {
       await this.#restore();
@@ -576,13 +565,30 @@ export class Gateway {
     }
   }
 
-  #serial<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const signal = this.#stopping.signal;
+  /**
+   * Runs one step on Caddy and the state, after the earlier ones. `cancel` cancels only this step; stopping the
+   * gateway cancels every step.
+   */
+  #serial<T>(work: (signal: AbortSignal) => Promise<T>, cancel?: AbortSignal): Promise<T> {
+    const stop = this.#stopping.signal;
+    const signal = cancel === undefined ? stop : AbortSignal.any([stop, cancel]);
     const run = this.#queue.then(() => {
       signal.throwIfAborted();
       return work(signal);
     });
     this.#queue = run.catch(() => {});
+    return run;
+  }
+
+  /** Runs an operation of an app after the app's earlier ones have ended. `stop` waits for all of them. */
+  #forApp<T>(app: string, work: () => Promise<T>): Promise<T> {
+    const run = (this.#appQueues.get(app) ?? Promise.resolve()).then(work);
+    const ended = run
+      .catch(() => {})
+      .then(() => {
+        if (this.#appQueues.get(app) === ended) this.#appQueues.delete(app);
+      });
+    this.#appQueues.set(app, ended);
     return run;
   }
 }
@@ -628,8 +634,4 @@ function networkKey(network: UpstreamNetwork): string {
 
 function probeKey(target: ProbeTarget): string {
   return `${target.upstream.release}/${target.upstream.service}`;
-}
-
-function sameTarget(a: ProbeTarget, b: ProbeTarget): boolean {
-  return a.app === b.app && upstreamKey(a.upstream) === upstreamKey(b.upstream);
 }

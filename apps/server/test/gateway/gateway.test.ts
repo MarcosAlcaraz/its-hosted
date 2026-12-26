@@ -13,6 +13,7 @@ import {
   DEFAULT_RESTORE_TIMEOUT_MS,
   Gateway,
   engineNetworks,
+  type ActivationResult,
   type GatewayNetworks,
   type ReleaseProber,
 } from '../../src/gateway/gateway.js';
@@ -55,13 +56,19 @@ function appServer(config: unknown, app: string): unknown {
 
 /**
  * Stands for the prober. Every check passes unless its service is in `failing`; `onCheck` runs when a check starts,
- * with Caddy's running configuration at that moment, and `hang` makes checks wait until they are cancelled.
+ * with Caddy's running configuration at that moment, and `hang` makes checks wait until `finish` or a cancellation.
  */
 class FakeProber implements ReleaseProber {
   readonly checks: string[] = [];
   readonly failing = new Set<string>();
   onCheck: (() => void) | null = null;
   hang = false;
+  #waiting: (() => void)[] = [];
+
+  /** Lets the waiting checks end. */
+  finish(): void {
+    for (const resolve of this.#waiting.splice(0)) resolve();
+  }
 
   async http(check: HttpCheck, signal?: AbortSignal): Promise<ProbeResult> {
     this.checks.push(`http ${check.release}/${check.service}${check.health ?? ''}`);
@@ -76,7 +83,8 @@ class FakeProber implements ReleaseProber {
   async #result(service: string, signal?: AbortSignal): Promise<ProbeResult> {
     this.onCheck?.();
     if (this.hang) {
-      await new Promise((_resolve, reject) => {
+      await new Promise<void>((resolve, reject) => {
+        this.#waiting.push(resolve);
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
     }
@@ -190,6 +198,24 @@ async function activate(gateway: Gateway, app: string, routes: Route[]): Promise
   expect(result.activated).toBe(true);
 }
 
+/** Starts an activation of an app and returns while its check waits, so its probe target is in place. */
+async function probing(
+  { gateway, prober, store, timer }: Setup,
+  app: string,
+  routes: Route[],
+  signal?: AbortSignal,
+): Promise<{ activation: Promise<ActivationResult> }> {
+  new PortAllocator(store, timer).assign(app);
+  prober.hang = true;
+  const started = new Promise<void>((resolve) => (prober.onCheck = resolve));
+  const activation = gateway.activate(app, { routes }, signal);
+  activation.catch(() => {});
+  await Promise.race([started, activation]);
+  prober.hang = false;
+  prober.onCheck = null;
+  return { activation };
+}
+
 /** Lets probes run, moving the fake time forward whenever they wait. */
 async function drive<T>(timer: FakeTimer, promise: Promise<T>, stepMs = 500): Promise<T> {
   let settled = false;
@@ -272,9 +298,10 @@ describe('Gateway', () => {
   });
 
   it('joins the release networks again after Caddy was recreated, before it loads the routes', async () => {
-    const { networks, caddy, store, timer, gateway } = await setup();
+    const context = await setup();
+    const { networks, caddy, store, timer, gateway } = context;
     runningApp(store, timer, 'blog');
-    await gateway.addProbeTarget({ app: 'blog', upstream: upstream('api', 'r2') });
+    await probing(context, 'blog', [route('/', 'api', 'r2')]);
     await gateway.start();
     expect([...networks.joined].sort()).toEqual([NETWORK, NETWORK_R2]);
 
@@ -303,30 +330,38 @@ describe('Gateway', () => {
   });
 
   describe('after Caddy was recreated, before the next check', () => {
-    const r2Target = { app: 'shop', upstream: upstream('api', 'r2') };
-    const changes: Record<string, (gateway: Gateway) => Promise<unknown>> = {
+    const changes: Record<
+      string,
+      (gateway: Gateway, context: Setup, cancel: AbortController) => Promise<unknown>
+    > = {
       'routes of another app': (gateway) => gateway.setRoutes('shop', []),
       'a release activated for another app': (gateway) =>
         activate(gateway, 'shop', [route('/', 'worker', 'r2')]),
-      'a new probe target': (gateway) =>
-        gateway.addProbeTarget({ app: 'shop', upstream: upstream('worker', 'r2') }),
-      'a removed probe target': (gateway) => gateway.removeProbeTarget(r2Target),
+      'a new probe target': (_gateway, context) =>
+        probing(context, 'wiki', [route('/', 'worker', 'r2')]),
+      'a removed probe target': async (gateway, _context, cancel) => {
+        cancel.abort();
+        // Ends once the cancelled activation has removed its target: the app's operations run in order.
+        await gateway.setRoutes('docs', []);
+      },
       'a deleted app': (gateway) => gateway.releaseApp('shop'),
       'a load': (gateway) => gateway.load(),
     };
 
     for (const [name, change] of Object.entries(changes)) {
       it(`keeps a running app reachable through ${name}`, async () => {
-        const { networks, caddy, store, timer, gateway } = await setup();
+        const context = await setup();
+        const { networks, caddy, store, timer, gateway } = context;
+        const cancel = new AbortController();
         runningApp(store, timer, 'blog');
         runningApp(store, timer, 'shop', 'r2');
-        await gateway.addProbeTarget(r2Target);
+        await probing(context, 'docs', [route('/', 'api', 'r2')], cancel.signal);
         await gateway.start();
 
         // A new Caddy container: empty, and only on edge and control. The next check is 10 seconds away.
         networks.recreate();
         caddy.config = null;
-        await change(gateway);
+        await change(gateway, context, cancel);
 
         // blog's release network was joined before Caddy received the configuration that routes to it.
         expect(JSON.stringify(caddy.config)).toContain('app-blog');
@@ -364,32 +399,27 @@ describe('Gateway', () => {
       gateway.activate('shop', { routes: [route('/', 'web')] }),
       'GATEWAY_NO_NETWORKS',
     );
-    await expectGatewayError(
-      gateway.addProbeTarget({ app: 'shop', upstream: upstream('web') }),
-      'GATEWAY_NO_NETWORKS',
-    );
 
     expect(caddy.loads).toEqual([]);
     expect(gateway.state()).toEqual({ apps: [], probes: [] });
   });
 
   it('gives out copies of its state: changing them changes nothing it loads', async () => {
-    const { caddy, gateway } = await setup();
-    const target = { app: 'shop', upstream: upstream('api') };
-    await gateway.addProbeTarget(target);
+    const context = await setup();
+    const { caddy, gateway } = context;
+    const wanted = route('/', 'api');
+    await probing(context, 'shop', [wanted]);
     const committed = gateway.configuration();
 
     const [snapshot] = gateway.state().probes;
     if (snapshot === undefined) throw new Error('No probe target.');
     snapshot.upstream.release = 'r9';
     snapshot.upstream.port = 1;
-    target.upstream.port = 2;
+    wanted.upstream.port = 2;
     caddy.config = null;
     await gateway.ensureLoaded();
 
-    expect(gateway.state().probes).toEqual([
-      { ...target, upstream: { ...target.upstream, port: 8080 } },
-    ]);
+    expect(gateway.state().probes).toEqual([{ app: 'shop', upstream: upstream('api') }]);
     expect(caddy.config).toEqual(committed);
   });
 
@@ -546,6 +576,106 @@ describe('Gateway', () => {
       expect(store.routing.listRoutedApps()).toEqual([]);
     });
 
+    it('removes its probe target at the next check when Caddy refused to', async () => {
+      const { caddy, store, timer, gateway, prober, errors } = await setup();
+      runningApp(store, timer, 'shop');
+      await gateway.load();
+      const active = caddy.config;
+      prober.failing.add('web');
+      prober.onCheck = () => (caddy.rejection = { status: 400, body: '{"error":"invalid"}' });
+
+      const result = await gateway.activate('shop', { routes: [route('/', 'web', 'r2')] });
+
+      expect(result.activated).toBe(false);
+      expect(errors).toEqual([expect.objectContaining({ code: 'GATEWAY_REJECTED' })]);
+      expect(gateway.state().probes).toEqual([]);
+      expect(JSON.stringify(caddy.config)).toContain('/probe/r2/web/*');
+      caddy.rejection = null;
+      await gateway.ensureLoaded();
+      expect(caddy.config).toEqual(active);
+    });
+
+    it('refuses a release and service that another app is probing, and leaves that probe alone', async () => {
+      const context = await setup();
+      const { caddy, store, timer, gateway } = context;
+      new PortAllocator(store, timer).assign('blog');
+      await probing(context, 'shop', [route('/', 'api')]);
+      const loads = caddy.loads.length;
+
+      const error = await expectGatewayError(
+        gateway.activate('blog', { routes: [route('/', 'api')] }),
+        'GATEWAY_INVALID_CONFIG',
+      );
+
+      expect(error.message).not.toContain('r1');
+      expect(caddy.loads).toHaveLength(loads);
+      expect(gateway.state().probes).toEqual([{ app: 'shop', upstream: upstream('api') }]);
+      expect(JSON.stringify(caddy.config)).toContain(alias('shop', 'api'));
+    });
+
+    it('runs the activations of an app in order, so an older one never replaces a newer one', async () => {
+      const context = await setup();
+      const { caddy, store, gateway, prober } = context;
+      const { activation: older } = await probing(context, 'shop', [route('/', 'web')]);
+      const newer = gateway.activate('shop', { routes: [route('/', 'web', 'r2')] });
+      // Another app does not wait for shop's probes.
+      new PortAllocator(store, context.timer).assign('blog');
+      await activate(gateway, 'blog', [route('/', 'docs')]);
+      expect(prober.checks).toEqual(['http r1/web', 'http r1/docs']);
+
+      prober.finish();
+
+      expect((await older).activated).toBe(true);
+      expect((await newer).activated).toBe(true);
+      expect(store.routing.listRoutedApps().find((entry) => entry.app === 'shop')?.routes).toEqual([
+        route('/', 'web', 'r2'),
+      ]);
+      expect(caddy.config).toEqual(gateway.configuration());
+    });
+
+    it('never gives an old release to an app deleted and created again while its probes ran', async () => {
+      const context = await setup();
+      const { caddy, store, timer, gateway, prober } = context;
+      const { activation } = await probing(context, 'shop', [route('/', 'web')]);
+      const deleted = gateway.releaseApp('shop');
+      prober.finish();
+      await activation;
+      expect(await deleted).toBe(true);
+
+      new PortAllocator(store, timer).assign('shop');
+      await gateway.ensureLoaded();
+
+      expect(store.routing.listRoutedApps()).toEqual([]);
+      expect(appServer(caddy.config, 'shop')).toBeUndefined();
+    });
+
+    for (const [name, answered] of [
+      ['while Caddy loads the switch', false],
+      ['after Caddy loaded the switch', true],
+    ] as const) {
+      it(`keeps the previous release when the caller cancels ${name}`, async () => {
+        const { caddy, store, timer, gateway, prober } = await setup();
+        runningApp(store, timer, 'shop');
+        await gateway.load();
+        const active = caddy.config;
+        const stored = store.routing.listRoutedApps();
+        const cancel = new AbortController();
+        const reason = new Error('The caller gave up.');
+        prober.onCheck = () => {
+          if (!answered) caddy.stallLoads = 1;
+          void (answered ? caddy.nextLoad() : caddy.nextStall()).then(() => cancel.abort(reason));
+        };
+
+        await expect(
+          gateway.activate('shop', { routes: [route('/', 'web', 'r2')] }, cancel.signal),
+        ).rejects.toBeInstanceOf(Error);
+
+        expect(store.routing.listRoutedApps()).toEqual(stored);
+        expect(gateway.state().probes).toEqual([]);
+        expect(caddy.config).toEqual(active);
+      });
+    }
+
     it('stops its probes when the gateway stops, and keeps the previous release', async () => {
       const { store, timer, gateway, prober } = await setup();
       runningApp(store, timer, 'shop');
@@ -683,44 +813,6 @@ describe('Gateway', () => {
     expect(error.message).not.toContain(app);
   });
 
-  it('adds and removes probe targets', async () => {
-    const { caddy, gateway } = await setup();
-    const target = { app: 'shop', upstream: upstream('api') };
-
-    await gateway.addProbeTarget(target);
-    expect(JSON.stringify(caddy.config)).toContain('/probe/r1/api/*');
-
-    await gateway.removeProbeTarget(target);
-    expect(JSON.stringify(caddy.config)).not.toContain('/probe/r1/api/*');
-  });
-
-  it('refuses a probe target whose release and service another app already uses', async () => {
-    const { caddy, gateway } = await setup();
-    const shop = { app: 'shop', upstream: upstream('api') };
-    const blog = { app: 'blog', upstream: upstream('api') };
-    await gateway.addProbeTarget(shop);
-    const loads = caddy.loads.length;
-
-    const error = await expectGatewayError(gateway.addProbeTarget(blog), 'GATEWAY_INVALID_CONFIG');
-    await gateway.removeProbeTarget(blog);
-
-    expect(error.message).not.toContain('r1');
-    expect(caddy.loads).toHaveLength(loads);
-    expect(gateway.state().probes).toEqual([shop]);
-    expect(JSON.stringify(caddy.config)).toContain(alias('shop', 'api'));
-    expect(JSON.stringify(caddy.config)).not.toContain(alias('blog', 'api'));
-  });
-
-  it('keeps a probe target out until Caddy has loaded it', async () => {
-    const { caddy, gateway } = await setup();
-    const target = { app: 'shop', upstream: upstream('api') };
-    caddy.rejection = { status: 400, body: '{"error":"invalid"}' };
-
-    await expectGatewayError(gateway.addProbeTarget(target), 'GATEWAY_REJECTED');
-
-    expect(gateway.state().probes).toEqual([]);
-  });
-
   describe('release networks of another scope', () => {
     const GATEWAY = {
       container: 'its-hosted-gateway-1',
@@ -754,9 +846,12 @@ describe('Gateway', () => {
     });
 
     it("joins only the release network of the upstream's own app, release and installation", async () => {
-      const { caddy, store, timer, gateway, host, ids } = await scoped();
+      const context = await scoped();
+      const { caddy, store, timer, gateway, host, ids } = context;
       // blog's network is joined already: being joined does not make it shop's.
-      await gateway.addProbeTarget(target('blog', 'r1', ids.blogR1, 'docs'));
+      await probing(context, 'blog', [
+        { path: '/', upstream: target('blog', 'r1', ids.blogR1, 'docs').upstream },
+      ]);
       new PortAllocator(store, timer).assign('shop');
       const loads = caddy.loads.length;
 
@@ -766,18 +861,27 @@ describe('Gateway', () => {
         installation: target('shop', 'r1', ids.otherShopR1),
       };
       for (const wrong of Object.values(mismatched)) {
-        await expect(gateway.addProbeTarget(wrong)).rejects.toMatchObject({ code: 'not_owned' });
         await expect(
           gateway.activate(wrong.app, { routes: [{ path: '/', upstream: wrong.upstream }] }),
         ).rejects.toMatchObject({
           code: 'not_owned',
         });
+        // A valid service next to it changes nothing: no part of the release is loaded.
+        await expect(
+          gateway.activate('shop', {
+            routes: [
+              { path: '/', upstream: target('shop', 'r1', ids.shopR1, 'front').upstream },
+              { path: '/api', upstream: wrong.upstream },
+            ],
+          }),
+        ).rejects.toMatchObject({ code: 'not_owned' });
       }
 
       expect(caddy.loads).toHaveLength(loads);
       expect(store.routing.listRoutedApps()).toEqual([]);
       expect(gateway.state().probes).toEqual([target('blog', 'r1', ids.blogR1, 'docs')]);
-      expect(host.joinedNetworks(GATEWAY.container)).toEqual([ids.blogR1]);
+      expect(host.joinedNetworks(GATEWAY.container)).not.toContain(ids.shopR2);
+      expect(host.joinedNetworks(GATEWAY.container)).not.toContain(ids.otherShopR1);
       await activate(gateway, 'shop', [
         { path: '/', upstream: target('shop', 'r1', ids.shopR1).upstream },
       ]);
