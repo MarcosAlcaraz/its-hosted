@@ -11,6 +11,8 @@ export const ERROR_CODES = [
   'unsupported_media_type',
   'interrupted',
   'internal',
+  'invalid_archive',
+  'source_too_large',
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);

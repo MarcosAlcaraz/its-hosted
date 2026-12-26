@@ -3,12 +3,15 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { z } from 'zod';
 import { installAudit, isRead } from './audit.js';
 import type { Clock } from './clock.js';
+import type { SourceLimits } from './config.js';
 import { ApiError, installErrorHandlers, notFound } from './errors.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
 import { OperationRunner } from './operations.js';
 import { describeIssue } from './redact.js';
 import { operationRoutes } from './routes/operations.js';
 import { serverRoutes } from './routes/server.js';
+import { sourceRoutes } from './sources/routes.js';
+import { SourceService } from './sources/service.js';
 import type { Store } from './store/store.js';
 import type { SystemInfo } from './system.js';
 import { TokenService, type AuthContext } from './tokens.js';
@@ -36,6 +39,8 @@ export interface ServerContext {
   tokens: TokenService;
   operations: OperationRunner;
   system: SystemInfo;
+  /** Uploaded sources. Absent when the app was built without a sources folder. */
+  sources: SourceService | undefined;
   version: string;
   /** When this process started, for the uptime. */
   startedAt: Date;
@@ -53,6 +58,8 @@ export interface AppOptions {
   log?: LogOptions;
   /** Extra route modules, added after the built-in ones. */
   routes?: readonly RouteModule[];
+  /** Enables `POST /v1/sources`, storing sources in `dir`. */
+  sources?: { dir: string; limits: SourceLimits };
 }
 
 const BUILT_IN_ROUTES: readonly RouteModule[] = [serverRoutes, operationRoutes];
@@ -71,12 +78,28 @@ export function buildApp(options: AppOptions): FastifyInstance {
       app.log.error({ operationId, error: describeError(error) }, 'operation failed'),
     ),
     system: options.system,
+    sources:
+      options.sources === undefined
+        ? undefined
+        : new SourceService({
+            store: options.store,
+            clock: options.clock,
+            ...options.sources,
+            onUnexpectedError: (error) =>
+              app.log.error({ error: describeError(error) }, 'source cleanup failed'),
+          }),
     version: options.version,
     startedAt: options.clock.now(),
   };
 
   // Closing the app waits for running work, so the store and the server lock outlive it.
   app.addHook('onClose', () => context.operations.stop());
+  const sources = context.sources;
+  if (sources !== undefined) {
+    app.addHook('onReady', () => sources.start());
+    // Before the server waits for open requests, so a slow upload does not hold the shutdown.
+    app.addHook('preClose', () => sources.stop());
+  }
 
   installErrorHandlers(app);
   app.decorateRequest('auth', null);
@@ -92,7 +115,9 @@ export function buildApp(options: AppOptions): FastifyInstance {
       installAudit(v1, context);
       // Its own handler, so unknown routes also need a token and leave an audit record.
       v1.setNotFoundHandler(notFound);
-      for (const routes of [...BUILT_IN_ROUTES, ...(options.routes ?? [])]) routes(v1, context);
+      const builtIn =
+        sources === undefined ? BUILT_IN_ROUTES : [...BUILT_IN_ROUTES, sourceRoutes(sources)];
+      for (const routes of [...builtIn, ...(options.routes ?? [])]) routes(v1, context);
     },
     { prefix: '/v1' },
   );

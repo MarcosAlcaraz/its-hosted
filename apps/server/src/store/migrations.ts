@@ -54,4 +54,20 @@ export const MIGRATIONS: readonly Migration[] = [
         WHERE status IN ('queued', 'running');
     `,
   },
+  {
+    version: 2,
+    name: 'sources',
+    sql: `
+      CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        digest TEXT NOT NULL,
+        file_count INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX sources_last_used ON sources (last_used_at);
+    `,
+  },
 ];

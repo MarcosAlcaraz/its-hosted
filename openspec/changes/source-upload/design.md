@@ -18,6 +18,32 @@ Deploying must work from a local folder, without a git remote or a registry, and
 - Always excluded: `.git`, `node_modules`, `.env` and `.env.*` except `.env.example`, private keys (`*.pem`, `*.key`, `id_*`) and `.ferrum`. `.gitignore` and `.dockerignore` are applied after that and cannot re-include them.
 - Limits: 500 MiB compressed, 2 GiB extracted, 50 000 files. All configurable on the server.
 - Only regular files and directories are accepted. Links are refused instead of resolved.
+- Services are keyed by name under `services`. Paths in the manifest (`path`, and `dockerfile` relative to it) cannot be
+  absolute or contain `..`. `route` and `health` need a `port`. `resources` uses the engine's names (`memoryMiB`, `cpus`,
+  `pids`). The loader reports YAML errors by line, column and code only, never the text around them, which may hold a value.
+- `.gitignore` and `.dockerignore` are read in every folder and apply to that folder and below, with git's precedence (deeper
+  and later rules win). Both use gitignore rules, so a `.dockerignore` pattern without `/` also matches in subfolders, which
+  can leave out more than Docker would. The preview lists the files that look like secrets and stayed local.
+- The archive holds regular files only, in path order, with owner 0, mode 0644 or 0755, the time 1980-01-01 and PAX headers
+  for long paths. Each file is opened without following links and must still be the regular file of the size selected.
+  Node cannot open a path relative to an open folder, so a parent folder replaced between selection and packing is not
+  detected; the packer runs as the developer on their own files, so whoever can replace it can already read them.
+- `POST /v1/sources` (scope `deploy`) takes `application/gzip` and streams it: compressed bytes are counted and hashed,
+  then decompressed and parsed entry by entry. The extracted size and file count are checked from each header before its
+  body is written, and the decompressed tar is also capped (extracted limit plus 4 KiB per entry), so headers and padding
+  cannot be used to inflate it. Entries are written with `O_EXCL | O_NOFOLLOW` into a new folder under `sources/.staging`,
+  then the folder is renamed to `sources/<id>`, with a random id that never changes, and recorded with `reply.audited`.
+  On any failure the folder is removed before the answer. Answers: `201`, `400 invalid_archive`, `413 source_too_large`.
+  Error texts are fixed: entry names never appear in answers, logs or the audit log.
+- Server limits: `ITS_HOSTED_SOURCE_MAX_BYTES`, `ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES`, `ITS_HOSTED_SOURCE_MAX_FILES`.
+- A source unused for 24 hours is removed by an hourly sweep that reads the injected clock: its record is deleted in one
+  transaction, then its folder. A later change marks a source as used (`markUsed`) in the same transaction as the work that
+  needs it. The sweep is internal bookkeeping and has no audit record. At start the server empties `sources/.staging`,
+  removes folders without a record and records without a folder. When the server stops, running uploads are cut short
+  (`503 interrupted`) and their folders removed before the store closes.
 
 ## Risks / Trade-offs
 - Projects that rely on symlinks fail. The error lists the first links found.
+- `id_*` also matches ordinary files such as `id_utils.ts`. They stay local and are listed in the preview.
+- Each upload is bounded, but a token with the `deploy` scope can upload many sources within 24 hours. Free disk space is
+  reported by `GET /v1/server`.

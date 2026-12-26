@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AuditRepository } from './audit.js';
 import { MIGRATIONS, type Migration } from './migrations.js';
 import { OperationRepository } from './operations.js';
+import { SourceRepository } from './sources.js';
 import { TokenRepository } from './tokens.js';
 
 export class StoreError extends Error {
@@ -27,6 +28,7 @@ export class Store {
   readonly tokens: TokenRepository;
   readonly audit: AuditRepository;
   readonly operations: OperationRepository;
+  readonly sources: SourceRepository;
   readonly #db: DatabaseSync;
 
   private constructor(db: DatabaseSync) {
@@ -34,6 +36,7 @@ export class Store {
     this.tokens = new TokenRepository(db);
     this.audit = new AuditRepository(db);
     this.operations = new OperationRepository(db);
+    this.sources = new SourceRepository(db);
   }
 
   /** Opens or creates the database at `path` (or `:memory:`) and applies pending migrations. */
