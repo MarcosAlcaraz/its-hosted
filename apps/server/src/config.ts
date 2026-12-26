@@ -13,13 +13,20 @@ const port = z
   .transform(Number)
   .refine((value) => value >= 1 && value <= 65535, { error: PORT_MESSAGE });
 
-const count = (fallback: number) =>
+const count = (fallback: number, max = Number.MAX_SAFE_INTEGER) =>
   z
     .string()
     .regex(/^\d{1,15}$/, { error: 'expected a positive integer' })
     .transform(Number)
     .refine((value) => value >= 1, { error: 'expected a positive integer' })
+    .refine((value) => value <= max, { error: `expected a positive integer of at most ${max}` })
     .default(fallback);
+
+/**
+ * The longest build time limit. Node runs a timer set to more than 2^31 - 1 ms after about 1 ms,
+ * so a longer limit would end every build at once.
+ */
+export const MAX_BUILD_TIMEOUT_SECONDS = Math.floor((2 ** 31 - 1) / 1000);
 
 /** A positive decimal number, such as `2` or `1.5`. */
 const decimal = (fallback: number) =>
@@ -65,7 +72,10 @@ const ConfigSchema = z.object({
   ITS_HOSTED_BUILD_CONCURRENCY: count(DEFAULT_BUILD_SETTINGS.concurrency),
   ITS_HOSTED_BUILD_CPUS: decimal(DEFAULT_BUILD_SETTINGS.cpus),
   ITS_HOSTED_BUILD_MEMORY_MIB: count(DEFAULT_BUILD_SETTINGS.memoryMiB),
-  ITS_HOSTED_BUILD_TIMEOUT_SECONDS: count(DEFAULT_BUILD_SETTINGS.timeoutSeconds),
+  ITS_HOSTED_BUILD_TIMEOUT_SECONDS: count(
+    DEFAULT_BUILD_SETTINGS.timeoutSeconds,
+    MAX_BUILD_TIMEOUT_SECONDS,
+  ),
   ITS_HOSTED_BUILD_CACHE_MAX_MIB: count(DEFAULT_BUILD_SETTINGS.cacheMaxMiB),
   ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB: count(DEFAULT_BUILD_SETTINGS.minFreeDiskMiB),
 });

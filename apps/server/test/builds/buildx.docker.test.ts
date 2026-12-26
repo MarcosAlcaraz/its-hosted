@@ -35,18 +35,59 @@ const squatted = new BuildxBuilder({
 const STEP_TIMEOUT_MS = 60_000;
 /** The argument of the `sleep` that the timed-out build runs, to find its process. */
 const STEP_MARK = 'sleep 4242';
+/** A builder of another installation that was never created, whose container name someone took. */
+const unclaimed = new BuildxBuilder({
+  instanceId: generateInstanceId(),
+  limits: LIMITS,
+  runDir: join(tempDir(), 'runs'),
+});
 const signal = new AbortController().signal;
+
+/** Creates a stopped container with the name of `owner`'s BuildKit container and its limits. */
+function squat(owner: BuildxBuilder): void {
+  const created = spawnSync(
+    'docker',
+    [
+      'container',
+      'create',
+      '--name',
+      owner.containerName,
+      '--memory',
+      '1024m',
+      '--memory-swap',
+      '1024m',
+      '--cpu-period',
+      '100000',
+      '--cpu-quota',
+      '100000',
+      'busybox:1.37',
+      'sleep',
+      '600',
+    ],
+    { stdio: 'ignore' },
+  );
+  expect(created.status).toBe(0);
+}
+
+/** True when the container was never started since it was created. */
+async function neverStarted(name: string): Promise<void> {
+  const { State } = await docker.getContainer(name).inspect();
+  expect(State.Running).toBe(false);
+  expect(State.StartedAt).toBe('0001-01-01T00:00:00Z');
+}
 
 afterAll(async () => {
   const images = await docker.listImages({
     filters: { label: [`${LABELS.instance}=${instanceId}`] },
   });
   for (const image of images) await docker.getImage(image.Id).remove({ force: true });
-  await docker
-    .getContainer(squatted.containerName)
-    .remove({ force: true })
-    .catch(() => {});
-  for (const name of [builder.name, taken.name, squatted.name]) {
+  for (const owner of [squatted, unclaimed]) {
+    await docker
+      .getContainer(owner.containerName)
+      .remove({ force: true })
+      .catch(() => {});
+  }
+  for (const name of [builder.name, taken.name, squatted.name, unclaimed.name]) {
     spawnSync('docker', ['buildx', 'rm', '--force', name], { stdio: 'ignore' });
   }
 });
@@ -190,38 +231,26 @@ describe('docker buildx', () => {
     const endpoint = spawnSync('docker', squatted.endpointArgs(), { encoding: 'utf8' });
     expect(endpoint.status).toBe(0);
     // The builder is stored exactly as this server creates it, but has no container yet.
-    const args = squatted.createArgs(endpoint.stdout.trim()).filter((arg) => arg !== '--bootstrap');
-    expect(spawnSync('docker', args, { stdio: 'ignore' }).status).toBe(0);
+    expect(
+      spawnSync('docker', squatted.createArgs(endpoint.stdout.trim()), { stdio: 'ignore' }).status,
+    ).toBe(0);
     // Someone created a container with its name first, even with the same limits.
-    const created = spawnSync(
-      'docker',
-      [
-        'container',
-        'create',
-        '--name',
-        squatted.containerName,
-        '--memory',
-        '1024m',
-        '--memory-swap',
-        '1024m',
-        '--cpu-period',
-        '100000',
-        '--cpu-quota',
-        '100000',
-        'busybox:1.37',
-        'sleep',
-        '600',
-      ],
-      { stdio: 'ignore' },
-    );
-    expect(created.status).toBe(0);
+    squat(squatted);
     const options = { signal, onOutput: () => {} };
 
     await expect(squatted.prepare(options)).rejects.toMatchObject({ code: 'builder_conflict' });
     await expect(squatted.prune(signal)).rejects.toMatchObject({ code: 'builder_conflict' });
-    const { State } = await docker.getContainer(squatted.containerName).inspect();
-    expect(State.Running).toBe(false);
-    expect(State.StartedAt).toBe('0001-01-01T00:00:00Z');
+    await neverStarted(squatted.containerName);
+  });
+
+  it('creates a missing builder without starting a container that took its name', async () => {
+    // No builder is stored: the server creates it, and must check the container before any start.
+    squat(unclaimed);
+
+    await expect(unclaimed.prepare({ signal, onOutput: () => {} })).rejects.toMatchObject({
+      code: 'builder_conflict',
+    });
+    await neverStarted(unclaimed.containerName);
   });
 
   it(

@@ -40,7 +40,9 @@ Developers should not need Docker or a registry, and a build must not starve a m
   a line saying the log is missing, and once more without any log or failure summary. If that fails too, the queue
   stops: no build starts or is queued, and every caller waiting for a build that has not ended gets
   `BuildQueueFailedError` instead of waiting forever. The next start fails that build with `interrupted`, as after a
-  crash, and runs the queue again.
+  crash, and runs the queue again. The queue stops the same way when the transaction that moves the next build from
+  `queued` to `running` fails: the build stays queued for the next start, and waiters of builds that are not running
+  get `BuildQueueFailedError` at once; a build already running still ends and is stored.
 - How a build ended is decided after its cache prune: a cancellation or a stop that arrives while pruning makes it
   `cancelled` or `interrupted`, and a cancellation committed before the result is stored wins even if its abort has not
   run yet.
@@ -77,7 +79,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
   started by its id and the server waits until BuildKit answers (`buildctl debug workers`, as buildx does). A builder
   or container that differs, including one someone created first, fails the build with `builder_conflict` and is never
   changed, started or removed; the prune is skipped the same way. When the name is not listed the builder is created
-  with those options on that endpoint; when it has no container, `buildx inspect --bootstrap` creates one from the
+  with those options on that endpoint, without `--bootstrap`, so a container that already has the name of its BuildKit
+  container is checked like any other before anything starts it; when it has no container, `buildx inspect --bootstrap` creates one from the
   stored configuration, which is then checked. A prune never creates the builder or its container, so it never pulls
   the BuildKit image. Only builders with this name are read from the list; others are never reported. Two steps still
   act on a name, because buildx has no immutable builder id: creating a missing container, and the build, which starts
@@ -89,7 +92,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
   <bytes>`. Free disk is read on the file system of the data directory. When Docker keeps its data on another disk, the
   check does not cover that disk; the installer change decides how to measure it. This check comes before the builder is checked or created, because creating it may pull the BuildKit
   image. When it is under the minimum, the cache is pruned first (without creating anything) and the build fails with
-  `low_disk` only if that did not free enough.
+  `low_disk` only if that did not free enough. The same check runs again after the builder is prepared, right before
+  the build, because the image and state volume the preparation may add can take what was left above the minimum.
 - Logs keep the first quarter of 1 MiB and the most recent rest, cut on whole lines, with a marker line that counts the
   bytes left out. The limit holds for the stored text as UTF-8, marker included: room for the marker is reserved, a
   multibyte character is only kept whole, and when malformed UTF-8 grows into replacement characters the text is cut
@@ -103,6 +107,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
 - `GET /v1/builds/:id` and `GET /v1/builds/:id/log` need the `read` scope.
 - Settings: `ITS_HOSTED_BUILD_CONCURRENCY`, `ITS_HOSTED_BUILD_CPUS`, `ITS_HOSTED_BUILD_MEMORY_MIB`,
   `ITS_HOSTED_BUILD_TIMEOUT_SECONDS`, `ITS_HOSTED_BUILD_CACHE_MAX_MIB`, `ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB`.
+  `ITS_HOSTED_BUILD_TIMEOUT_SECONDS` is at most 2147483: Node runs a timer of more than 2^31 - 1 ms after about 1 ms, so
+  a longer limit is refused when the configuration is read.
 - The instance id is created at the first start and kept in the `settings` table.
 - There is no server image in the repository yet. The image that ships the Docker CLI with buildx comes with the
   installer.

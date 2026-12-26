@@ -26,6 +26,8 @@ export const systemTimers: Timers = {
   },
 };
 
+/** The longest delay a Node timer keeps: a longer one fires after about 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Docker's default CPU period, in microseconds. The quota is a share of it. */
 const CPU_PERIOD = 100_000;
 const MIB = 1024 * 1024;
@@ -248,6 +250,10 @@ export class BuildxBuilder implements Builder {
 
   constructor(options: BuildxOptions) {
     if (!isAbsolute(options.runDir)) throw new TypeError('The run folder must be absolute.');
+    const { timeoutMs } = options.limits;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMER_MS) {
+      throw new TypeError(`The build time limit must be between 1 and ${MAX_TIMER_MS} ms.`);
+    }
     this.#limits = options.limits;
     this.#runDir = options.runDir;
     this.#binary = options.binary ?? 'docker';
@@ -289,7 +295,10 @@ export class BuildxBuilder implements Builder {
     return ['buildx', 'ls', '--format', 'json'];
   }
 
-  /** Arguments that create and start the builder on `endpoint`. */
+  /**
+   * Arguments that store the builder on `endpoint`, without starting it: a container that already
+   * has the name of its BuildKit container is checked before anything starts it.
+   */
   createArgs(endpoint: string): string[] {
     const opts = this.driverOpts();
     return [
@@ -307,7 +316,6 @@ export class BuildxBuilder implements Builder {
       `cpu-period=${opts['cpu-period']}`,
       '--driver-opt',
       `cpu-quota=${opts['cpu-quota']}`,
-      '--bootstrap',
       endpoint,
     ];
   }
@@ -468,9 +476,11 @@ export class BuildxBuilder implements Builder {
     let listed = await this.#find(quiet);
     if (listed === undefined) {
       if (!create) return false;
-      // Its exit code is not trusted: with more than one build at a time, another build may have
-      // created it meanwhile. What counts is that the builder is now listed. A timeout or an abort
-      // still ends the check, as the signal's reason.
+      // Only stored, never started here: a container that already has the name of its BuildKit
+      // container is checked below before anything starts it. The exit code is not trusted: with
+      // more than one build at a time, another build may have created it meanwhile. What counts is
+      // that the builder is now listed. A timeout or an abort still ends the check, as the signal's
+      // reason.
       await this.#run(this.createArgs(endpoint), {
         signal: options.signal,
         onOutput: options.onOutput ?? (() => {}),

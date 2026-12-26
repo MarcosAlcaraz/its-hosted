@@ -79,16 +79,17 @@ class BuildCancelledError extends Error {
 }
 
 /**
- * The result of a build could not be stored, even without its log. The queue stops: no build
- * starts, none is queued, and waiting for one that has not ended fails, until the server restarts
- * and fails the build with `interrupted`.
+ * The state of a build could not be stored: its result, even without its log, or its move from
+ * `queued` to `running`. The queue stops: no build starts, none is queued, and waiting for one that
+ * is not running fails, until the server restarts, fails a build left `running` with `interrupted`
+ * and runs the queue again.
  */
 export class BuildQueueFailedError extends Error {
   override readonly name = 'BuildQueueFailedError';
 
   constructor() {
     super(
-      'The build queue stopped because a build result could not be stored. Restart the server.',
+      'The build queue stopped because the state of a build could not be stored. Restart the server.',
     );
   }
 }
@@ -163,7 +164,7 @@ export class BuildService {
   readonly #onUnexpectedError: BuildErrorHandler;
   readonly #running = new Map<string, RunningBuild>();
   readonly #waiters = new Map<string, Set<() => void>>();
-  /** Set once a build result could not be stored: the queue then stays stopped. */
+  /** Set once the state of a build could not be stored: the queue then stays stopped. */
   #failed: BuildQueueFailedError | undefined;
   readonly #stopping = new AbortController();
   #starting: Promise<void> | undefined;
@@ -338,7 +339,8 @@ export class BuildService {
 
   /**
    * Resolves with the build once it has ended. Rejects with the signal's reason on abort, and with
-   * `BuildQueueFailedError` if the queue stopped before the build ended.
+   * `BuildQueueFailedError` if the queue stopped while the build was not running. A build that was
+   * running when the queue stopped is still waited for: it ends and is stored, or fails then.
    */
   wait(id: string, signal: AbortSignal): Promise<Build> {
     return new Promise((resolvePromise, reject) => {
@@ -347,7 +349,7 @@ export class BuildService {
         if (build === undefined)
           reject(new BuildError('not_found', 'There is no build with this id.'));
         else if (FINISHED.has(build.status)) resolvePromise(build);
-        else if (this.#failed !== undefined) reject(this.#failed);
+        else if (this.#failed !== undefined && !this.#running.has(id)) reject(this.#failed);
         else return false;
         return true;
       };
@@ -405,18 +407,34 @@ export class BuildService {
     });
   }
 
-  /** Starts queued builds while there is room. */
+  /**
+   * Starts queued builds while there is room. When a build cannot be moved from `queued` to
+   * `running`, the queue stops (`BuildQueueFailedError`) rather than leave it queued with nothing
+   * that would try again, and every waiter of a build that is not running learns it at once.
+   */
   #pump(): void {
     if (!this.#started || this.#stopping.signal.aborted || this.#failed !== undefined) return;
-    while (this.#running.size < this.#settings.concurrency) {
-      const next = this.#store.transaction(() => {
-        const queued = this.#store.builds.nextQueued();
-        if (queued !== undefined) this.#store.builds.markRunning(queued.id, this.#now());
-        return queued;
-      });
-      if (next === undefined) return;
-      this.#launch(next);
+    try {
+      while (this.#running.size < this.#settings.concurrency) {
+        const next = this.#store.transaction(() => {
+          const queued = this.#store.builds.nextQueued();
+          if (queued !== undefined) this.#store.builds.markRunning(queued.id, this.#now());
+          return queued;
+        });
+        if (next === undefined) return;
+        this.#launch(next);
+      }
+    } catch (error) {
+      this.#onUnexpectedError(error);
+      this.#stopQueue();
     }
+  }
+
+  /** Stops the queue for good and settles every waiter of a build that is not running. */
+  #stopQueue(): void {
+    this.#failed = new BuildQueueFailedError();
+    this.#onUnexpectedError(this.#failed);
+    for (const id of [...this.#waiters.keys()]) this.#notify(id);
   }
 
   #launch(record: BuildRecord): void {
@@ -442,8 +460,8 @@ export class BuildService {
   }
 
   /**
-   * Runs one build under one deadline: the disk check, the preparation of the builder, the build
-   * and the prune after it share the time limit. `signal` aborts on a cancellation or a stop.
+   * Runs one build under one deadline: the disk checks before and after the preparation of the
+   * builder, the preparation, the build and the prune after it share the time limit. `signal` aborts on a cancellation or a stop.
    */
   async #execute(record: BuildRecord, signal: AbortSignal, log: BoundedLog): Promise<Outcome> {
     const onOutput = (chunk: Buffer): void => log.append(chunk);
@@ -457,6 +475,9 @@ export class BuildService {
       // never creates anything.
       await this.#checkDisk(limited);
       await this.#builder.prepare({ signal: limited, onOutput });
+      // Again right before the build: the image and state volume the preparation may have added
+      // can take what was left above the minimum.
+      await this.#checkDisk(limited);
       built = true;
       const { imageId } = await this.#builder.build(job, { signal: limited, onOutput });
       outcome = { status: 'succeeded', imageId };
@@ -513,7 +534,7 @@ export class BuildService {
       this.#finish(record, outcome, undefined, false);
     } catch (error) {
       this.#onUnexpectedError(error);
-      this.#failed = new BuildQueueFailedError();
+      this.#failed ??= new BuildQueueFailedError();
       this.#onUnexpectedError(this.#failed);
     }
   }

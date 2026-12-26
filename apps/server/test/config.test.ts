@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_BUILD_SETTINGS, DEFAULT_SOURCE_LIMITS, loadConfig } from '../src/config.js';
+import {
+  ConfigError,
+  DEFAULT_BUILD_SETTINGS,
+  DEFAULT_SOURCE_LIMITS,
+  loadConfig,
+  MAX_BUILD_TIMEOUT_SECONDS,
+} from '../src/config.js';
 import { startServer } from '../src/start.js';
 
 describe('loadConfig', () => {
@@ -38,6 +44,28 @@ describe('loadConfig', () => {
       sources: { ...DEFAULT_SOURCE_LIMITS, maxFiles: 100 },
       builds: { ...DEFAULT_BUILD_SETTINGS, cpus: 1.5, concurrency: 2 },
     });
+  });
+
+  it('accepts only build time limits that a Node timer can keep', () => {
+    // Node runs a timer of more than 2^31 - 1 ms after about 1 ms.
+    expect(MAX_BUILD_TIMEOUT_SECONDS).toBe(2_147_483);
+    expect(MAX_BUILD_TIMEOUT_SECONDS * 1000).toBeLessThanOrEqual(2 ** 31 - 1);
+    const largest = loadConfig({ ITS_HOSTED_BUILD_TIMEOUT_SECONDS: '2147483' });
+    expect(largest.builds.timeoutSeconds).toBe(MAX_BUILD_TIMEOUT_SECONDS);
+
+    let error: unknown;
+    try {
+      loadConfig({ ITS_HOSTED_BUILD_TIMEOUT_SECONDS: '2147484' });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(ConfigError);
+    expect((error as ConfigError).issues).toEqual([
+      {
+        variable: 'ITS_HOSTED_BUILD_TIMEOUT_SECONDS',
+        message: 'expected a positive integer of at most 2147483',
+      },
+    ]);
   });
 });
 

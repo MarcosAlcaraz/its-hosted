@@ -71,7 +71,7 @@ interface Behaviour {
   build?: 'succeed' | 'fail' | 'hang';
   /** Whether `buildx build` ignores `SIGTERM`, like a stuck process. */
   ignoreSigterm?: boolean;
-  /** Whether `buildx create` hangs, like a slow pull of the BuildKit image. */
+  /** Whether `buildx create` hangs, like a slow or stuck Docker CLI. */
   createHangs?: boolean;
   /** The builder `buildx ls` lists under the expected name before any create. */
   builder?: unknown;
@@ -89,7 +89,8 @@ function shellQuote(value: string): string {
  * Each Docker call already starts a Node runner, so the fake is a POSIX shell script, which
  * starts at once: only `buildx build` runs Node, to record the names of its environment variables
  * and to be stopped like a real build. `buildx create` stores the builder it was asked for, which
- * `buildx ls` then reports, and its running BuildKit container. `buildx inspect --bootstrap` and
+ * `buildx ls` then reports, and creates its running BuildKit container only when given
+ * `--bootstrap`, as buildx does. `buildx inspect --bootstrap` and
  * `container start` start the container, as Docker would, whatever its configuration.
  */
 function fakeDocker(behaviour: Behaviour = {}) {
@@ -144,6 +145,7 @@ case "$1 $2" in
 'buildx create')
   ${behaviour.createHangs === true ? "printf 'started\\n' >&2; exec sleep 1000" : ''}
   [ -f ${q(builderFile)} ] && exit 1
+  bootstrap=
   shift 2
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -157,14 +159,16 @@ case "$1 $2" in
       cpu-quota=*) quota=\${2#cpu-quota=} ;;
       esac
       shift ;;
-    --bootstrap) ;;
+    --bootstrap) bootstrap=1 ;;
     *) endpoint=$1 ;;
     esac
     shift
   done
   printf '{"Name":"%s","Driver":"%s","Nodes":[{"Name":"%s0","Endpoint":"%s","DriverOpts":{"memory":"%s","memory-swap":"%s","cpu-period":"%s","cpu-quota":"%s"},"Status":"running"}]}\\n' \\
     "$name" "$driver" "$name" "$endpoint" "$memory" "$swap" "$period" "$quota" > ${q(builderFile)}
-  printf '%s\\n' ${created} > ${q(containerFile)}
+  if [ -n "$bootstrap" ]; then
+    if [ -f ${q(containerFile)} ]; then ${start}; else printf '%s\\n' ${created} > ${q(containerFile)}; fi
+  fi
   printf '%s\\n' "$name"
   exit 0 ;;
 'buildx build')
@@ -317,10 +321,12 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
         'cpu-period=100000',
         '--driver-opt',
         'cpu-quota=200000',
-        '--bootstrap',
         ENDPOINT,
       ],
       ['buildx', 'ls', '--format', 'json'],
+      verify[0]!,
+      // Only stored by create: buildx creates and starts its container by the builder's name.
+      ['buildx', 'inspect', '--bootstrap', builder.name],
       ...verify,
       // The second build checks again: the builder may have been replaced meanwhile.
       ...check,
@@ -397,6 +403,21 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     expect(commands).not.toContain('container start');
     expect(commands).not.toContain('buildx inspect');
     expect(commands).not.toContain('buildx prune');
+    expect(readContainer()).toMatchObject({ State: { Running: false } });
+  });
+
+  it('creates a missing builder without starting a stopped container that took its name', async () => {
+    const { builder, recorded, readContainer } = setup({
+      container: containerOf(false, { Config: { Image: 'busybox:1.37' } }),
+    });
+    await expect(builder.prepare(options())).rejects.toMatchObject({ code: 'builder_conflict' });
+    const calls = recorded().map((call) => call.args);
+    const create = calls.find((args) => args[0] === 'buildx' && args[1] === 'create');
+    expect(create).toBeDefined();
+    expect(create).not.toContain('--bootstrap');
+    const commands = calls.map((args) => args.slice(0, 2).join(' '));
+    expect(commands).not.toContain('container start');
+    expect(commands).not.toContain('buildx inspect');
     expect(readContainer()).toMatchObject({ State: { Running: false } });
   });
 
@@ -536,6 +557,17 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     expect(deadline.signal.reason).toBe(reason);
     deadline.clear();
     expect(pending.size).toBe(0);
+  });
+
+  it('refuses a time limit longer than a Node timer can keep', () => {
+    const make = (timeoutMs: number) =>
+      new BuildxBuilder({
+        instanceId: INSTANCE_ID,
+        limits: { ...LIMITS, timeoutMs },
+        runDir: '/runs',
+      });
+    expect(() => make(2 ** 31 - 1)).not.toThrow();
+    expect(() => make(2 ** 31)).toThrow(TypeError);
   });
 
   it('kills a build that ignores SIGTERM after the grace time, when aborted', async () => {

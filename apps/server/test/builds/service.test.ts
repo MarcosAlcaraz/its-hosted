@@ -376,6 +376,18 @@ describe('BuildService queue', () => {
     expect(builder.calls.map((call) => call.name)).toEqual(['prune', 'prune', 'prepare', 'build']);
   });
 
+  it('refuses to build when preparing the builder took the disk under the minimum', async () => {
+    const { service, builder, enqueue, setFreeDisk } = setup();
+    // Pulling the BuildKit image and creating its state volume used the space that was left.
+    builder.onPrepare = () => setFreeDisk(4 * GIB);
+    service.start();
+    const build = enqueue('web');
+    const failed = await service.wait(build.id, signal());
+    expect(failed.error?.code).toBe('low_disk');
+    expect(builder.calls.map((call) => call.name)).toEqual(['prepare', 'prune']);
+    expect(builder.started).toHaveLength(0);
+  });
+
   it('shares one deadline between the disk check, the preparation, the build and the prune', async () => {
     const { service, builder, enqueue, setFreeDisk } = setup();
     setFreeDisk(4 * GIB);
@@ -469,6 +481,30 @@ describe('BuildService queue', () => {
     await after.service.start();
     expect(after.service.get(build.id)?.error?.code).toBe('interrupted');
     expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+  });
+
+  it('stops the queue and settles every waiter when a build cannot start running', async () => {
+    const shared = fileStore();
+    shared.db.exec(`CREATE TRIGGER no_start BEFORE UPDATE OF status ON builds
+                    WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    const { service, builder, enqueue, errors } = setup({}, shared);
+    const build = enqueue('web');
+    const waiting = service.wait(build.id, signal());
+    await service.start();
+
+    await expect(waiting).rejects.toBeInstanceOf(BuildQueueFailedError);
+    await expect(service.wait(build.id, signal())).rejects.toBeInstanceOf(BuildQueueFailedError);
+    expect(service.get(build.id)?.status).toBe('queued');
+    expect(() => enqueue('api')).toThrow(BuildQueueFailedError);
+    expect(builder.started).toHaveLength(0);
+    expect(errors.at(-1)).toBeInstanceOf(BuildQueueFailedError);
+    await service.stop();
+
+    // The next server runs the build that stayed queued.
+    shared.db.exec('DROP TRIGGER no_start');
+    const after = setup({}, shared);
+    await after.service.start();
+    expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_web:r1`);
   });
 
   it('removes the builds and logs of a release, once they have ended', async () => {
