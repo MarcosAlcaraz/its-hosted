@@ -13,7 +13,8 @@ checks:
     - name: build
       run: pnpm build
 limits:
-  fixAttempts: 3
+  # The independent review is strict: security changes needed more than three rounds.
+  fixAttempts: 6
   minutesPerChange: 90
   # Effectively unlimited: the maintainer runs on subscriptions. Time and fix attempts still apply.
   # Using an API key? Lower these first.
