@@ -101,7 +101,7 @@ export function sourceRoutes(service: SourceService): RouteModule {
           } catch (error) {
             created.delete(request);
             await service.discard(received);
-            throw error;
+            throw toApiError(error);
           }
         },
       );

@@ -58,10 +58,13 @@ Deploying must work from a local folder, without a git remote or a registry, and
   needs it. The sweep is internal bookkeeping and has no audit record. At start the server empties `sources/.staging`,
   removes folders without a record and records without a folder. Only folders named like a generated id (`src_` and 32
   hex digits) count: any other entry was not made by the server and is left alone. When the server stops, running uploads are cut short
-  (`503 interrupted`) and their folders removed before the store closes.
+  (`503 interrupted`) and their folders removed before the store closes. This holds from the start of extraction until
+  the source is committed: the service checks the stopping state before and after moving the folder into place, and
+  `commit` refuses once stopping has begun.
 
 ## Risks / Trade-offs
-- Projects that rely on symlinks fail. The error lists the first links found.
+- Projects that rely on symlinks fail. The error lists the first links found in its `paths` field, apart from its fixed
+  message: file names are untrusted text and never part of a message.
 - `id_*` also matches ordinary files such as `id_utils.ts`. They stay local and are listed in the preview.
 - Each upload is bounded, but a token with the `deploy` scope can upload many sources within 24 hours. Free disk space is
   reported by `GET /v1/server`.

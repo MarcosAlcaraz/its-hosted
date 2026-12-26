@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
@@ -22,11 +23,17 @@ const LIMITS: SourceLimits = {
 };
 const HOUR = 60 * 60 * 1000;
 
-function setup() {
+function setup(move?: typeof rename) {
   const dir = tempDir();
   const store = Store.open(':memory:');
   const clock = fakeClock();
-  const service = new SourceService({ store, clock, dir, limits: LIMITS });
+  const service = new SourceService({
+    store,
+    clock,
+    dir,
+    limits: LIMITS,
+    ...(move && { rename: move }),
+  });
   const add = async (): Promise<string> => {
     const received: ReceivedSource = await service.receive(
       Readable.from([archiveOf([{ path: 'a.txt', body: 'x' }])]),
@@ -112,6 +119,32 @@ describe('SourceService', () => {
     await expect(service.receive(Readable.from([archive]))).rejects.toBeInstanceOf(
       SourcesStoppingError,
     );
+  });
+
+  it('fails an upload and removes its folder when stopping begins while it is moved', async () => {
+    let moving!: () => void;
+    const moveStarted = new Promise<void>((resolve) => {
+      moving = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { dir, service } = setup(async (from, to) => {
+      moving();
+      await released;
+      await rename(from, to);
+    });
+    const receiving = service.receive(Readable.from([archiveOf([{ path: 'a.txt', body: 'x' }])]));
+    await moveStarted;
+
+    const stopping = service.stop();
+    release();
+
+    await expect(receiving).rejects.toBeInstanceOf(SourcesStoppingError);
+    await stopping;
+    expect(readdirSync(dir).sort()).toEqual(['.staging']);
+    expect(readdirSync(join(dir, '.staging'))).toEqual([]);
   });
 
   it('fails an upload whose client disconnected before extraction started', async () => {

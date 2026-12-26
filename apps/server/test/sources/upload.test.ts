@@ -2,11 +2,13 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SourceUploadedSchema, type ErrorBody } from '@its-hosted/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SourceLimits } from '../../src/config.js';
 import { MAX_PATH_BYTES } from '../../src/sources/extract.js';
+import { SourceService } from '../../src/sources/service.js';
 import { tempDir, testServer } from '../helpers.js';
 import { archiveOf, type TestEntry } from './archive.js';
 
@@ -16,9 +18,11 @@ const LIMITS: SourceLimits = {
   maxFiles: 10,
 };
 
-function setup(limits: SourceLimits = LIMITS) {
+function setup(limits: SourceLimits = LIMITS, sourceRename?: typeof rename) {
   const dir = tempDir();
-  const server = testServer([], { sources: { dir, limits } });
+  const server = testServer([], {
+    sources: { dir, limits, ...(sourceRename && { rename: sourceRename }) },
+  });
   const deploy = server.bearer('laptop', 'deploy');
   const upload = (payload: Buffer, headers: Record<string, string> = {}) =>
     server.app.inject({
@@ -72,6 +76,58 @@ describe('POST /v1/sources', () => {
       status: 201,
       input: null,
     });
+  });
+
+  it('answers 503 and stores nothing when the server stops while the folder is moved', async () => {
+    let moving!: () => void;
+    const moveStarted = new Promise<void>((resolve) => {
+      moving = resolve;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { app, upload, contents, store } = setup(LIMITS, async (from, to) => {
+      moving();
+      await released;
+      await rename(from, to);
+    });
+    let stopCalled!: () => void;
+    const stopping = new Promise<void>((resolve) => {
+      stopCalled = resolve;
+    });
+    const stop = SourceService.prototype.stop;
+    const spy = vi.spyOn(SourceService.prototype, 'stop').mockImplementation(function (
+      this: SourceService,
+    ) {
+      // `stop` marks the service as stopping before its first await.
+      const stopped = stop.call(this);
+      stopCalled();
+      return stopped;
+    });
+    try {
+      await app.ready();
+      const answering = upload(archiveOf([{ path: 'a.txt', body: 'x' }]));
+      await moveStarted;
+
+      const closing = app.close();
+      await stopping;
+      release();
+      const response = await answering;
+      await closing;
+
+      expect(response.statusCode).toBe(503);
+      expect(errorOf(response.body).code).toBe('interrupted');
+      expect(store.sources.ids()).toEqual([]);
+      expect(contents()).toEqual([]);
+      expect(store.audit.list().at(-1)).toMatchObject({
+        action: 'source.upload',
+        outcome: 'failed',
+        status: 503,
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('refuses parent traversal and writes nothing outside the staging folder', async () => {

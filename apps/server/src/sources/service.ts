@@ -31,6 +31,8 @@ export interface SourceServiceOptions {
   dir: string;
   limits: SourceLimits;
   onUnexpectedError?: SourceErrorHandler;
+  /** Moves an extracted folder to its final place. Injected so tests can pause the move. */
+  rename?: (from: string, to: string) => Promise<void>;
 }
 
 /** Extracted, in its final folder, but not stored yet. */
@@ -63,6 +65,7 @@ export class SourceService {
   readonly #clock: Clock;
   readonly #dir: string;
   readonly #onUnexpectedError: SourceErrorHandler;
+  readonly #rename: (from: string, to: string) => Promise<void>;
   readonly #stopping = new AbortController();
   readonly #active = new Set<Promise<unknown>>();
   #timer: NodeJS.Timeout | undefined;
@@ -74,6 +77,7 @@ export class SourceService {
     this.#dir = options.dir;
     this.limits = options.limits;
     this.#onUnexpectedError = options.onUnexpectedError ?? (() => {});
+    this.#rename = options.rename ?? rename;
   }
 
   /** The folder of a stored source. */
@@ -95,11 +99,14 @@ export class SourceService {
     this.#timer.unref();
   }
 
-  /** Stops the sweep, cuts running uploads short and waits until all background work has ended. */
+  /**
+   * Stops the sweep, cuts running uploads short and waits until all background work has ended,
+   * including work started while it waits, such as removing an upload that stopping cut short.
+   */
   async stop(): Promise<void> {
     this.#stopping.abort(new SourcesStoppingError('The server is stopping.'));
     clearInterval(this.#timer);
-    await Promise.allSettled(this.#active);
+    while (this.#active.size > 0) await Promise.allSettled(this.#active);
   }
 
   /**
@@ -107,12 +114,16 @@ export class SourceService {
    * upload leaves nothing behind. The caller stores the result with `commit`, or calls `discard`.
    */
   async receive(input: Readable): Promise<ReceivedSource> {
-    if (this.#stopping.signal.aborted) throw new SourcesStoppingError('The server is stopping.');
+    this.#throwIfStopping();
     return this.#track(this.#receive(input));
   }
 
-  /** Stores a received source. Synchronous: run it inside `reply.audited`. */
+  /**
+   * Stores a received source. Synchronous: run it inside `reply.audited`. Refused once the server
+   * is stopping; the caller then discards the source.
+   */
   commit(received: ReceivedSource, createdBy: string | null): Source {
+    this.#throwIfStopping();
     const record = {
       id: received.id,
       digest: received.digest,
@@ -154,16 +165,27 @@ export class SourceService {
     const staging = join(this.#dir, STAGING, id);
     await mkdir(join(this.#dir, STAGING), { recursive: true, mode: 0o700 });
     await mkdir(staging, { mode: 0o700 });
+    let result: ExtractResult;
     try {
-      const result = await extractArchive(input, staging, this.limits, this.#stopping.signal);
-      await rename(staging, this.pathOf(id));
-      return { id, ...result };
+      result = await extractArchive(input, staging, this.limits, this.#stopping.signal);
+      this.#throwIfStopping();
+      await this.#rename(staging, this.pathOf(id));
     } catch (error) {
       await rm(staging, { recursive: true, force: true });
       if (error instanceof SourceError) throw error;
       if (this.#stopping.signal.aborted) throw new SourcesStoppingError('The server is stopping.');
       throw error;
     }
+    // Stopping may have begun while the folder was moved: it must not be stored then.
+    if (this.#stopping.signal.aborted) {
+      await rm(this.pathOf(id), { recursive: true, force: true });
+      throw new SourcesStoppingError('The server is stopping.');
+    }
+    return { id, ...result };
+  }
+
+  #throwIfStopping(): void {
+    if (this.#stopping.signal.aborted) throw new SourcesStoppingError('The server is stopping.');
   }
 
   /**

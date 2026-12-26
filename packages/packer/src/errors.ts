@@ -14,19 +14,20 @@ export type PackErrorCode =
 export const LISTED_PATHS = 10;
 
 /**
- * The project cannot be packed. The paths are the developer's own and never leave their machine:
- * the MCP client shows them to the agent so it can fix the project.
+ * The project cannot be packed. The message is fixed text chosen by the packer and never contains
+ * a file name. File names are untrusted: they may hold control characters, misleading instructions
+ * or sensitive text. The first ones with the problem are kept apart in `paths`, as structured data
+ * that a client must present as untrusted text, escaped, and never as part of the message.
  */
 export class PackError extends Error {
   override readonly name = 'PackError';
   readonly code: PackErrorCode;
-  /** The first paths with the problem, relative to the project folder. */
+  /** The first paths with the problem, relative to the project folder. Untrusted text. */
   readonly paths: readonly string[];
 
   constructor(code: PackErrorCode, message: string, paths: readonly string[] = []) {
-    const listed = paths.slice(0, LISTED_PATHS);
-    super(listed.length === 0 ? message : `${message} First: ${listed.join(', ')}.`);
+    super(message);
     this.code = code;
-    this.paths = listed;
+    this.paths = Object.freeze(paths.slice(0, LISTED_PATHS));
   }
 }
