@@ -126,7 +126,9 @@ async function runHelper(options: {
   try {
     await container.start();
     await container.wait();
-    return (await container.logs({ stdout: true, stderr: true })).toString('utf8').trim();
+    const output: unknown = await container.logs({ stdout: true, stderr: true });
+    // The Docker client parses an answer that happens to be JSON, as most helpers print, instead of returning bytes.
+    return Buffer.isBuffer(output) ? output.toString('utf8').trim() : JSON.stringify(output);
   } finally {
     await container.remove({ force: true });
   }
@@ -319,7 +321,7 @@ describe('gateway from deploy/compose.yaml', () => {
     web = await engine.createService({
       ...base,
       service: 'web',
-      command: serve('echo web > /www/index.html'),
+      command: serve('echo web > /www/index.html && echo web-apiv2 > /www/apiv2'),
     });
     api = await engine.createService({
       ...base,
@@ -364,6 +366,8 @@ describe('gateway from deploy/compose.yaml', () => {
     expect(settings.privateBind).toBe(PRIVATE_BIND);
     expect(await (await fetch(`${base}/api/users`)).text()).toBe('api-users\n');
     expect(await (await fetch(`${base}/`)).text()).toBe('web\n');
+    // Whole segments: `/apiv2` is not below `/api`.
+    expect(await (await fetch(`${base}/apiv2`)).text()).toBe('web-apiv2\n');
     await expect(fetch(`http://127.0.0.1:${APP_PORT}/`)).rejects.toThrow();
   });
 

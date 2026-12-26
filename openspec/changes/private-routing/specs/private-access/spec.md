@@ -20,11 +20,15 @@ Each app with a routed service SHALL keep the same private port across releases,
 - **THEN** the app moves to a free port in the range before the gateway is rebuilt, and when too few ports are free no app moves and the server refuses to start
 
 ### Requirement: Path routing
-The gateway SHALL send a request to the service with the longest matching route.
+The gateway SHALL send a request to the service with the longest matching route. A route matches its own path and every path below it, in whole segments.
 
 #### Scenario: Back end route
 - **WHEN** `/api/users` is requested and routes `/` and `/api` exist
 - **THEN** the `/api` service receives `/api/users`
+
+#### Scenario: Path that only starts with the same letters
+- **WHEN** `/apiv2` is requested and routes `/` and `/api` exist
+- **THEN** the `/` service receives `/apiv2`
 
 ### Requirement: Recovery
 The gateway configuration SHALL be rebuilt from stored state when the server starts.
