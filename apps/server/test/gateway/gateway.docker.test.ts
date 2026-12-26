@@ -58,7 +58,7 @@ const PRIVATE_BIND = hostAddress();
 
 function compose(
   args: string[],
-  settings: { privatePorts?: string } = {},
+  settings: { privatePorts?: string; privateBind?: string } = {},
 ): Promise<{ stdout: string }> {
   return run(
     'docker',
@@ -67,7 +67,7 @@ function compose(
       env: {
         ...process.env,
         ITS_HOSTED_PRIVATE_PORTS: settings.privatePorts ?? PRIVATE_PORTS,
-        ITS_HOSTED_PRIVATE_BIND: PRIVATE_BIND,
+        ITS_HOSTED_PRIVATE_BIND: settings.privateBind ?? PRIVATE_BIND,
       },
       maxBuffer: 16 * 1024 * 1024,
     },
@@ -348,6 +348,17 @@ describe('gateway from deploy/compose.yaml', () => {
     await compose(['down', '--volumes', '--timeout', '1']);
     if (network !== undefined) await engine.removeNetwork(network.id);
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('publishes the private ports on IPv6 loopback when that is the private bind', async () => {
+    const { stdout } = await compose(['config', '--format', 'json'], { privateBind: '::1' });
+    const ipv6 = JSON.parse(stdout) as ComposeModel;
+
+    // Compose splits `::1:<port>:<port>` at the last two colons, so the address needs no brackets.
+    expect(ipv6.services['gateway']?.ports?.map((port) => port.host_ip)).toEqual(
+      Array<string>(5).fill('::1'),
+    );
+    expect(checkCompose(ipv6)).toEqual([]);
   });
 
   it('accepts the generated configuration and reports it back unchanged', async () => {
