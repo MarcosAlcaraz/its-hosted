@@ -57,6 +57,8 @@ exec /usr/sbin/sshd -D -e -p "$SSH_PORT" -o ListenAddress=127.0.0.1
 
 let env: Record<string, string>;
 let apiPort: number;
+/** The installation of this test. Nothing of another one is removed. */
+let instanceId: string | undefined;
 
 async function docker(...args: string[]): Promise<string> {
   const { stdout } = await run('docker', args, { maxBuffer: 64 * 1024 * 1024 });
@@ -103,13 +105,22 @@ beforeAll(async () => {
   await docker('build', '--quiet', '-f', join(ROOT, 'deploy/Dockerfile'), '-t', SERVER_IMAGE, ROOT);
   await compose(['up', '--detach'], { env });
   await untilHealthy();
+  const script = `import { openDataStore } from '/app/dist/start.js';
+    const store = openDataStore(process.env.ITS_HOSTED_DATA_DIR);
+    console.log(store.installation.instanceId());
+    store.close();`;
+  const node = ['node', '--input-type=module', '--eval', script];
+  instanceId = (await compose(['exec', '--no-TTY', 'server', ...node], { env })).stdout.trim();
+  expect(instanceId).not.toBe('');
 }, TIMEOUT_MS);
 
 afterAll(async () => {
-  const listed = async (...args: string[]): Promise<string[]> =>
-    (await docker(...args, '--quiet', '--filter', `label=${LABELS.instance}`))
-      .split('\n')
-      .filter(Boolean);
+  const listed = async (...args: string[]): Promise<string[]> => {
+    // Without it the server never got ready, so it created nothing.
+    if (!instanceId) return [];
+    const filter = `label=${LABELS.instance}=${instanceId}`;
+    return (await docker(...args, '--quiet', '--filter', filter)).split('\n').filter(Boolean);
+  };
   await docker('rm', '--force', '--volumes', SSHD).catch(() => {});
   // The server first, so it does not bring back what is removed here.
   await compose(['rm', '--stop', '--force', 'server'], { env });
