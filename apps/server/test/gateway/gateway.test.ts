@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+import { get } from 'node:http';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -25,13 +27,16 @@ import {
   type RunningCheck,
 } from '../../src/gateway/probe.js';
 import { ServerLockedError } from '../../src/lock.js';
+import { stopOnSignals } from '../../src/shutdown.js';
 import {
   STOP_TIMEOUT_MS,
   prepareServer,
   startServer,
+  type StartOptions,
   type PreparedServer,
 } from '../../src/start.js';
 import { Store } from '../../src/store/store.js';
+import { TokenService } from '../../src/tokens.js';
 import { fakeSystem, fakeTimer, logCapture, tempDir, type FakeTimer } from '../helpers.js';
 import { FakeCaddy } from './fake-caddy.js';
 import { INSTANCE, NETWORK, SETTINGS } from './settings.js';
@@ -994,6 +999,13 @@ describe('server start', () => {
     expect(JSON.stringify(await loaded)).toContain('app-blog');
   });
 
+  /** Lets the server work until `done` holds, or for long enough to show that it does not. */
+  async function turns(done: () => boolean): Promise<void> {
+    for (let turn = 0; turn < 200 && !done(); turn++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+
   /**
    * An installation where a previous run stored a route for blog and for shop, with Docker after Caddy was recreated:
    * Caddy holds its fixed addresses and has joined no release network yet. Networks it joins stay joined.
@@ -1050,7 +1062,7 @@ describe('server start', () => {
         };
       },
     } as unknown as DockerClient;
-    const start = async (): Promise<PreparedServer> => {
+    const start = async (options: Partial<StartOptions> = {}): Promise<PreparedServer> => {
       const result = await startServer({
         env,
         stderr: () => {},
@@ -1058,6 +1070,7 @@ describe('server start', () => {
         timer: fakeTimer(),
         gatewayAdmin: caddy.client(),
         docker,
+        ...options,
       });
       if (!result.ok) throw new Error('The server did not start.');
       cleanups.push(() => result.server.close());
@@ -1086,11 +1099,6 @@ describe('server start', () => {
     const gate = Promise.withResolvers<void>();
     joins.ready = gate.promise;
     const first = await start();
-    const turns = async (done: () => boolean): Promise<void> => {
-      for (let turn = 0; turn < 200 && !done(); turn++) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-    };
     await turns(() => requests.length === 2);
 
     let closed = false;
@@ -1117,6 +1125,97 @@ describe('server start', () => {
       'inspect its-hosted-gateway-1',
       `connect caddy-id to ${NETWORK_R2} after 0 loads`,
     ]);
+  });
+
+  it('keeps its process and lock past the time to stop while Docker joins a network, and the next server finds it joined', async () => {
+    const { caddy, env, requests, joined, joins, start } = await recreatedCaddy({
+      blog: NETWORK,
+      shop: NETWORK_R2,
+    });
+    const gate = Promise.withResolvers<void>();
+    joins.ready = gate.promise;
+    // A request that does not end: only the time to stop ends this process.
+    const request = Promise.withResolvers<void>();
+    const requested = Promise.withResolvers<void>();
+    const signals = new EventEmitter();
+    const timer = fakeTimer();
+    const exits: number[] = [];
+    const first = await start({
+      timer,
+      routes: [
+        (v1) =>
+          v1.get('/slow', { config: { scope: 'read' } }, async () => {
+            requested.resolve();
+            await request.promise;
+            return {};
+          }),
+      ],
+      onPrepared: (server) =>
+        stopOnSignals(server, { signals, timer, exit: (code) => exits.push(code) }),
+    });
+    const { token } = new TokenService(first.store, timer).create('laptop', 'read');
+    // Its own connection, which ends with the answer.
+    get(`http://127.0.0.1:${env.ITS_HOSTED_API_PORT}/v1/slow`, {
+      agent: false,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    await requested.promise;
+    await turns(() => requests.length === 2);
+    const locked = (): void =>
+      expect(() => prepareServer(loadConfig(env), { system: fakeSystem })).toThrow(
+        ServerLockedError,
+      );
+
+    signals.emit('SIGTERM');
+    timer.advance(STOP_TIMEOUT_MS);
+    signals.emit('SIGTERM');
+    signals.emit('SIGINT');
+    timer.advance(10 * STOP_TIMEOUT_MS);
+    await turns(() => exits.length > 0);
+    expect(exits).toEqual([]);
+    locked();
+
+    gate.resolve();
+    await turns(() => exits.length > 0);
+    // Docker has made the join and got no other request. The process ends here, and only that releases the lock.
+    expect(exits).toEqual([1]);
+    expect(Object.keys(joined)).toEqual(['edge', 'control', 'blog']);
+    expect(requests).toHaveLength(2);
+    locked();
+    request.resolve();
+    await first.close();
+
+    const loaded = caddy.nextLoad();
+    await start();
+    expect(JSON.stringify(await loaded)).toContain('app-shop');
+    expect(requests.slice(2)).toEqual([
+      'inspect its-hosted-gateway-1',
+      `connect caddy-id to ${NETWORK_R2} after 0 loads`,
+    ]);
+  });
+
+  it('stops at a signal that comes while it starts', async () => {
+    const { env } = await recreatedCaddy({});
+    const signals = new EventEmitter();
+    const exits: number[] = [];
+    await startServer({
+      env,
+      stderr: () => {},
+      system: fakeSystem,
+      timer: fakeTimer(),
+      onPrepared: (server) => {
+        stopOnSignals(server, {
+          signals,
+          timer: fakeTimer(),
+          exit: (code) => exits.push(code),
+        });
+        signals.emit('SIGTERM');
+      },
+    });
+    await turns(() => exits.length > 0);
+
+    expect(exits).toEqual([0]);
+    await prepareServer(loadConfig(env), { system: fakeSystem }).close();
   });
 
   it('moves apps into a changed private port range before it rebuilds the gateway', async () => {

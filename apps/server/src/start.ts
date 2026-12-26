@@ -69,7 +69,16 @@ export interface PreparedServer {
   store: Store;
   /** `null` when no gateway is configured. Started by `startServer`. */
   gateway: Gateway | null;
+  /**
+   * Stops all work, waits for it, then closes the store and releases the lock of the data directory. A second call waits
+   * for the first one.
+   */
   close(): Promise<void>;
+  /**
+   * For a process that has to end before `close` has: from now on nothing is changed in Docker any more, and once this
+   * resolves, Docker has made or refused every change that was sent. Until then the process must keep its lock.
+   */
+  settle(): Promise<void>;
 }
 
 /**
@@ -158,19 +167,19 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
     if (moved > 0) {
       app.log.warn({ apps: moved }, 'apps moved to a private port inside ITS_HOSTED_PRIVATE_PORTS');
     }
-    return {
-      app,
-      store: opened,
-      gateway,
-      close: async () => {
-        try {
-          await app.close();
-        } finally {
-          opened.close();
-          lock.release();
-        }
-      },
+    const settle = async (): Promise<void> => docker?.engine.settle();
+    const close = async (): Promise<void> => {
+      try {
+        await app.close();
+      } finally {
+        // Also when something failed to stop: what it was changing in Docker still has to end first.
+        await settle();
+        opened.close();
+        lock.release();
+      }
     };
+    let closing: Promise<void> | undefined;
+    return { app, store: opened, gateway, settle, close: () => (closing ??= close()) };
   } catch (error) {
     store?.close();
     lock.release();
@@ -227,14 +236,17 @@ function reconcilePorts(store: Store, clock: Clock, config: Config): number {
 }
 
 /**
- * How long the server takes at most to stop: shorter than the 10 seconds Docker waits before it kills a container.
- * The gateway's restoration after a cancelled change has its own, shorter deadline (`DEFAULT_RESTORE_TIMEOUT_MS`).
+ * How long the work of the server gets to end when it stops. After that only the changes that Docker is still making are
+ * waited for (`stopOnSignals`), so the deploy file gives the server's container more time than this. The gateway's
+ * restoration after a cancelled change has its own, shorter deadline (`DEFAULT_RESTORE_TIMEOUT_MS`).
  */
 export const STOP_TIMEOUT_MS = 8_000;
 
 export interface StartOptions extends PrepareOptions {
   env: Readonly<Record<string, string | undefined>>;
   stderr: (text: string) => void;
+  /** Gets the server before it starts to work, so a signal can stop it from then on, also while it starts. */
+  onPrepared?: (server: PreparedServer) => void;
 }
 
 export type StartResult = { ok: true; server: PreparedServer } | { ok: false; exitCode: number };
@@ -248,6 +260,7 @@ export async function startServer(options: StartOptions): Promise<StartResult> {
   try {
     const config = loadConfig(options.env);
     server = prepareServer(config, options);
+    options.onPrepared?.(server);
     await server.app.listen({ host: config.api.host, port: config.api.port });
     // Loads the routes of every running app, also when Caddy started empty, and keeps checking in the background.
     void server.gateway?.start();

@@ -50,6 +50,9 @@ Cambia las subredes solo si chocan con una red que ya usas.
   configuración, y pasa las mismas comprobaciones. No deshace los cambios en una base de datos externa.
 - Una app parada sigue parada cuando el servidor se reinicia, y conserva su dirección.
 - Un contenedor que se para tiene 5 segundos para terminar por sí mismo. Después Docker lo termina.
+- El servidor de It's Hosted se para en unos segundos. Solo espera más mientras Docker sigue haciendo un cambio, hasta los
+  2 minutos de `stop_grace_period`. No lo mates antes: el siguiente servidor podría arrancar antes de que el cambio esté
+  hecho.
 
 ## Eliminar una app
 

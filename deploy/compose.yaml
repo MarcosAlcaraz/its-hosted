@@ -9,6 +9,9 @@ services:
     # Built and published by the installer (milestone 2). Until then, build it and set ITS_HOSTED_SERVER_IMAGE.
     image: ${ITS_HOSTED_SERVER_IMAGE:-its-hosted/server:dev}
     restart: unless-stopped
+    # The server ends its work within 8 seconds, but waits longer for a change that Docker is still making. Killing it
+    # earlier would let the next server start while Docker still changes something.
+    stop_grace_period: 2m
     environment:
       # Inside the container. The API is published on the host's loopback only (see `ports`).
       ITS_HOSTED_API_HOST: 0.0.0.0

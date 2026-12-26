@@ -19,6 +19,7 @@ import {
 } from './engine.js';
 import {
   EngineError,
+  engineSettled,
   isEngineError,
   joinFailure,
   leaveFailure,
@@ -139,12 +140,20 @@ export class DockerContainerEngine implements ContainerEngine {
   readonly instanceId: string;
   readonly policy: ContainerPolicy;
   private readonly docker: DockerClient;
+  /** The changes that Docker has not answered yet. */
+  private readonly changes = new Set<Promise<unknown>>();
+  private settling = false;
 
   constructor(options: DockerEngineOptions) {
     assertValidInstanceId(options.instanceId);
     this.instanceId = options.instanceId;
     this.policy = new ContainerPolicy(options.instanceId, options);
     this.docker = options.client ?? new Docker();
+  }
+
+  async settle(): Promise<void> {
+    this.settling = true;
+    await Promise.allSettled(this.changes);
   }
 
   async createNetwork(scope: NetworkScope): Promise<NetworkSummary> {
@@ -157,7 +166,7 @@ export class DockerContainerEngine implements ContainerEngine {
       throw new EngineError('conflict', `Network ${name} already exists.`);
     }
     const labels = ownLabels(this.instanceId, { app, release });
-    const created = await this.run(`create network ${name}`, () =>
+    const created = await this.change(`create network ${name}`, () =>
       this.docker.createNetwork({
         Name: name,
         Driver: 'bridge',
@@ -200,7 +209,7 @@ export class DockerContainerEngine implements ContainerEngine {
     if (attached || Object.keys(network.Containers ?? {}).length > 0) {
       throw new EngineError('conflict', `Network ${network.Name} still has containers attached.`);
     }
-    await this.run(`remove network ${network.Name}`, () =>
+    await this.change(`remove network ${network.Name}`, () =>
       this.docker.getNetwork(network.Id).remove(),
     );
   }
@@ -245,7 +254,7 @@ export class DockerContainerEngine implements ContainerEngine {
         }
         if (joined.has(id)) continue;
         signal?.throwIfAborted();
-        await this.run('join the gateway to a release network', () =>
+        await this.change('join the gateway to a release network', () =>
           this.docker.getNetwork(id).connect({ Container: info.Id }),
         );
         joined.add(id);
@@ -300,7 +309,7 @@ export class DockerContainerEngine implements ContainerEngine {
           throw notUpstreamNetwork(id);
         }
         signal?.throwIfAborted();
-        await this.run('take the gateway out of a release network', () =>
+        await this.change('take the gateway out of a release network', () =>
           this.docker.getNetwork(id).disconnect({ Container: info.Id }),
         );
       } catch (error) {
@@ -328,7 +337,7 @@ export class DockerContainerEngine implements ContainerEngine {
     }
     // Docker gets the inspected id, not the reusable name: if the network is replaced after the check, creation fails.
     const definition = this.policy.bindNetwork(unbound, network.Id);
-    const created = await this.run(
+    const created = await this.change(
       `create container ${definition.name}`,
       () => this.docker.createContainer(definition),
       {
@@ -400,17 +409,21 @@ export class DockerContainerEngine implements ContainerEngine {
     this.policy.assertStartable(info, idOrName, options.limits);
     await this.assertPlainVolumes(info, idOrName);
     await this.assertOnReleaseNetwork(info, idOrName);
-    await this.run(`start container ${idOrName}`, () => this.docker.getContainer(info.Id).start(), {
-      alreadyDone: true,
-      notFound: `Container ${idOrName} or its release network no longer exists.`,
-    });
+    await this.change(
+      `start container ${idOrName}`,
+      () => this.docker.getContainer(info.Id).start(),
+      {
+        alreadyDone: true,
+        notFound: `Container ${idOrName} or its release network no longer exists.`,
+      },
+    );
   }
 
   async stopContainer(idOrName: string, options: StopOptions = {}): Promise<void> {
     const timeout = options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS;
     checkStopTimeout(timeout);
     const info = await this.ownedContainer(idOrName);
-    await this.run(
+    await this.change(
       `stop container ${idOrName}`,
       () => this.docker.getContainer(info.Id).stop({ t: timeout }),
       { alreadyDone: true },
@@ -422,7 +435,7 @@ export class DockerContainerEngine implements ContainerEngine {
     if (info.State.Running && !options.force) {
       throw runningConflict(idOrName);
     }
-    await this.run(
+    await this.change(
       `remove container ${idOrName}`,
       () => this.docker.getContainer(info.Id).remove({ force: options.force ?? false }),
       { conflict: runningConflict(idOrName) },
@@ -480,7 +493,7 @@ export class DockerContainerEngine implements ContainerEngine {
     );
     this.assertOwned(image.Config?.Labels, 'Image', idOrName);
     // Without `noprune`, Docker also deletes untagged parent images, whose labels were never checked.
-    await this.run(
+    await this.change(
       `remove image ${idOrName}`,
       () => this.docker.getImage(image.Id).remove({ noprune: true }),
       { conflict: `Image ${idOrName} is used by a container or has several tags.` },
@@ -583,6 +596,31 @@ export class DockerContainerEngine implements ContainerEngine {
       signal?.throwIfAborted();
       throw error;
     }
+  }
+
+  /**
+   * Sends a change to Docker. Every call that changes something goes through here, so `settle` knows it. Its checks have
+   * been made by then: after `settle` began, nothing is sent any more, however late Docker answers a check.
+   */
+  private change<T>(
+    action: string,
+    call: () => Promise<T>,
+    on?: { notFound?: string; conflict?: string | EngineError; alreadyDone?: boolean },
+  ): Promise<T> {
+    return this.run(
+      action,
+      async () => {
+        if (this.settling) throw engineSettled();
+        const sent = call();
+        this.changes.add(sent);
+        try {
+          return await sent;
+        } finally {
+          this.changes.delete(sent);
+        }
+      },
+      on,
+    );
   }
 
   /** Runs a Docker call and turns its failures into engine errors without passing Docker's text through. */

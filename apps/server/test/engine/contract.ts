@@ -70,6 +70,22 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
       ...overrides,
     });
 
+    it('changes nothing any more once settled, and still reads', async () => {
+      const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+      const { id } = await engine.createService(service());
+
+      await engine.settle();
+
+      await expectEngineError(engine.startContainer(id), 'engine_failed');
+      await expectEngineError(engine.removeContainer(id), 'engine_failed');
+      await expectEngineError(
+        engine.createNetwork({ app: 'shop', release: 'r2' }),
+        'engine_failed',
+      );
+      expect(await engine.inspectContainer(id)).toMatchObject({ state: 'created' });
+      expect((await engine.listNetworks()).map((n) => n.id)).toEqual([network.id]);
+    });
+
     describe('networks', () => {
       it('creates, lists and removes a release network', async () => {
         const network = await engine.createNetwork({ app: 'shop', release: 'r1' });

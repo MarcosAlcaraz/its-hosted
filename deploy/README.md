@@ -47,6 +47,8 @@ Change the subnets only if they clash with a network you already use.
   through the same checks. It does not undo changes in an external database.
 - A stopped app stays stopped when the server restarts, and keeps its address.
 - A container that is stopped gets 5 seconds to end by itself. Then Docker ends it.
+- The It's Hosted server stops within a few seconds. Only while Docker is still making a change does it wait longer, up to
+  the 2 minutes of `stop_grace_period`. Do not kill it earlier: the next server could start before the change is made.
 
 ## Delete an app
 

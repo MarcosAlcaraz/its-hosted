@@ -57,6 +57,14 @@ export function releaseNetworkReplaced(container: string): EngineError {
   );
 }
 
+export function engineSettled(): EngineError {
+  return new EngineError(
+    'engine_failed',
+    'Docker was not asked to change anything: the server is stopping.',
+    'Try again once the server has started.',
+  );
+}
+
 export function notGateway(): EngineError {
   return new EngineError(
     'conflict',

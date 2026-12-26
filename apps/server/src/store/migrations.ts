@@ -3,6 +3,8 @@ export interface Migration {
   version: number;
   name: string;
   sql: string;
+  /** Columns to add before `sql` runs, unless the table has them already. */
+  columns?: readonly { table: string; name: string; definition: string }[];
 }
 
 /** Never edit an applied migration: add a new one with the next number. */
@@ -183,13 +185,14 @@ export const MIGRATIONS: readonly Migration[] = [
   {
     version: 7,
     name: 'checked releases and image digests',
-    sql: `
-      -- 1 once the network and containers of the release passed their checks. Recording others sets it back to 0. Nothing
-      -- says whether those of an earlier version did, so they start at 0 and the server checks them again.
-      ALTER TABLE releases ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
-
-      -- The digest of the image's manifest: the id Docker gives the image in its containerd image store.
-      ALTER TABLE builds ADD COLUMN image_digest TEXT;
-    `,
+    // Some databases of version 6 have both columns: for a while, that migration made them itself.
+    columns: [
+      // 1 once the network and containers of the release passed their checks. Recording others sets it back to 0. When the
+      // column is new, nothing says whether they did, so they start at 0 and the server checks them again.
+      { table: 'releases', name: 'checked', definition: 'INTEGER NOT NULL DEFAULT 0' },
+      // The digest of the image's manifest: the id Docker gives the image in its containerd image store.
+      { table: 'builds', name: 'image_digest', definition: 'TEXT' },
+    ],
+    sql: '',
   },
 ];

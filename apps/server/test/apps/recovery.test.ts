@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Operation, ReleaseState } from '@its-hosted/contracts';
@@ -448,10 +449,10 @@ describe('a restart after a crash', () => {
 });
 
 describe('an upgrade of the database', () => {
-  /** Copies a database into a new one with the schema that a server of an earlier version would have made. */
-  function copyToVersion(version: number, source: string, target: string): void {
-    Store.open(target, { migrations: MIGRATIONS.slice(0, version) }).close();
+  /** Copies the data of `source` into a new database with a schema that a server of an earlier version made. */
+  function copyToSchema(schema: string, source: string, target: string): void {
     const db = new DatabaseSync(target);
+    db.exec(readFileSync(new URL(`./databases/${schema}`, import.meta.url), 'utf8'));
     db.exec('PRAGMA foreign_keys = OFF');
     db.prepare('ATTACH ? AS source').run(source);
     const tables = db
@@ -468,31 +469,60 @@ describe('an upgrade of the database', () => {
     db.close();
   }
 
-  it('from version 6 checks the live releases again, keeps their traffic and deploys', async () => {
-    const world = newWorld();
-    const open = (name: string): Store => {
-      const store = Store.open(join(world.dir, name));
-      onTestFinished(() => store.close());
-      return store;
-    };
-    const first = await startApps({ world: { ...world, store: open('current.db') } });
-    await first.live();
-    await first.live();
-    const present = (await first.engine.listContainers()).map(({ id }) => id);
-    await first.app.close();
-    copyToVersion(6, join(world.dir, 'current.db'), join(world.dir, 'earlier.db'));
+  const DIGEST = `sha256:${'d'.repeat(64)}`;
 
-    const store = open('earlier.db');
-    expect(store.schemaVersion).toBe(MIGRATIONS.length);
-    expect(store.apps.live('shop')).toMatchObject({ name: 'r2', checked: false });
-    const second = await startApps({ world: { ...world, store } });
-    await until(second.timer, () => store.apps.live('shop')?.checked === true);
+  /**
+   * Version 6 exists with and without the columns that version 7 needs. Only a server that had them could store whether
+   * the live release passed its checks; one that did not, or that had not checked it yet, leaves it to be checked again.
+   */
+  it.each([
+    { schema: 'version-6.sql', stored: 1, checked: false, digest: null },
+    { schema: 'version-6-with-columns.sql', stored: 0, checked: false, digest: DIGEST },
+    { schema: 'version-6-with-columns.sql', stored: 1, checked: true, digest: DIGEST },
+  ])(
+    'from $schema, where checked was $stored, recovers the live release, keeps its traffic and deploys',
+    async ({ schema, stored, checked, digest }) => {
+      const world = newWorld();
+      const current = join(world.dir, 'current.db');
+      const earlier = join(world.dir, 'earlier.db');
+      const open = (path: string): Store => {
+        const store = Store.open(path);
+        onTestFinished(() => store.close());
+        return store;
+      };
+      const first = await startApps({ world: { ...world, store: open(current) } });
+      await first.live();
+      await first.live();
+      const present = (await first.engine.listContainers()).map(({ id }) => id);
+      await first.app.close();
+      // A container that ended meanwhile, so there is something to recover.
+      const web = present[0] === undefined ? undefined : world.host.containers.get(present[0]);
+      if (web === undefined) throw new Error('No container.');
+      web.state = 'exited';
+      const db = new DatabaseSync(current);
+      db.prepare("UPDATE releases SET checked = ? WHERE state = 'live'").run(stored);
+      db.prepare('UPDATE builds SET image_digest = ?').run(DIGEST);
+      const builds = db.prepare('SELECT id FROM builds').all() as { id: string }[];
+      db.close();
+      copyToSchema(schema, current, earlier);
 
-    expect(second.prober.checks).toEqual(['http web', 'http api/healthz']);
-    expect(second.caddy.reaches('r2', 'web')).toBe(true);
-    expect((await second.engine.listContainers()).map(({ id }) => id)).toEqual(present);
-    expect(await second.live()).toBe('r3');
-  });
+      const store = open(earlier);
+      expect(store.schemaVersion).toBe(MIGRATIONS.length);
+      expect(store.apps.live('shop')).toMatchObject({ name: 'r2', checked });
+      expect(builds).toHaveLength(4);
+      for (const { id } of builds) expect(store.builds.get(id)?.imageDigest).toBe(digest);
+      const second = await startApps({ world: { ...world, store } });
+      await until(second.timer, () => store.apps.live('shop')?.checked === true);
+      let turns = 0;
+      await until(second.timer, () => ++turns > 200);
+
+      expect(second.prober.checks).toEqual(checked ? [] : ['http web', 'http api/healthz']);
+      expect(second.caddy.reaches('r2', 'web')).toBe(true);
+      expect((await second.engine.listContainers()).map(({ id }) => id)).toEqual(present);
+      expect(await containers(second)).toEqual(['r2 api running', 'r2 web running']);
+      expect(await second.live()).toBe('r3');
+    },
+  );
 });
 
 describe('a stop of the server', () => {

@@ -373,6 +373,42 @@ describe('DockerContainerEngine requests', () => {
     expect(client.changes).toEqual([`create container ${created.name}`]);
   });
 
+  it('settles once Docker answered the changes it was sent, and sends none whose checks end later', async () => {
+    const { client, engine } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const unused = await engine.createNetwork({ app: 'shop', release: 'r2' });
+    const change = Promise.withResolvers<void>();
+    const check = Promise.withResolvers<void>();
+    const create = client.createContainer.bind(client);
+    const sent = vi.spyOn(client, 'createContainer').mockImplementation(async (options) => {
+      await change.promise;
+      return create(options);
+    });
+    const checked = vi.spyOn(client, 'listContainers').mockImplementation(async () => {
+      await check.promise;
+      return [];
+    });
+    client.changes.length = 0;
+    const creating = engine.createService(spec);
+    const removing = expectEngineError(engine.removeNetwork(unused.id), 'engine_failed');
+    await vi.waitFor(() => {
+      expect(sent).toHaveBeenCalled();
+      expect(checked).toHaveBeenCalled();
+    });
+
+    let settled = false;
+    const settling = engine.settle().then(() => (settled = true));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(settled).toBe(false);
+    change.resolve();
+    await settling;
+    const { name } = await creating;
+    check.resolve();
+    await removing;
+
+    expect(client.changes).toEqual([`create container ${name}`]);
+  });
+
   it('removes an image without pruning its untagged parents', async () => {
     const { client, engine, instanceId } = setup();
     client.images.push({ id: 'sha256:i', name: 'shop-web:1', labels: ownLabels(instanceId) });

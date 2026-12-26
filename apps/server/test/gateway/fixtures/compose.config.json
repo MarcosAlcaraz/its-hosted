@@ -1,5 +1,5 @@
 {
-  "source": "5c415c86d1143a4b4013462f9f3e18e37dce58a9263ec65595f22402c0e26244",
+  "source": "44d75f1db79482a4dc4bdcb150d85f2f31120cf23391fa098fdf6bac6bf881f0",
   "config": {
     "name": "its-hosted",
     "networks": {
@@ -798,6 +798,7 @@
           "api": {},
           "control": {}
         },
+        "stop_grace_period": "2m0s",
         "volumes": [
           {
             "type": "volume",

@@ -131,6 +131,7 @@ function migrate(db: DatabaseSync, migrations: readonly Migration[]): void {
   for (const migration of migrations.slice(current)) {
     try {
       inTransaction(db, () => {
+        addMissingColumns(db, migration.columns ?? []);
         db.exec(migration.sql);
         db.exec(`PRAGMA user_version = ${migration.version}`);
       });
@@ -139,6 +140,14 @@ function migrate(db: DatabaseSync, migrations: readonly Migration[]): void {
         cause: error,
       });
     }
+  }
+}
+
+function addMissingColumns(db: DatabaseSync, columns: NonNullable<Migration['columns']>): void {
+  for (const { table, name, definition } of columns) {
+    const present = db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?');
+    if (present.get(table, name) !== undefined) continue;
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }
 }
 

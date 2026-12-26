@@ -86,6 +86,13 @@ export interface RemoveOptions {
 export interface ContainerEngine {
   readonly instanceId: string;
 
+  /**
+   * Ends the use of this engine: refuses every change from now on, and resolves once Docker has answered those that were
+   * already sent, however long it takes. Never rejects. The server calls it before it gives up its lock, so the next
+   * server never meets a change it did not ask for. Reads are not waited for.
+   */
+  settle(): Promise<void>;
+
   /** Creates the network of one release. Its services find each other by service name. */
   createNetwork(scope: NetworkScope): Promise<NetworkSummary>;
   listNetworks(filter?: LabelFilter): Promise<NetworkSummary[]>;
