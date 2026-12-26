@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Scope } from '@its-hosted/contracts';
 import type { FastifyInstance } from 'fastify';
 import { afterEach } from 'vitest';
-import { buildApp, type RouteModule } from '../src/app.js';
+import { buildApp, type AppOptions, type RouteModule } from '../src/app.js';
 import type { Clock } from '../src/clock.js';
 import { Store } from '../src/store/store.js';
 import type { SystemInfo } from '../src/system.js';
@@ -64,10 +64,13 @@ export interface TestServer {
 }
 
 /** An app on an in-memory store, closed after the current test. */
-export function testServer(routes: readonly RouteModule[] = []): TestServer {
+export function testServer(
+  routes: readonly RouteModule[] = [],
+  options: Pick<AppOptions, 'sources'> = {},
+): TestServer {
   const store = Store.open(':memory:');
   const clock = fakeClock();
-  const app = buildApp({ store, clock, system: fakeSystem, version: '1.2.3', routes });
+  const app = buildApp({ store, clock, system: fakeSystem, version: '1.2.3', routes, ...options });
   const tokens = new TokenService(store, clock);
   afterEach(async () => {
     await app.close();
