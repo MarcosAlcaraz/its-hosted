@@ -1,6 +1,8 @@
-import { FAILURE_LINES, type BuildFailure } from '@its-hosted/contracts';
-import { replaceTokenValues, TokenRedactor } from '../redact.js';
+import { FAILURE_LINES, sanitize, type BuildFailure } from '@its-hosted/contracts';
+import { TokenRedactor } from '../redact.js';
 import type { StoredLog } from '../store/builds.js';
+
+export { sanitize } from '@its-hosted/contracts';
 
 /** Default size of a stored build log. */
 export const MAX_LOG_BYTES = 1024 * 1024;
@@ -9,23 +11,6 @@ const HEAD_SHARE = 0.25;
 /** Longest line, in characters, in a failure summary. The full line stays in the log. */
 const MAX_SUMMARY_LINE = 1000;
 const MAX_STEP = 512;
-
-// Terminal escapes, other control characters and bidirectional overrides. The log is shown to
-// people and agents: it must not move a cursor or reorder the text it is shown in.
-// eslint-disable-next-line no-control-regex
-const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
-// eslint-disable-next-line no-control-regex
-const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
-
-/**
- * The text without escapes and control characters, with `\n` as the only line break, and without
- * client token values, also those that removing a control character joined together.
- */
-export function sanitize(text: string): string {
-  return replaceTokenValues(
-    text.replace(ESCAPES, '').replace(/\r\n?/g, '\n').replace(CONTROLS, ''),
-  );
-}
 
 /** Smallest stored log: room for the marker line and some output on each side of it. */
 export const MIN_LOG_BYTES = 256;

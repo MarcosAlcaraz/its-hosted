@@ -1,22 +1,21 @@
 import { isDeepStrictEqual } from 'node:util';
-import { isSecret } from '@its-hosted/contracts';
+import {
+  isSecret,
+  REDACTED,
+  replaceTokenValues,
+  schemaDef,
+  unwrapSchema,
+} from '@its-hosted/contracts';
 import type { z } from 'zod';
 
-export const REDACTED = '[redacted]';
+export { describeIssue, REDACTED, replaceTokenValues } from '@its-hosted/contracts';
+
 /** Stands for every field the schema does not declare. */
 export const UNKNOWN_FIELDS = '(unknown fields)';
 const MAX_STRING = 256;
 
-/** Client token values, wherever they appear in a text. */
-const TOKEN_VALUES = /ih_[A-Za-z0-9_-]{43}/g;
-
 /** The end of a text that more text could still turn into a token value. */
 const TOKEN_START = /i(?:h(?:_[A-Za-z0-9_-]{0,42})?)?$/;
-
-/** Replaces client token values in a text, whatever its length. */
-export function replaceTokenValues(text: string): string {
-  return text.replace(TOKEN_VALUES, REDACTED);
-}
 
 /** Whether a text has a client token value somewhere in it. */
 export function hasTokenValue(text: string): boolean {
@@ -71,31 +70,6 @@ const SCALAR_TYPES = new Set([
   'template_literal',
 ]);
 
-interface SchemaDef {
-  type: string;
-  innerType?: z.ZodType;
-  in?: z.ZodType;
-  out?: z.ZodType;
-  shape?: Record<string, z.ZodType>;
-  element?: z.ZodType;
-  options?: readonly z.ZodType[];
-}
-
-function defOf(schema: z.ZodType): SchemaDef {
-  return (schema as unknown as { _zod: { def: SchemaDef } })._zod.def;
-}
-
-/** Follows wrappers such as optional, nullable and default. Stops at a secret. */
-function unwrap(schema: z.ZodType): z.ZodType {
-  let current = schema;
-  for (;;) {
-    if (isSecret(current)) return current;
-    const next = defOf(current).innerType;
-    if (next === undefined) return current;
-    current = next;
-  }
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -106,10 +80,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * cannot slip a secret into an unexpected field. Token values are dropped from every text.
  */
 export function redact(schema: z.ZodType, value: unknown): unknown {
-  const inner = unwrap(schema);
+  const inner = unwrapSchema(schema);
   if (isSecret(inner)) return REDACTED;
 
-  const def = defOf(inner);
+  const def = schemaDef(inner);
   if (SCALAR_TYPES.has(def.type)) {
     if (value === null || typeof value === 'number' || typeof value === 'boolean') return value;
     if (typeof value === 'string') return redactTokens(value);
@@ -136,37 +110,4 @@ export function redact(schema: z.ZodType, value: unknown): unknown {
     return value.map((item) => redact(element, item));
   }
   return REDACTED;
-}
-
-/**
- * Describes a validation issue without repeating anything the client sent or a secret the schema
- * holds. Names the schema does not declare come from the client: they become `*`. The original
- * message can list the accepted values, so it is only used for a declared field that is not secret.
- */
-export function describeIssue(schema: z.ZodType, issue: z.core.$ZodIssue): string {
-  let current: z.ZodType | undefined = declaredField(schema);
-  const names: string[] = [];
-  for (const segment of issue.path) {
-    const def: SchemaDef | undefined = current === undefined ? undefined : defOf(current);
-    let next: z.ZodType | undefined;
-    if (typeof segment === 'number') {
-      next = def?.element;
-      names.push(String(segment));
-    } else {
-      const name = String(segment);
-      next =
-        def?.shape !== undefined && Object.hasOwn(def.shape, name) ? def.shape[name] : undefined;
-      names.push(next === undefined ? '*' : name);
-    }
-    current = next === undefined ? undefined : declaredField(next);
-  }
-  const path = names.join('.') || 'body';
-  if (issue.code === 'unrecognized_keys') return `${path}: has unknown fields`;
-  return `${path}: ${current === undefined ? 'is not valid' : issue.message}`;
-}
-
-/** The schema behind its wrappers, or nothing when it is secret or a pipe, which may hide one. */
-function declaredField(schema: z.ZodType): z.ZodType | undefined {
-  const inner = unwrap(schema);
-  return isSecret(inner) || defOf(inner).type === 'pipe' ? undefined : inner;
 }

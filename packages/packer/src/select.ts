@@ -1,9 +1,8 @@
 import type { Dirent } from 'node:fs';
-import { lstat, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
 import ignore, { type Ignore } from 'ignore';
-import { onPath, PackError } from './errors.js';
-import { openNoFollow, regularStats, type FileIdentity } from './open.js';
+import { changed, fileSystemError, onPath, PackError } from './errors.js';
+import { BoundFolder } from './folder.js';
+import { isNotOpened, regularStats, whenOpened, type FileIdentity } from './open.js';
 
 /** Ignore files read in every folder. Their rules apply to that folder and below. */
 export const IGNORE_FILES = ['.gitignore', '.dockerignore'] as const;
@@ -72,7 +71,7 @@ function rebase(line: string, base: string): string | undefined {
 }
 
 /**
- * Adds the ignore files of `dir` to the rules of the folders above it. Each is opened once,
+ * Adds the ignore files of `folder` to the rules of the folders above it. Each is opened once,
  * without following a link or waiting on a pipe, and read through that descriptor only if it is a
  * regular file with one name, so a file replaced after a check cannot be read instead. A link,
  * pipe or other special ignore file is not read; the walk reports it unless a rule leaves it out.
@@ -80,16 +79,22 @@ function rebase(line: string, base: string): string | undefined {
  * All rules are kept in one list relative to the project folder, deeper ones last. That gives
  * Git's precedence, also for the content of a folder that a deeper file includes again.
  */
-async function readRules(dir: string, base: string, inherited: Ignore): Promise<Ignore> {
+async function readRules(
+  folder: BoundFolder,
+  base: string,
+  inherited: Ignore,
+  signal: AbortSignal | undefined,
+): Promise<Ignore> {
   let rules = inherited;
   for (const name of IGNORE_FILES) {
+    signal?.throwIfAborted();
     const shown = base === '' ? name : `${base}/${name}`;
-    const handle = await openNoFollow(join(dir, name), shown);
+    const handle = await whenOpened(folder.open(name), shown);
     if (handle === undefined) continue;
     let text: string | undefined;
     try {
       if ((await regularStats(handle, shown)) !== undefined) {
-        text = await onPath(shown, () => handle.readFile('utf8'));
+        text = await onPath(shown, () => handle.readFile({ encoding: 'utf8', signal }));
       }
     } finally {
       await onPath(shown, () => handle.close());
@@ -117,29 +122,69 @@ function newRules(): Ignore {
   return ignore({ ignorecase: false });
 }
 
+export interface SelectOptions {
+  /** Ends the selection early. It then rejects with the reason of the signal, before it reads anything else. */
+  signal?: AbortSignal;
+}
+
+/** Opens the project folder, for the callers that did not. */
+async function openRoot(path: string): Promise<BoundFolder> {
+  try {
+    return await BoundFolder.open(path);
+  } catch (error) {
+    if (!isNotFolder(error)) throw fileSystemError('.', error);
+    throw new PackError('not_a_folder', 'The project folder does not exist or is not a folder.');
+  }
+}
+
+function isNotFolder(error: unknown): boolean {
+  return isNotOpened(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR';
+}
+
 /**
  * Chooses the files of a project to upload. The fixed exclusions come first, so `!.env` in an
  * ignore file cannot bring a secret back. Symbolic and hard links, sockets, pipes and devices are
  * refused. A file or folder the file system refuses to list or read stops the selection with a
  * `PackError` whose message is fixed text.
+ *
+ * Each folder is opened from the one above it, so replacing one during the walk cannot lead it out
+ * of the project. A folder that is already open stays open.
  */
-export async function selectFiles(root: string): Promise<Selection> {
-  const rootStats = await lstat(root).catch(() => undefined);
-  if (rootStats === undefined || !rootStats.isDirectory()) {
-    throw new PackError('not_a_folder', 'The project folder does not exist or is not a folder.');
+export async function selectFiles(
+  root: string | BoundFolder,
+  options: SelectOptions = {},
+): Promise<Selection> {
+  if (typeof root !== 'string') return selectIn(root, options);
+  const folder = await openRoot(root);
+  try {
+    return await selectIn(folder, options);
+  } finally {
+    await folder.close();
   }
+}
+
+/** Opens a folder that was just listed. */
+async function enter(from: BoundFolder, name: string, shown: string): Promise<BoundFolder> {
+  try {
+    return await from.enter(name);
+  } catch (error) {
+    throw isNotFolder(error) ? changed(shown) : fileSystemError(shown, error);
+  }
+}
+
+async function selectIn(root: BoundFolder, { signal }: SelectOptions): Promise<Selection> {
   const files: SelectedFile[] = [];
   const secretFiles: string[] = [];
   const links: string[] = [];
   const special: string[] = [];
 
-  const walk = async (dir: string, relative: string, inherited: Ignore): Promise<void> => {
-    const rules = await readRules(dir, relative, inherited);
-    const entries: Dirent[] = await onPath(relative === '' ? '.' : relative, () =>
-      readdir(dir, { withFileTypes: true }),
-    );
+  const walk = async (folder: BoundFolder, relative: string, inherited: Ignore): Promise<void> => {
+    const rules = await readRules(folder, relative, inherited, signal);
+    signal?.throwIfAborted();
+    const entries: Dirent[] = await onPath(relative === '' ? '.' : relative, () => folder.list());
     entries.sort((a, b) => comparePaths(a.name, b.name));
     for (const entry of entries) {
+      signal?.throwIfAborted();
       const path = relative === '' ? entry.name : `${relative}/${entry.name}`;
       if (ALWAYS_EXCLUDED.has(entry.name.toLowerCase())) continue;
       // Checked before descending: a folder named like a secret, such as `.env.production/`, is
@@ -149,14 +194,20 @@ export async function selectFiles(root: string): Promise<Selection> {
         continue;
       }
       if (entry.isDirectory()) {
-        if (!rules.ignores(`${path}/`)) await walk(join(dir, entry.name), path, rules);
+        if (rules.ignores(`${path}/`)) continue;
+        const inner = await enter(folder, entry.name, path);
+        try {
+          await walk(inner, path, rules);
+        } finally {
+          await onPath(path, () => inner.close());
+        }
         continue;
       }
       if (rules.ignores(path)) continue;
       if (entry.isSymbolicLink()) {
         links.push(path);
       } else if (entry.isFile()) {
-        const stats = await onPath(path, () => lstat(join(dir, entry.name), { bigint: true }));
+        const stats = await onPath(path, () => folder.lstat(entry.name));
         // A hard link can give `.env` or a key an ordinary name; a file with more than one name
         // is refused like any other link, so the fixed exclusions cannot be bypassed.
         if (!stats.isFile()) special.push(path);
@@ -196,5 +247,5 @@ export async function selectFiles(root: string): Promise<Selection> {
   if (files.length === 0) {
     throw new PackError('empty', 'No files are left to upload after the exclusions.');
   }
-  return { root, files, secretFiles };
+  return { root: root.path, files, secretFiles };
 }

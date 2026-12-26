@@ -8,7 +8,7 @@ import { fileSystemError, onPath } from './errors.js';
  * open file rather than hanging. It changes nothing for a regular file. Where the platform has no
  * such flags (Windows), there are no pipes to open either.
  */
-const OPEN_FLAGS =
+export const OPEN_FLAGS =
   constants.O_RDONLY |
   (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0) |
@@ -17,23 +17,34 @@ const OPEN_FLAGS =
 /** Opening a link with `O_NOFOLLOW`, a path that is gone, or a socket. */
 const NOT_OPENED = new Set(['ELOOP', 'ENOENT', 'ENXIO']);
 
+export function isNotOpened(error: unknown): boolean {
+  return NOT_OPENED.has(String((error as NodeJS.ErrnoException).code));
+}
+
 /** Which file a name pointed to. Compared as bigints, so large inode numbers stay exact. */
 export interface FileIdentity {
   dev: bigint;
   ino: bigint;
 }
 
+/** Opens a file for reading without following a link or waiting on a pipe. */
+export function openNoFollow(path: string): Promise<FileHandle> {
+  return open(path, OPEN_FLAGS);
+}
+
 /**
- * Opens a file for reading without following a link or waiting on a pipe. Returns `undefined`
- * when the path is a link, is gone, or is a socket. Anything opened must still be checked with
- * `regularStats` before it is read. Any other failure is a `PackError` that shows only `shown`,
+ * The file that `opening` opens, or `undefined` when its path is a link, is gone, or is a socket. Anything opened must
+ * still be checked with `regularStats` before it is read. Any other failure is a `PackError` that shows only `shown`,
  * the path relative to the project folder.
  */
-export async function openNoFollow(path: string, shown: string): Promise<FileHandle | undefined> {
+export async function whenOpened(
+  opening: Promise<FileHandle>,
+  shown: string,
+): Promise<FileHandle | undefined> {
   try {
-    return await open(path, OPEN_FLAGS);
+    return await opening;
   } catch (error) {
-    if (NOT_OPENED.has(String((error as NodeJS.ErrnoException).code))) return undefined;
+    if (isNotOpened(error)) return undefined;
     throw fileSystemError(shown, error);
   }
 }
