@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Docker from 'dockerode';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -18,11 +19,13 @@ const MIB = 1024 * 1024;
 const LIMITS = { cpus: 1, memoryMiB: 1024, timeoutMs: BUILD_TIMEOUT_MS, cacheMaxBytes: 1024 ** 3 };
 const docker = new Docker();
 const instanceId = generateInstanceId();
-const stateDir = join(tempDir(), 'state');
+/** Kept until the end of the file: `tempDir` would lose the record of the container after one test. */
+const sharedDir = mkdtempSync(join(tmpdir(), 'its-hosted-test-'));
+const stateDir = join(sharedDir, 'state');
 const builder = new BuildxBuilder({
   instanceId,
   limits: LIMITS,
-  runDir: join(tempDir(), 'runs'),
+  runDir: join(sharedDir, 'runs'),
   stateDir,
 });
 /** The time limit of a build that is meant to pass it. */
@@ -72,6 +75,7 @@ async function neverStarted(id: string): Promise<void> {
 }
 
 afterAll(async () => {
+  rmSync(sharedDir, { recursive: true, force: true });
   const images = await docker.listImages({
     filters: { label: [`${LABELS.instance}=${instanceId}`] },
   });
