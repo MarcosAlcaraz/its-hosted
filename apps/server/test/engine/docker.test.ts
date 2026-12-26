@@ -4,11 +4,18 @@ import { describe, expect, it } from 'vitest';
 import {
   DockerContainerEngine,
   LABELS,
+  containerName,
   generateInstanceId,
   networkName,
   ownLabels,
+  serviceAlias,
   type DockerClient,
 } from '../../src/engine/index.js';
+import { Gateway, engineNetworks } from '../../src/gateway/gateway.js';
+import { PortAllocator } from '../../src/gateway/ports.js';
+import { Store } from '../../src/store/store.js';
+import { fakeTimer } from '../helpers.js';
+import { SETTINGS as GATEWAY_SETTINGS } from '../gateway/settings.js';
 import { expectEngineError } from './contract.js';
 
 interface StubObject {
@@ -19,7 +26,7 @@ interface StubObject {
   /** For containers: the network named in the host config. For networks: attached running containers. */
   network?: string;
   /** For containers: the stored endpoints, keyed by network name, as `docker inspect` reports them. */
-  endpoints?: Record<string, { NetworkID?: string }>;
+  endpoints?: Record<string, { NetworkID?: string; IPAddress?: string; Aliases?: string[] | null }>;
   containers?: string[];
   /** For containers: the host config Docker stored, as `docker inspect` reports it. */
   hostConfig?: Record<string, unknown>;
@@ -76,6 +83,20 @@ class StubDocker implements DockerClient {
   afterNetworkInspect: (() => void) | null = null;
   /** Ids of the networks that started containers joined. */
   readonly joined: string[] = [];
+  /** A network request that never gets an answer, as when Docker stalls. `stalled` resolves once it was sent. */
+  stall: 'inspect' | 'connect' | null = null;
+  readonly stalled = Promise.withResolvers<{ abortSignal?: AbortSignal }>();
+  /** The cancel signals the engine passed with each network request. */
+  readonly networkSignals: (AbortSignal | undefined)[] = [];
+
+  private stallIf(
+    kind: 'inspect' | 'connect',
+    options?: { abortSignal?: AbortSignal },
+  ): Promise<never> | null {
+    if (this.stall !== kind) return null;
+    this.stalled.resolve(options ?? {});
+    return new Promise<never>(() => {});
+  }
 
   private find(list: StubObject[], idOrName: string): StubObject {
     if (this.failWith) throw this.failWith;
@@ -99,7 +120,9 @@ class StubDocker implements DockerClient {
       name: options.name ?? id,
       labels: options.Labels ?? {},
       network: mode,
-      endpoints: { [network.name]: { NetworkID: sent?.NetworkID ?? '' } },
+      endpoints: {
+        [network.name]: { NetworkID: sent?.NetworkID ?? '', Aliases: sent?.Aliases ?? null },
+      },
       hostConfig: storedHostConfig(options),
       mounts: [],
     });
@@ -161,7 +184,10 @@ class StubDocker implements DockerClient {
 
   getNetwork(idOrName: string) {
     return {
-      inspect: async () => {
+      inspect: async (options?: { abortSignal?: AbortSignal }) => {
+        this.networkSignals.push(options?.abortSignal);
+        const stalled = this.stallIf('inspect', options);
+        if (stalled) return stalled;
         const n = this.find(this.networks, idOrName);
         const containers = Object.fromEntries((n.containers ?? []).map((c) => [c, {}]));
         this.afterNetworkInspect?.();
@@ -173,6 +199,13 @@ class StubDocker implements DockerClient {
         } as unknown as Docker.NetworkInspectInfo;
       },
       remove: async () => void this.changes.push(`remove network ${idOrName}`),
+      connect: async (options: { Container: string; abortSignal?: AbortSignal }) => {
+        this.networkSignals.push(options.abortSignal);
+        const stalled = this.stallIf('connect', options);
+        if (stalled) return stalled;
+        this.find(this.networks, idOrName);
+        this.changes.push(`connect ${options.Container} to ${idOrName}`);
+      },
     };
   }
 
@@ -397,13 +430,14 @@ describe('DockerContainerEngine requests', () => {
     const created = await engine.createService(spec);
     const container = client.containers.find((c) => c.id === created.id);
     if (!container) throw new Error('the stub did not store the container');
-    container.endpoints = { [network.name]: { NetworkID: networkId() } };
+    const stored = container.endpoints?.[network.name];
+    container.endpoints = { [network.name]: { ...stored, NetworkID: networkId() } };
     client.changes.length = 0;
 
     await expectEngineError(engine.startContainer(created.id), 'conflict');
     expect(client.changes).toEqual([]);
 
-    container.endpoints = { [network.name]: { NetworkID: network.id } };
+    container.endpoints = { [network.name]: { ...stored, NetworkID: network.id } };
     await engine.startContainer(created.id);
     expect(client.changes).toEqual([`start ${created.id}`]);
     expect(client.joined).toEqual([network.id]);
@@ -415,6 +449,7 @@ describe('DockerContainerEngine requests', () => {
     const created = await engine.createService(spec);
     const container = client.containers.find((c) => c.id === created.id);
     if (!container) throw new Error('the stub did not store the container');
+    const stored = container.endpoints?.[network.name];
     client.changes.length = 0;
 
     // Docker would look up either of these by name at start, and could find a network created after the check.
@@ -424,7 +459,7 @@ describe('DockerContainerEngine requests', () => {
       [network.name, ''],
     ] as const) {
       container.network = mode;
-      container.endpoints = { [network.name]: { NetworkID: endpointId } };
+      container.endpoints = { [network.name]: { ...stored, NetworkID: endpointId } };
       await expectEngineError(engine.startContainer(created.id), 'conflict');
     }
     container.endpoints = {};
@@ -574,6 +609,77 @@ describe('DockerContainerEngine start safety', () => {
     });
   }
 
+  const otherAlias = (instanceId: string) => serviceAlias(instanceId, 'shop', 'r1', 'api');
+  const wrongIdentity: Record<
+    string,
+    (c: StubObject, instanceId: string, aliases: string[]) => void
+  > = {
+    "another service's alias": (c, instanceId, aliases) =>
+      setAliases(c, [...aliases, otherAlias(instanceId)]),
+    "another service's alias instead of its own": (c, instanceId, aliases) =>
+      setAliases(c, [aliases[0] ?? '', otherAlias(instanceId)]),
+    "another service's name": (c, _instanceId, aliases) => setAliases(c, [...aliases, 'api']),
+    'no alias': (c) => setAliases(c, null),
+    'only the service name': (c, _instanceId, aliases) => setAliases(c, aliases.slice(0, 1)),
+    'another name': (c) => {
+      c.name = 'shop-web';
+    },
+  };
+
+  function setAliases(c: StubObject, aliases: string[] | null): void {
+    for (const endpoint of Object.values(c.endpoints ?? {})) endpoint.Aliases = aliases;
+  }
+
+  for (const [name, change] of Object.entries(wrongIdentity)) {
+    it(`never starts an own container with ${name}`, async () => {
+      const { client, engine, instanceId } = setup();
+      await engine.createNetwork({ app: 'shop', release: 'r1' });
+      const created = await engine.createService(spec);
+      const container = client.containers.find((c) => c.id === created.id);
+      const aliases = Object.values(container?.endpoints ?? {})[0]?.Aliases;
+      if (!container || !aliases) throw new Error('the stub did not store the aliases');
+      change(container, instanceId, aliases);
+      client.changes.length = 0;
+
+      const error = await expectEngineError(engine.startContainer(created.id), 'unsafe_definition');
+      expect(error.message).not.toContain(otherAlias(instanceId));
+      expect(client.changes).toEqual([]);
+    });
+  }
+
+  it("never starts an own container whose service label is another service's alias", async () => {
+    const { client, engine, instanceId } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const container = client.containers.find((c) => c.id === created.id);
+    if (!container?.labels) throw new Error('the stub did not store the container');
+    // Name, aliases and labels agree with each other, as they would for a service called by the alias.
+    const alias = otherAlias(instanceId);
+    container.labels = { ...container.labels, [LABELS.service]: alias };
+    container.name = containerName(instanceId, 'shop', 'r1', alias);
+    setAliases(container, [alias, serviceAlias(instanceId, 'shop', 'r1', alias)]);
+    client.changes.length = 0;
+
+    const error = await expectEngineError(engine.startContainer(created.id), 'unsafe_definition');
+    expect(error.message).not.toContain(alias);
+    expect(client.changes).toEqual([]);
+  });
+
+  it('starts an own container whose stored aliases include the short id Docker adds', async () => {
+    const { client, engine } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const container = client.containers.find((c) => c.id === created.id);
+    const aliases = Object.values(container?.endpoints ?? {})[0]?.Aliases;
+    if (!container || !aliases) throw new Error('the stub did not store the aliases');
+    container.id = `${'e'.repeat(64)}`;
+    setAliases(container, [...aliases, 'e'.repeat(12)]);
+    client.changes.length = 0;
+
+    await engine.startContainer(container.id);
+    expect(client.changes).toEqual([`start ${container.id}`]);
+  });
+
   it('starts an own container whose stored options match the policy', async () => {
     const { client, engine } = setup();
     await engine.createNetwork({ app: 'shop', release: 'r1' });
@@ -587,6 +693,156 @@ describe('DockerContainerEngine start safety', () => {
     await engine.startContainer(created.id);
     expect(client.changes).toEqual([`start ${created.id}`]);
   });
+});
+
+describe('DockerContainerEngine gateway networks', () => {
+  const ADDRESSES = ['10.237.10.2', '10.237.11.2'];
+
+  /** Caddy's container, as the deploy file creates it: on edge and control, with their fixed addresses. */
+  function gatewayContainer(client: StubDocker, addresses = ADDRESSES): void {
+    client.containers.push({
+      id: 'caddy-id',
+      name: 'its-hosted-gateway-1',
+      labels: { 'com.docker.compose.service': 'gateway' },
+      endpoints: Object.fromEntries(
+        addresses.map((address, index) => [
+          `net-${index}`,
+          { NetworkID: networkId(), IPAddress: address },
+        ]),
+      ),
+    });
+  }
+
+  const gateway = { container: 'its-hosted-gateway-1', addresses: ADDRESSES };
+
+  /** A network with the app and release that route to it. */
+  const ref = (id: string, app = 'shop', release = 'r1') => ({ id, app, release });
+
+  it('joins the release networks it has not joined yet, by the inspected container id', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client);
+    const first = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const second = await engine.createNetwork({ app: 'blog', release: 'b1' });
+    const caddy = client.containers[0];
+    if (caddy?.endpoints === undefined) throw new Error('No gateway container.');
+    caddy.endpoints[second.name] = { NetworkID: second.id, IPAddress: '172.30.0.3' };
+    client.changes.length = 0;
+
+    await engine.attachGateway(gateway, [
+      ref(first.id),
+      ref(second.id, 'blog', 'b1'),
+      ref(first.id),
+    ]);
+
+    expect(client.changes).toEqual([`connect caddy-id to ${first.id}`]);
+  });
+
+  it('refuses a container that does not hold the gateway addresses and joins nothing', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client, ['10.237.10.2']);
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    client.changes.length = 0;
+
+    await expectEngineError(engine.attachGateway(gateway, [ref(network.id)]), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('never joins a foreign network or one that copies the labels under another name, but joins the others', async () => {
+    const { client, engine, instanceId, other } = setup();
+    gatewayContainer(client);
+    const own = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const foreign = networkId();
+    client.networks.push({
+      id: foreign,
+      name: networkName(other, 'shop', 'r1'),
+      labels: ownLabels(other, { app: 'shop', release: 'r1' }),
+    });
+    const copied = networkId();
+    client.networks.push({
+      id: copied,
+      name: 'host-lan',
+      labels: ownLabels(instanceId, { app: 'shop', release: 'r1' }),
+    });
+    client.changes.length = 0;
+
+    const error = await expectEngineError(
+      engine.attachGateway(gateway, [ref(foreign), ref(own.id), ref(copied)]),
+      'engine_failed',
+    );
+
+    expect(error.message).toBe('The gateway could not join 2 release networks.');
+    expect(client.changes).toEqual([`connect caddy-id to ${own.id}`]);
+    await expectEngineError(engine.attachGateway(gateway, [ref('host')]), 'invalid_spec');
+    await expectEngineError(engine.attachGateway(gateway, [ref(own.id, 'Shop!')]), 'invalid_spec');
+  });
+
+  it('never joins, or accepts as joined, the release network of another app or release', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client);
+    const shop = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const blog = await engine.createNetwork({ app: 'blog', release: 'b1' });
+    const caddy = client.containers[0];
+    if (caddy?.endpoints === undefined) throw new Error('No gateway container.');
+    // Caddy has joined blog's network already, for blog's own routes.
+    caddy.endpoints[blog.name] = { NetworkID: blog.id, IPAddress: '172.30.0.3' };
+    client.changes.length = 0;
+
+    for (const wrong of [ref(blog.id), ref(shop.id, 'shop', 'r2'), ref(shop.id, 'blog', 'r1')]) {
+      const error = await expectEngineError(engine.attachGateway(gateway, [wrong]), 'not_owned');
+      expect(error.message).toBe(
+        `Network ${wrong.id} is not the release network of the app and release that use it.`,
+      );
+    }
+
+    expect(client.changes).toEqual([]);
+    await engine.attachGateway(gateway, [ref(blog.id, 'blog', 'b1'), ref(shop.id)]);
+    expect(client.changes).toEqual([`connect caddy-id to ${shop.id}`]);
+  });
+
+  for (const stall of ['inspect', 'connect'] as const) {
+    it(`lets the gateway stop while Docker does not answer a network ${stall}, and joins nothing after`, async () => {
+      const { client, engine, instanceId } = setup();
+      gatewayContainer(client);
+      const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+      const store = Store.open(':memory:');
+      const timer = fakeTimer();
+      new PortAllocator(store, timer).assign('shop');
+      store.routing.setRoutes('shop', [
+        {
+          path: '/',
+          upstream: { release: 'r1', service: 'web', port: 8080, network: network.id },
+        },
+      ]);
+      const loads: unknown[] = [];
+      const gatewayService = new Gateway({
+        settings: { ...GATEWAY_SETTINGS, container: gateway.container },
+        instanceId,
+        prober: {
+          http: () => Promise.reject(new Error('Not probed here.')),
+          running: () => Promise.reject(new Error('Not probed here.')),
+        },
+        admin: { load: async (config) => void loads.push(config), config: async () => null },
+        networks: engineNetworks(engine, gateway),
+        store,
+        timer,
+      });
+      client.changes.length = 0;
+      client.stall = stall;
+
+      const started = gatewayService.start();
+      const pending = await client.stalled.promise;
+      // What the server does on SIGTERM.
+      await gatewayService.stop();
+      await started;
+      store.close();
+
+      expect(pending.abortSignal?.aborted).toBe(true);
+      expect(client.networkSignals.every((signal) => signal === pending.abortSignal)).toBe(true);
+      expect(client.changes).toEqual([]);
+      expect(loads).toEqual([]);
+      expect(timer.sleeping()).toBe(0);
+    });
+  }
 });
 
 describe('DockerContainerEngine errors', () => {

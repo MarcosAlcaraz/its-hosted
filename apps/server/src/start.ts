@@ -2,10 +2,18 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, type RouteModule } from './app.js';
-import { systemClock, type Clock } from './clock.js';
+import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
+import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
+import { ApiError } from './errors.js';
+import { DockerContainerEngine, type DockerClient } from './engine/docker.js';
+import type { ContainerEngine } from './engine/engine.js';
+import type { GatewaySettings } from './gateway/config.js';
+import { Gateway, NO_NETWORKS, engineNetworks, type GatewayNetworks } from './gateway/gateway.js';
+import { PortAllocator } from './gateway/ports.js';
+import { Prober } from './gateway/probe.js';
 import { ServerLock, ServerLockedError } from './lock.js';
-import { unexpectedFailure, type LogStream } from './logging.js';
+import { describeError, unexpectedFailure, type LogStream } from './logging.js';
 import { Store } from './store/store.js';
 import { hostSystem, type SystemInfo } from './system.js';
 import { readVersion } from './version.js';
@@ -27,6 +35,17 @@ export function openDataStore(dataDir: string): Store {
 
 export interface PrepareOptions {
   clock?: Clock;
+  /** Waits between gateway checks. Defaults to real time. */
+  timer?: Timer;
+  /** Talks to Caddy. Defaults to its admin socket from the configuration. */
+  gatewayAdmin?: GatewayAdmin;
+  /**
+   * Replaces the Docker engine, which joins Caddy to release networks when `ITS_HOSTED_GATEWAY_CONTAINER` is set.
+   * Defaults to Docker, with the instance id stored for this installation.
+   */
+  engine?: ContainerEngine;
+  /** The client of the default Docker engine. Defaults to dockerode with its usual settings (`DOCKER_HOST` or the socket). */
+  docker?: DockerClient;
   system?: SystemInfo;
   routes?: readonly RouteModule[];
   /** Enables logging. Off in tests. */
@@ -38,6 +57,8 @@ export interface PrepareOptions {
 export interface PreparedServer {
   app: FastifyInstance;
   store: Store;
+  /** `null` when no gateway is configured. Started by `startServer`. */
+  gateway: Gateway | null;
   close(): Promise<void>;
 }
 
@@ -47,13 +68,38 @@ export interface PreparedServer {
  * state, if another server owns the data directory.
  */
 export function prepareServer(config: Config, options: PrepareOptions = {}): PreparedServer {
-  const clock = options.clock ?? systemClock;
+  const timer = options.timer ?? systemTimer;
+  const clock = options.clock ?? timer;
   ensureDataDir(config.dataDir);
   const lock = ServerLock.acquire(config.dataDir);
   let store: Store | undefined;
   try {
     store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
+    // Created at the first start and kept, so the labels of the objects created before a restart still match.
+    const instanceId = store.installation.instanceId();
+    const engine = (): ContainerEngine =>
+      options.engine ??
+      new DockerContainerEngine({
+        instanceId,
+        ...(options.docker === undefined ? {} : { client: options.docker }),
+      });
+    const moved = reconcilePorts(store, clock, config);
+    const gateway =
+      config.gateway === null
+        ? null
+        : new Gateway({
+            settings: config.gateway,
+            instanceId,
+            admin: options.gatewayAdmin ?? CaddyAdminClient.overSocket(config.gateway.adminSocket),
+            networks: gatewayNetworks(config.gateway, engine),
+            store,
+            timer,
+            prober: new Prober({ settings: config.gateway, timer }),
+            // Called only once the gateway is started, after the app exists.
+            onError: (error) =>
+              app.log.error({ error: describeError(error) }, 'gateway check failed'),
+          });
     const app = buildApp({
       store,
       clock,
@@ -69,11 +115,17 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
           }
         : {}),
       ...(options.routes === undefined ? {} : { routes: options.routes }),
+      privatePorts: config.privatePorts,
+      gateway,
     });
+    if (moved > 0) {
+      app.log.warn({ apps: moved }, 'apps moved to a private port inside ITS_HOSTED_PRIVATE_PORTS');
+    }
     const opened = store;
     return {
       app,
       store: opened,
+      gateway,
       close: async () => {
         try {
           await app.close();
@@ -89,6 +141,44 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
     throw error;
   }
 }
+
+/** Without `ITS_HOSTED_GATEWAY_CONTAINER` the server cannot find Caddy, and the gateway can serve no upstream. */
+function gatewayNetworks(
+  settings: GatewaySettings,
+  engine: () => ContainerEngine,
+): GatewayNetworks {
+  if (settings.container === undefined) return NO_NETWORKS;
+  return engineNetworks(engine(), {
+    container: settings.container,
+    addresses: [settings.edgeAddress, settings.controlAddress],
+  });
+}
+
+/**
+ * Ports outside `ITS_HOSTED_PRIVATE_PORTS` are not published, so their apps move before the gateway is rebuilt. When
+ * the range has too few free ports nothing moves and the server refuses to start, as for any invalid setting.
+ */
+function reconcilePorts(store: Store, clock: Clock, config: Config): number {
+  try {
+    return new PortAllocator(store, clock, config.privatePorts).reconcile();
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'no_free_port') {
+      throw new ConfigError([
+        {
+          variable: 'ITS_HOSTED_PRIVATE_PORTS',
+          message: 'the range has fewer free ports than apps that need one; widen it',
+        },
+      ]);
+    }
+    throw error;
+  }
+}
+
+/**
+ * How long the server takes at most to stop: shorter than the 10 seconds Docker waits before it kills a container.
+ * The gateway's restoration after a cancelled change has its own, shorter deadline (`DEFAULT_RESTORE_TIMEOUT_MS`).
+ */
+export const STOP_TIMEOUT_MS = 8_000;
 
 export interface StartOptions extends PrepareOptions {
   env: Readonly<Record<string, string | undefined>>;
@@ -107,6 +197,8 @@ export async function startServer(options: StartOptions): Promise<StartResult> {
     const config = loadConfig(options.env);
     server = prepareServer(config, options);
     await server.app.listen({ host: config.api.host, port: config.api.port });
+    // Loads the routes of every running app, also when Caddy started empty, and keeps checking in the background.
+    void server.gateway?.start();
     return { ok: true, server };
   } catch (error) {
     const known = error instanceof ConfigError || error instanceof ServerLockedError;

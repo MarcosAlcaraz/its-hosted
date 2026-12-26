@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-import { startServer } from '../start.js';
-
-/** Shorter than the 10 seconds Docker waits before it kills a container. */
-const STOP_TIMEOUT_MS = 8_000;
+import { STOP_TIMEOUT_MS, startServer } from '../start.js';
 
 const result = await startServer({
   env: process.env,

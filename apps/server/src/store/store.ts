@@ -1,7 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { AuditRepository } from './audit.js';
+import { InstallationRepository } from './installation.js';
 import { MIGRATIONS, type Migration } from './migrations.js';
 import { OperationRepository } from './operations.js';
+import { RoutingRepository } from './routing.js';
 import { SourceRepository } from './sources.js';
 import { TokenRepository } from './tokens.js';
 
@@ -28,6 +30,8 @@ export class Store {
   readonly tokens: TokenRepository;
   readonly audit: AuditRepository;
   readonly operations: OperationRepository;
+  readonly routing: RoutingRepository;
+  readonly installation: InstallationRepository;
   readonly sources: SourceRepository;
   readonly #db: DatabaseSync;
 
@@ -36,6 +40,8 @@ export class Store {
     this.tokens = new TokenRepository(db);
     this.audit = new AuditRepository(db);
     this.operations = new OperationRepository(db);
+    this.routing = new RoutingRepository(db);
+    this.installation = new InstallationRepository(db);
     this.sources = new SourceRepository(db);
   }
 

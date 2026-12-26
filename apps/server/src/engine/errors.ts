@@ -32,6 +32,15 @@ export function notOwned(kind: string, idOrName: string): EngineError {
   );
 }
 
+/** A network the gateway would join is not the release network of the app and release that route to it. */
+export function notUpstreamNetwork(id: string): EngineError {
+  return new EngineError(
+    'not_owned',
+    `Network ${id} is not the release network of the app and release that use it.`,
+    "It's Hosted only joins the gateway to an app's own release networks.",
+  );
+}
+
 export function notReleaseNetwork(name: string, app: string, release: string): EngineError {
   return new EngineError(
     'not_owned',
@@ -45,5 +54,22 @@ export function releaseNetworkReplaced(container: string): EngineError {
     'conflict',
     `The release network of container ${container} was removed or replaced.`,
     'Remove the container, create the release network again and recreate the service.',
+  );
+}
+
+export function notGateway(): EngineError {
+  return new EngineError(
+    'conflict',
+    'The gateway container does not hold the gateway addresses.',
+    'Check ITS_HOSTED_GATEWAY_CONTAINER and the gateway addresses.',
+  );
+}
+
+/** The error for networks the gateway could not join: one failure as it is, several as a count with fixed text. */
+export function joinFailure(failures: readonly unknown[]): unknown {
+  if (failures.length <= 1) return failures[0];
+  return new EngineError(
+    'engine_failed',
+    `The gateway could not join ${failures.length} release networks.`,
   );
 }
