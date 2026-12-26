@@ -1,6 +1,8 @@
 import type { GatewaySettings } from '../../src/gateway/config.js';
 
 export const INSTANCE = '0123456789abcdef';
+/** Id of a release network. */
+export const NETWORK = 'a'.repeat(64);
 
 export const SETTINGS: GatewaySettings = {
   adminSocket: '/run/its-hosted-gateway/admin.sock',

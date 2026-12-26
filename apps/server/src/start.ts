@@ -6,7 +6,9 @@ import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
 import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
 import { ApiError } from './errors.js';
-import { Gateway } from './gateway/gateway.js';
+import type { ContainerEngine } from './engine/engine.js';
+import type { GatewaySettings } from './gateway/config.js';
+import { Gateway, NO_NETWORKS, engineNetworks, type GatewayNetworks } from './gateway/gateway.js';
 import { PortAllocator } from './gateway/ports.js';
 import { ServerLock, ServerLockedError } from './lock.js';
 import { describeError, unexpectedFailure, type LogStream } from './logging.js';
@@ -33,6 +35,11 @@ export interface PrepareOptions {
   timer?: Timer;
   /** Talks to Caddy. Defaults to its admin socket from the configuration. */
   gatewayAdmin?: GatewayAdmin;
+  /**
+   * Joins Caddy to release networks, with `ITS_HOSTED_GATEWAY_CONTAINER`. Without it the gateway can serve no
+   * upstream.
+   */
+  engine?: ContainerEngine;
   system?: SystemInfo;
   routes?: readonly RouteModule[];
   /** Enables logging. Off in tests. */
@@ -70,6 +77,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
         : new Gateway({
             settings: config.gateway,
             admin: options.gatewayAdmin ?? CaddyAdminClient.overSocket(config.gateway.adminSocket),
+            networks: gatewayNetworks(config.gateway, options.engine),
             store,
             timer,
             // Called only once the gateway is started, after the app exists.
@@ -115,6 +123,17 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
     lock.release();
     throw error;
   }
+}
+
+function gatewayNetworks(
+  settings: GatewaySettings,
+  engine: ContainerEngine | undefined,
+): GatewayNetworks {
+  if (engine === undefined || settings.container === undefined) return NO_NETWORKS;
+  return engineNetworks(engine, {
+    container: settings.container,
+    addresses: [settings.edgeAddress, settings.controlAddress],
+  });
 }
 
 /**

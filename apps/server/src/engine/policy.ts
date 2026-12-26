@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { EngineError, releaseNetworkReplaced } from './errors.js';
-import { LABELS, assertValidInstanceId, isOwned, ownLabels } from './labels.js';
+import { LABELS, assertValidInstanceId, isOwned, isOwnedByRelease, ownLabels } from './labels.js';
 import {
   DEFAULT_MAXIMUMS,
   DEFAULT_RESOURCES,
@@ -104,6 +104,35 @@ export const SERVICE_ALIAS_PATTERN = /^its-hosted-[a-f0-9]{16}-[a-f0-9]{32}$/;
 
 /** Ids of local Docker networks: 64 lowercase hex characters. Names such as `host` or `bridge` never match. */
 export const NETWORK_ID_PATTERN = /^[a-f0-9]{64}$/;
+
+/** Checks network ids and drops repeated ones. */
+export function releaseNetworkIds(networkIds: readonly string[]): string[] {
+  for (const id of networkIds) {
+    if (!NETWORK_ID_PATTERN.test(id)) {
+      throw new EngineError('invalid_spec', 'A release network id is not valid.');
+    }
+  }
+  return [...new Set(networkIds)];
+}
+
+/**
+ * Whether a network is the release network of this installation that its labels name: owned, labelled with an app
+ * and a release, and named as the engine names that release's network.
+ */
+export function isReleaseNetwork(
+  instanceId: string,
+  name: string,
+  labels: Readonly<Record<string, string>> | null | undefined,
+): boolean {
+  const app = labels?.[LABELS.app];
+  const release = labels?.[LABELS.release];
+  return (
+    app !== undefined &&
+    release !== undefined &&
+    isOwnedByRelease(labels, instanceId, app, release) &&
+    name === networkName(instanceId, app, release)
+  );
+}
 
 export interface PolicyOptions {
   /** Limits applied when a service does not ask for its own. */

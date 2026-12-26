@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Timer } from '../clock.js';
+import type { ContainerEngine, GatewayContainer } from '../engine/engine.js';
 import type { Store } from '../store/store.js';
 import type { GatewayAdmin } from './admin.js';
 import {
@@ -9,15 +10,51 @@ import {
   type GatewayState,
   type ProbeTarget,
   type Route,
+  type Upstream,
 } from './config.js';
 import { GatewayError, invalidConfig } from './errors.js';
 
 /** How often the server checks that Caddy still runs its configuration, for example after Caddy restarted. */
 export const DEFAULT_CHECK_INTERVAL_MS = 10_000;
 
+/**
+ * Joins Caddy to the release networks where the upstreams' aliases resolve. Caddy's deploy file gives it only `edge`
+ * and `control`, so a recreated Caddy (after the private port range changed, for example) has lost every release
+ * network it had joined.
+ */
+export interface GatewayNetworks {
+  /** Joins the networks Caddy has not joined yet. Rejects when one could not be joined, after trying the others. */
+  attach(networkIds: readonly string[], signal: AbortSignal): Promise<void>;
+}
+
+/** Joins the gateway container through the engine, which only joins release networks of this installation. */
+export function engineNetworks(
+  engine: ContainerEngine,
+  gateway: GatewayContainer,
+): GatewayNetworks {
+  const target: GatewayContainer = {
+    container: gateway.container,
+    addresses: [...gateway.addresses],
+  };
+  return { attach: (networkIds, signal) => engine.attachGateway(target, networkIds, { signal }) };
+}
+
+/** For a server without Docker access or without `ITS_HOSTED_GATEWAY_CONTAINER`: it can serve no upstream. */
+export const NO_NETWORKS: GatewayNetworks = {
+  attach: async (networkIds) => {
+    if (networkIds.length > 0) {
+      throw new GatewayError(
+        'GATEWAY_NO_NETWORKS',
+        'The server cannot join the gateway to release networks.',
+      );
+    }
+  },
+};
+
 export interface GatewayOptions {
   settings: GatewaySettings;
   admin: GatewayAdmin;
+  networks: GatewayNetworks;
   store: Store;
   timer: Timer;
   checkIntervalMs?: number;
@@ -35,6 +72,7 @@ export interface GatewayOptions {
 export class Gateway {
   readonly settings: Readonly<GatewaySettings>;
   readonly #admin: GatewayAdmin;
+  readonly #networks: GatewayNetworks;
   readonly #store: Store;
   readonly #timer: Timer;
   readonly #checkIntervalMs: number;
@@ -49,13 +87,14 @@ export class Gateway {
     buildCaddyConfig(options.settings, { apps: [], probes: [] });
     this.settings = Object.freeze({ ...options.settings });
     this.#admin = options.admin;
+    this.#networks = options.networks;
     this.#store = options.store;
     this.#timer = options.timer;
     this.#checkIntervalMs = options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
     this.#onError = options.onError ?? (() => {});
   }
 
-  /** The stored routes of every app that serves traffic, and the probe targets. */
+  /** The stored routes of every app that serves traffic, and the probe targets. Changing it changes nothing. */
   state(): GatewayState {
     return { apps: this.#store.routing.listRoutedApps(), probes: this.#probeList() };
   }
@@ -72,33 +111,52 @@ export class Gateway {
   }
 
   /**
-   * Loads the configuration unless Caddy already runs exactly this one, for example after Caddy started empty.
-   * Returns whether it loaded.
+   * Joins Caddy to the release networks of the stored routes and probe targets, then loads the configuration unless
+   * Caddy already runs exactly this one, for example after Caddy was recreated empty. Returns whether it loaded. A
+   * network that cannot be joined does not hold back the others' traffic: the configuration is still loaded, and the
+   * call then rejects with the join failure.
    */
   ensureLoaded(): Promise<boolean> {
     return this.#serial(async (signal) => {
-      const desired = this.configuration();
+      const state = this.state();
+      const desired = buildCaddyConfig(this.settings, state);
+      const joined = await this.#networks.attach(networksOf(state), signal).then(
+        () => undefined,
+        (error: unknown) => {
+          signal.throwIfAborted();
+          return { error };
+        },
+      );
       const running = await this.#admin.config(signal);
-      if (isDeepStrictEqual(running, desired)) return false;
-      await this.#admin.load(desired, signal);
-      return true;
+      const loaded = !isDeepStrictEqual(running, desired);
+      if (loaded) await this.#admin.load(desired, signal);
+      if (joined !== undefined) throw joined.error;
+      return loaded;
     });
   }
 
   /**
    * Loads the routes an app serves from now on and stores them once Caddy runs them. The app must have a private port.
-   * An empty list stops its traffic. Invalid routes are refused before anything is loaded. When Caddy refuses the
-   * configuration or cannot be reached, the stored routes stay as they were, so neither the background check nor a
-   * restart can activate the failed change.
+   * An empty list stops its traffic. Invalid routes are refused before anything is loaded, and Caddy joins the
+   * routes' release networks first. When a network cannot be joined, Caddy refuses the configuration or cannot be
+   * reached, the stored routes stay as they were, so neither the background check nor a restart can activate the
+   * failed change.
    */
   setRoutes(app: string, routes: readonly Route[]): Promise<void> {
-    const wanted = routes.map((route) => ({ path: route.path, upstream: { ...route.upstream } }));
+    const wanted = routes.map((route) => ({
+      path: route.path,
+      upstream: copyUpstream(route.upstream),
+    }));
     return this.#serial(async (signal) => {
       const port = this.#store.routing.portOf(app);
       if (port === undefined) throw invalidConfig('The app has no private port.');
       const apps = this.#store.routing.listRoutedApps().filter((entry) => entry.app !== app);
       if (wanted.length > 0) apps.push({ app, port, routes: wanted });
       const candidate = buildCaddyConfig(this.settings, { apps, probes: this.#probeList() });
+      await this.#networks.attach(
+        wanted.map((route) => route.upstream.network),
+        signal,
+      );
       await this.#apply(candidate, signal);
       await this.#commit(() => {
         // The app may have been deleted, and its port given away, while Caddy loaded.
@@ -111,11 +169,12 @@ export class Gateway {
   }
 
   /**
-   * Makes a service of a release reachable on the probe listener before it receives traffic. A release and service
-   * that another target already uses are refused, so no probe can reach the wrong container.
+   * Makes a service of a release reachable on the probe listener before it receives traffic, once Caddy has joined its
+   * release network. A release and service that another target already uses are refused, so no probe can reach the
+   * wrong container.
    */
   addProbeTarget(target: ProbeTarget): Promise<void> {
-    const wanted: ProbeTarget = { ...target, upstream: { ...target.upstream } };
+    const wanted = copyTarget(target);
     return this.#serial(async (signal) => {
       const key = probeKey(wanted);
       const existing = this.#probes.get(key);
@@ -128,6 +187,7 @@ export class Gateway {
         apps: this.#store.routing.listRoutedApps(),
         probes: [...probes.values()],
       });
+      await this.#networks.attach([wanted.upstream.network], signal);
       await this.#apply(candidate, signal);
       this.#probes = probes;
     });
@@ -208,8 +268,9 @@ export class Gateway {
     }
   }
 
+  /** Copies: the committed targets change only through `addProbeTarget` and `removeProbeTarget`. */
   #probeList(): ProbeTarget[] {
-    return [...this.#probes.values()];
+    return [...this.#probes.values()].map(copyTarget);
   }
 
   /**
@@ -254,6 +315,27 @@ export class Gateway {
   }
 }
 
+function copyUpstream(upstream: Upstream): Upstream {
+  return { host: upstream.host, port: upstream.port, network: upstream.network };
+}
+
+function copyTarget(target: ProbeTarget): ProbeTarget {
+  return {
+    release: target.release,
+    service: target.service,
+    upstream: copyUpstream(target.upstream),
+  };
+}
+
+/** The release networks the state's upstreams resolve in, each once. */
+function networksOf(state: GatewayState): string[] {
+  const upstreams = [
+    ...state.apps.flatMap((app) => app.routes.map((route) => route.upstream)),
+    ...state.probes.map((probe) => probe.upstream),
+  ];
+  return [...new Set(upstreams.map((upstream) => upstream.network))];
+}
+
 function probeKey(target: { release: string; service: string }): string {
   return `${target.release}/${target.service}`;
 }
@@ -263,6 +345,7 @@ function sameTarget(a: ProbeTarget, b: ProbeTarget): boolean {
     a.release === b.release &&
     a.service === b.service &&
     a.upstream.host === b.upstream.host &&
-    a.upstream.port === b.upstream.port
+    a.upstream.port === b.upstream.port &&
+    a.upstream.network === b.upstream.network
   );
 }

@@ -33,6 +33,10 @@ The gateway configuration SHALL be rebuilt from stored state when the server sta
 - **WHEN** Caddy starts without configuration
 - **THEN** the server loads the configuration of every running app
 
+#### Scenario: Gateway recreated
+- **WHEN** Caddy's container is recreated, for example after the private port range changed
+- **THEN** the server joins it to the release networks of the stored routes again before it loads them, and the apps are served on their ports in the new range
+
 #### Scenario: Refused change
 - **WHEN** Caddy refuses or cannot receive a change of an app's routes
 - **THEN** the stored routes stay as they were, and the previous release keeps its traffic

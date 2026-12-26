@@ -65,16 +65,27 @@ function prober(timer: FakeTimer, get: HttpGet): Prober {
   return new Prober({ settings: SETTINGS, timer, get, limitMs: 30_000, intervalMs: 1_000 });
 }
 
+/** Lets the probe run, moving the fake time forward whenever it waits. */
+async function drive<T>(timer: FakeTimer, promise: Promise<T>, stepMs = 500): Promise<T> {
+  let settled = false;
+  void promise.finally(() => (settled = true)).catch(() => {});
+  for (let guard = 0; guard < 10_000; guard++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    if (settled) return promise;
+    timer.advance(stepMs);
+  }
+  throw new Error('The probe never ended.');
+}
+
 describe('Prober.http', () => {
   it('succeeds when the service answers 503 and then 200 within the limit, through the probe listener', async () => {
-    const timer = fakeTimer({ auto: true });
+    const timer = fakeTimer();
     const http = scripted(timer, [status(503), status(503), status(200)]);
 
-    const result = await prober(timer, http.get).http({
-      release: 'r7',
-      service: 'api',
-      health: '/healthz',
-    });
+    const result = await drive(
+      timer,
+      prober(timer, http.get).http({ release: 'r7', service: 'api', health: '/healthz' }),
+    );
 
     expect(result).toEqual({ healthy: true, service: 'api', elapsedMs: 2_000 });
     expect(http.urls[0]).toBe('http://10.237.11.2:8480/probe/r7/api/healthz');
@@ -82,14 +93,13 @@ describe('Prober.http', () => {
   });
 
   it('fails at the limit and reports the last status', async () => {
-    const timer = fakeTimer({ auto: true });
+    const timer = fakeTimer();
     const http = scripted(timer, [fromGateway(502, GATEWAY_FAILED), status(500)]);
 
-    const result = await prober(timer, http.get).http({
-      release: 'r7',
-      service: 'api',
-      health: '/healthz',
-    });
+    const result = await drive(
+      timer,
+      prober(timer, http.get).http({ release: 'r7', service: 'api', health: '/healthz' }),
+    );
 
     expect(result).toMatchObject({
       healthy: false,
@@ -105,12 +115,12 @@ describe('Prober.http', () => {
     [fromGateway(404, GATEWAY_NO_ROUTE), 'the gateway has no route to the service'],
     [{ kind: 'failed', reason: 'connection' } as const, 'the probe could not reach the gateway'],
   ])('reports a connection error: %j', async (answer, text) => {
-    const timer = fakeTimer({ auto: true });
+    const timer = fakeTimer();
 
-    const result = await prober(timer, scripted(timer, [answer]).get).http({
-      release: 'r7',
-      service: 'web',
-    });
+    const result = await drive(
+      timer,
+      prober(timer, scripted(timer, [answer]).get).http({ release: 'r7', service: 'web' }),
+    );
 
     expect(result).toMatchObject({ healthy: false, last: { kind: 'connection' } });
     expect(result.healthy === false && result.message).toBe(
@@ -119,7 +129,7 @@ describe('Prober.http', () => {
   });
 
   it('times out a service that never answers, within the total limit', async () => {
-    const timer = fakeTimer({ auto: true });
+    const timer = fakeTimer();
     const http = scripted(timer, ['hang']);
     const probe = new Prober({
       settings: SETTINGS,
@@ -129,7 +139,10 @@ describe('Prober.http', () => {
       attemptTimeoutMs: 5_000,
     });
 
-    const result = await probe.http({ release: 'r7', service: 'api', health: '/healthz' });
+    const result = await drive(
+      timer,
+      probe.http({ release: 'r7', service: 'api', health: '/healthz' }),
+    );
 
     expect(result).toMatchObject({
       healthy: false,
@@ -140,17 +153,20 @@ describe('Prober.http', () => {
   });
 
   it('takes any answer of a service without a health path, but never one of the gateway', async () => {
-    const timer = fakeTimer({ auto: true });
+    const timer = fakeTimer();
     const http = scripted(timer, [fromGateway(502, GATEWAY_FAILED), status(404)]);
 
-    const result = await prober(timer, http.get).http({ release: 'r7', service: 'web' });
+    const result = await drive(
+      timer,
+      prober(timer, http.get).http({ release: 'r7', service: 'web' }),
+    );
 
     expect(result).toEqual({ healthy: true, service: 'web', elapsedMs: 1_000 });
     expect(http.urls[0]).toBe('http://10.237.11.2:8480/probe/r7/web/');
   });
 
   it('refuses a health path that is not a plain path, without naming the service', async () => {
-    const timer = fakeTimer({ auto: true });
+    const timer = fakeTimer();
 
     const error = await prober(timer, scripted(timer, [status(200)]).get)
       .http({ release: 'r7', service: 'password-hunter2', health: '/../x' })
@@ -160,20 +176,27 @@ describe('Prober.http', () => {
     expect((error as Error).message).not.toContain('hunter2');
   });
 
-  it('does not count an answer that arrives after the limit', async () => {
-    const timer = fakeTimer({ auto: true });
-    // Ignores its time limit and answers late.
-    const get: HttpGet = async () => {
-      await timer.sleep(31_000);
-      return status(200);
+  it('ends at the limit when a request never settles, and cancels each request', async () => {
+    const timer = fakeTimer();
+    const signals: AbortSignal[] = [];
+    // Ignores its time limit and its signal: it never answers and never fails.
+    const get: HttpGet = (_url, { signal }) => {
+      signals.push(signal);
+      return new Promise<ProbeAnswer>(() => {});
     };
+    const probe = new Prober({ settings: SETTINGS, timer, get, limitMs: 12_000 });
 
-    const result = await prober(timer, get).http({ release: 'r7', service: 'api' });
+    const result = await drive(timer, probe.http({ release: 'r7', service: 'api' }));
 
     expect(result).toMatchObject({
       healthy: false,
+      elapsedMs: 12_000,
       last: { kind: 'connection', error: 'timeout' },
     });
+    // Attempts at 0 and 6 seconds, each cut off after 5 seconds.
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(timer.sleeping()).toBe(0);
   });
 });
 
@@ -205,18 +228,6 @@ describe('Prober.running (services without a port)', () => {
       return next;
     };
     return { inspect, times, signals };
-  }
-
-  /** Lets the probe run, moving the fake time forward whenever it waits. */
-  async function drive<T>(timer: FakeTimer, promise: Promise<T>, stepMs = 500): Promise<T> {
-    let settled = false;
-    void promise.finally(() => (settled = true)).catch(() => {});
-    for (let guard = 0; guard < 10_000; guard++) {
-      await new Promise((resolve) => setImmediate(resolve));
-      if (settled) return promise;
-      timer.advance(stepMs);
-    }
-    throw new Error('The probe never ended.');
   }
 
   function probe(timer: FakeTimer, inspect: Inspector['inspect']): Promise<ProbeResult> {

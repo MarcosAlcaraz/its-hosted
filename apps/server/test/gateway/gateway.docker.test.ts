@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import Docker from 'dockerode';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { systemTimer } from '../../src/clock.js';
 import { loadConfig } from '../../src/config.js';
 import {
   DockerContainerEngine,
@@ -15,6 +16,7 @@ import {
   type ContainerSummary,
   type NetworkSummary,
 } from '../../src/engine/index.js';
+import type { GatewayAdmin } from '../../src/gateway/admin.js';
 import {
   GATEWAY_HEADER,
   GATEWAY_NO_ROUTE,
@@ -22,6 +24,9 @@ import {
   type CaddyConfig,
   type GatewaySettings,
 } from '../../src/gateway/config.js';
+import { Gateway, engineNetworks } from '../../src/gateway/gateway.js';
+import { PortAllocator } from '../../src/gateway/ports.js';
+import { Store } from '../../src/store/store.js';
 import { checkCompose, type ComposeModel } from './compose-model.js';
 
 // Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts). It starts the gateway from
@@ -30,6 +35,8 @@ const COMPOSE = fileURLToPath(new URL('../../../../deploy/compose.yaml', import.
 const PROJECT = `its-hosted-test-${randomBytes(4).toString('hex')}`;
 const PRIVATE_PORTS = '20000-20004';
 const APP_PORT = 20000;
+/** The range after the change that recreates the gateway. */
+const CHANGED_PORTS = { first: 20005, last: 20009 };
 const NODE = 'node:24-alpine';
 const BUSYBOX = 'busybox:1.37';
 const HELPER_LABEL = 'its-hosted.test';
@@ -49,19 +56,33 @@ function hostAddress(): string {
 // Private ports are published on a host address that apps can reach, unlike loopback.
 const PRIVATE_BIND = hostAddress();
 
-function compose(...args: string[]): Promise<{ stdout: string }> {
+function compose(
+  args: string[],
+  settings: { privatePorts?: string } = {},
+): Promise<{ stdout: string }> {
   return run(
     'docker',
     ['compose', '--env-file', '/dev/null', '-p', PROJECT, '-f', COMPOSE, ...args],
     {
       env: {
         ...process.env,
-        ITS_HOSTED_PRIVATE_PORTS: PRIVATE_PORTS,
+        ITS_HOSTED_PRIVATE_PORTS: settings.privatePorts ?? PRIVATE_PORTS,
         ITS_HOSTED_PRIVATE_BIND: PRIVATE_BIND,
       },
       maxBuffer: 16 * 1024 * 1024,
     },
   );
+}
+
+/** The id of the gateway container that compose runs now. */
+async function gatewayContainerId(): Promise<string> {
+  const [caddy] = await docker.listContainers({
+    filters: {
+      label: [`com.docker.compose.project=${PROJECT}`, 'com.docker.compose.service=gateway'],
+    },
+  });
+  if (caddy === undefined) throw new Error('The gateway did not start.');
+  return caddy.Id;
 }
 
 async function ensureImage(image: string): Promise<void> {
@@ -193,9 +214,10 @@ describe('gateway from deploy/compose.yaml', () => {
   let caddyId: string;
   let config: CaddyConfig;
 
-  const shopUpstream = (service: string) => ({
+  const shopUpstream = (service: string, port = 8080) => ({
     host: serviceAlias(engine.instanceId, 'shop', 'r1', service),
-    port: 8080,
+    port,
+    network: network.id,
   });
 
   const shopApp = () => ({
@@ -230,8 +252,33 @@ describe('gateway from deploy/compose.yaml', () => {
     return JSON.parse(output) as { status: number; body: string };
   }
 
+  /** The gateway's admin API through `admin`, as the server reaches it through the socket. */
+  const helperAdmin: GatewayAdmin = {
+    load: async (loaded) => {
+      const answer = await admin('POST', '/load', JSON.stringify(loaded));
+      if (answer.status !== 200)
+        throw new Error(`The gateway refused the load (${answer.status}).`);
+    },
+    config: async () => {
+      const answer = await admin('GET', '/config/');
+      if (answer.status !== 200) throw new Error(`The gateway did not answer (${answer.status}).`);
+      return JSON.parse(answer.body) as unknown;
+    },
+  };
+
+  /** Caddy's container as the server finds it: by the name in its settings, holding the gateway addresses. */
+  const gatewayTarget = () => ({
+    container: settings.container ?? '',
+    addresses: [settings.edgeAddress, settings.controlAddress],
+  });
+
+  /** What the gateway container wrote to its log. */
+  async function gatewayLog(): Promise<string> {
+    return demux(await docker.getContainer(caddyId).logs({ stdout: true, stderr: true }));
+  }
+
   beforeAll(async () => {
-    model = JSON.parse((await compose('config', '--format', 'json')).stdout) as ComposeModel;
+    model = JSON.parse((await compose(['config', '--format', 'json'])).stdout) as ComposeModel;
     expect(checkCompose(model)).toEqual([]);
     const gateway = loadConfig(
       model.services['server']?.environment as Record<string, string>,
@@ -241,14 +288,8 @@ describe('gateway from deploy/compose.yaml', () => {
     adminVolume = `${PROJECT}_gateway-admin`;
 
     await Promise.all([ensureImage(NODE), ensureImage(BUSYBOX)]);
-    await compose('up', '--detach', 'gateway');
-    const [caddy] = await docker.listContainers({
-      filters: {
-        label: [`com.docker.compose.project=${PROJECT}`, 'com.docker.compose.service=gateway'],
-      },
-    });
-    if (caddy === undefined) throw new Error('The gateway did not start.');
-    caddyId = caddy.Id;
+    await compose(['up', '--detach', 'gateway']);
+    caddyId = await gatewayContainerId();
 
     // A release with a front end and a back end, joined by the gateway as a deploy does.
     network = await engine.createNetwork({ app: 'shop', release: 'r1' });
@@ -265,7 +306,8 @@ describe('gateway from deploy/compose.yaml', () => {
     });
     await engine.startContainer(web.id);
     await engine.startContainer(api.id);
-    await docker.getNetwork(network.id).connect({ Container: caddyId });
+    // As the gateway does before it routes a release.
+    await engine.attachGateway(gatewayTarget(), [network.id]);
 
     config = buildCaddyConfig(settings, {
       apps: [shopApp()],
@@ -279,7 +321,7 @@ describe('gateway from deploy/compose.yaml', () => {
       filters: { label: [`${LABELS.instance}=${engine.instanceId}`] },
     });
     for (const container of owned) await docker.getContainer(container.Id).remove({ force: true });
-    await compose('down', '--volumes', '--timeout', '1');
+    await compose(['down', '--volumes', '--timeout', '1']);
     if (network !== undefined) await engine.removeNetwork(network.id);
   });
 
@@ -406,10 +448,11 @@ describe('gateway from deploy/compose.yaml', () => {
       // The container name does not fit in one DNS label; the alias the gateway dials does.
       expect(container.name.length).toBeGreaterThan(63);
       await engine.startContainer(container.id);
-      await docker.getNetwork(long.id).connect({ Container: caddyId });
+      await engine.attachGateway(gatewayTarget(), [long.id]);
       const upstream = {
         host: serviceAlias(engine.instanceId, scope.app, scope.release, service),
         port: 8080,
+        network: long.id,
       };
       const withLong = buildCaddyConfig(settings, {
         apps: [shopApp(), { app: scope.app, port, routes: [{ path: '/', upstream }] }],
@@ -434,6 +477,86 @@ describe('gateway from deploy/compose.yaml', () => {
         .catch(() => {});
       if (container !== undefined) await docker.getContainer(container.id).remove({ force: true });
       await engine.removeNetwork(long.id);
+    }
+  });
+
+  it('writes no request URI or header of a failed proxy request to the gateway log', async () => {
+    // A route to a port where the service does not listen: every request fails in the reverse proxy.
+    const broken = shopApp();
+    broken.routes.push({ path: '/broken', upstream: shopUpstream('api', 9) });
+    const failing = buildCaddyConfig(settings, { apps: [broken], probes: [] });
+    const request = (secret: string) =>
+      fetch(`http://${PRIVATE_BIND}:${APP_PORT}/broken/x?token=${secret}`, {
+        headers: { 'x-api-key': secret },
+      });
+    const hidden = `sentinel-hidden-${randomBytes(8).toString('hex')}`;
+    const control = `sentinel-control-${randomBytes(8).toString('hex')}`;
+    try {
+      expect(await admin('POST', '/load', JSON.stringify(failing))).toEqual({
+        status: 200,
+        body: '',
+      });
+      expect((await request(hidden)).status).toBe(502);
+
+      // The same failure under Caddy's default logging, which writes the request: it shows the check reads the log,
+      // and once it appears, the log of the earlier request has been written too.
+      const defaultLogging: Partial<CaddyConfig> = { ...failing };
+      delete defaultLogging.logging;
+      expect(await admin('POST', '/load', JSON.stringify(defaultLogging))).toEqual({
+        status: 200,
+        body: '',
+      });
+      expect((await request(control)).status).toBe(502);
+      let log = '';
+      for (let attempt = 0; attempt < 50 && !log.includes(control); attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        log = await gatewayLog();
+      }
+
+      expect(log).toContain(control);
+      expect(log).not.toContain(hidden);
+    } finally {
+      await admin('POST', '/load', JSON.stringify(config));
+    }
+  });
+
+  // Last: it recreates the gateway container.
+  it('joins a recreated gateway to the release networks again and serves the moved app', async () => {
+    const store = Store.open(':memory:');
+    const gateway = new Gateway({
+      settings,
+      admin: helperAdmin,
+      networks: engineNetworks(engine, gatewayTarget()),
+      store,
+      timer: systemTimer,
+    });
+    try {
+      new PortAllocator(store, systemTimer, { first: APP_PORT, last: APP_PORT + 4 }).assign('shop');
+      store.routing.setRoutes('shop', shopApp().routes);
+
+      // A changed port range changes the published ports, so compose recreates the gateway container.
+      await compose(['up', '--detach', 'gateway'], {
+        privatePorts: `${CHANGED_PORTS.first}-${CHANGED_PORTS.last}`,
+      });
+      const previous = caddyId;
+      caddyId = await gatewayContainerId();
+      expect(caddyId).not.toBe(previous);
+      const recreated = await docker.getContainer(caddyId).inspect();
+      expect(Object.keys(recreated.NetworkSettings.Networks)).not.toContain(network.name);
+      expect(settings.container).toBe(recreated.Name.replace(/^\//, ''));
+
+      // What the server does at start: move the app into the new range, then rebuild the gateway.
+      expect(new PortAllocator(store, systemTimer, CHANGED_PORTS).reconcile()).toBe(1);
+      expect(await gateway.ensureLoaded()).toBe(true);
+
+      const base = `http://${PRIVATE_BIND}:${CHANGED_PORTS.first}`;
+      expect(await (await fetch(`${base}/api/users`)).text()).toBe('api-users\n');
+      expect(await (await fetch(`${base}/`)).text()).toBe('web\n');
+      const joined = await docker.getContainer(caddyId).inspect();
+      expect(joined.NetworkSettings.Networks[network.name]?.NetworkID).toBe(network.id);
+    } finally {
+      await gateway.stop();
+      store.close();
     }
   });
 });

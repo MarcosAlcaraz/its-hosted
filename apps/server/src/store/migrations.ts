@@ -71,6 +71,7 @@ export const MIGRATIONS: readonly Migration[] = [
         path TEXT NOT NULL,
         upstream_host TEXT NOT NULL,
         upstream_port INTEGER NOT NULL CHECK (upstream_port BETWEEN 1 AND 65535),
+        upstream_network TEXT NOT NULL,
         PRIMARY KEY (app, path)
       ) STRICT;
     `,

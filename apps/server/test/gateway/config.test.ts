@@ -7,10 +7,10 @@ import {
   type Upstream,
 } from '../../src/gateway/config.js';
 import { GatewayError } from '../../src/gateway/errors.js';
-import { INSTANCE, SETTINGS } from './settings.js';
+import { INSTANCE, NETWORK, SETTINGS } from './settings.js';
 
 function upstream(app: string, release: string, service: string, port: number): Upstream {
-  return { host: serviceAlias(INSTANCE, app, release, service), port };
+  return { host: serviceAlias(INSTANCE, app, release, service), port, network: NETWORK };
 }
 
 function expectInvalid(state: GatewayState, settings: GatewaySettings = SETTINGS): GatewayError {
@@ -141,11 +141,37 @@ describe('buildCaddyConfig', () => {
     ],
   ])('refuses an upstream that is %s', (_name, host) => {
     const error = expectInvalid({
-      apps: [{ app: 'shop', port: 20000, routes: [{ path: '/', upstream: { host, port: 80 } }] }],
+      apps: [
+        {
+          app: 'shop',
+          port: 20000,
+          routes: [{ path: '/', upstream: { host, port: 80, network: NETWORK } }],
+        },
+      ],
       probes: [],
     });
 
     expect(error.message).not.toContain(host);
+  });
+
+  it.each(['host', 'bridge', 'a'.repeat(63), 'A'.repeat(64)])(
+    'refuses an upstream whose release network is %s, not a network id',
+    (network) => {
+      const route = { path: '/', upstream: { ...upstream('shop', 'r1', 'web', 80), network } };
+
+      const error = expectInvalid({
+        apps: [{ app: 'shop', port: 20000, routes: [route] }],
+        probes: [],
+      });
+
+      expect(error.message).toBe('The release network of a route is not valid.');
+    },
+  );
+
+  it('leaves the loggers that write request URIs and headers out of Caddy log', () => {
+    expect(buildCaddyConfig(SETTINGS, { apps: [], probes: [] }).logging).toEqual({
+      logs: { default: { exclude: ['http.log.error', 'http.handlers.reverse_proxy'] } },
+    });
   });
 
   it('refuses two apps on one port and a probe target given twice', () => {
@@ -242,7 +268,10 @@ describe('buildCaddyConfig', () => {
         probes: [],
       }),
       expectInvalid({ apps: [], probes: [probe, probe] }),
-      expectInvalid({ apps: [], probes: [{ ...probe, upstream: { host: 'server', port: 80 } }] }),
+      expectInvalid({
+        apps: [],
+        probes: [{ ...probe, upstream: { ...probe.upstream, host: 'server' } }],
+      }),
       expectInvalid({ apps: [], probes: [{ ...probe, upstream: { ...probe.upstream, port: 0 } }] }),
     ];
 

@@ -5,6 +5,7 @@ import {
   type ContainerEngine,
   type ContainerState,
   type ContainerSummary,
+  type GatewayContainer,
   type ImageSummary,
   type InspectOptions,
   type NetworkScope,
@@ -15,6 +16,8 @@ import {
 import {
   EngineError,
   isEngineError,
+  joinFailure,
+  notGateway,
   notOwned,
   notReleaseNetwork,
   releaseNetworkReplaced,
@@ -35,7 +38,9 @@ import {
   ContainerPolicy,
   assertBoundToNetwork,
   assertPlainVolume,
+  isReleaseNetwork,
   networkName,
+  releaseNetworkIds,
   type PolicyOptions,
 } from './policy.js';
 import { checkStopTimeout, parseNetworkScope, type ServiceSpec } from './spec.js';
@@ -59,6 +64,8 @@ export interface DockerClient {
   getNetwork(id: string): {
     inspect(): Promise<Docker.NetworkInspectInfo>;
     remove(): Promise<unknown>;
+    /** Only to join the gateway container to a release network. */
+    connect(options: { Container: string }): Promise<unknown>;
   };
   listNetworks(options?: Docker.NetworkListOptions): Promise<Docker.NetworkInspectInfo[]>;
 
@@ -163,6 +170,55 @@ export class DockerContainerEngine implements ContainerEngine {
     await this.run(`remove network ${network.Name}`, () =>
       this.docker.getNetwork(network.Id).remove(),
     );
+  }
+
+  /**
+   * The gateway container is found by name and proves it is the gateway by holding its fixed addresses. Each network
+   * is inspected by id and must be a release network of this installation; Docker then gets the inspected ids, so a
+   * container or network that is replaced in between is never joined: the call fails, and the next one tries again.
+   */
+  async attachGateway(
+    gateway: GatewayContainer,
+    networkIds: readonly string[],
+    options: InspectOptions = {},
+  ): Promise<void> {
+    const { signal } = options;
+    const wanted = releaseNetworkIds(networkIds);
+    if (wanted.length === 0) return;
+    signal?.throwIfAborted();
+    const info = await this.run('inspect the gateway container', () =>
+      this.docker
+        .getContainer(gateway.container)
+        .inspect(signal === undefined ? undefined : { abortSignal: signal }),
+    ).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      throw error;
+    });
+    const endpoints = Object.values(info.NetworkSettings?.Networks ?? {});
+    const addresses = new Set(endpoints.map((endpoint) => endpoint.IPAddress));
+    if (!gateway.addresses.every((address) => addresses.has(address))) throw notGateway();
+    const joined = new Set(endpoints.map((endpoint) => endpoint.NetworkID));
+    const failures: unknown[] = [];
+    for (const id of wanted) {
+      if (joined.has(id)) continue;
+      signal?.throwIfAborted();
+      try {
+        const network = await this.run('inspect a release network', () =>
+          this.docker.getNetwork(id).inspect(),
+        );
+        if (network.Id !== id || !isReleaseNetwork(this.instanceId, network.Name, network.Labels)) {
+          throw notOwned('Network', id);
+        }
+        await this.run('join the gateway to a release network', () =>
+          this.docker.getNetwork(id).connect({ Container: info.Id }),
+        );
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    signal?.throwIfAborted();
+    const failure = joinFailure(failures);
+    if (failure !== undefined) throw failure;
   }
 
   async createService(spec: ServiceSpec): Promise<ContainerSummary> {

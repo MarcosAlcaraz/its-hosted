@@ -39,7 +39,11 @@ Cambia las subredes solo si chocan con una red que ya usas.
   app, a la escucha de sondeos ni al servidor a través de la pasarela.
 - Su API de administración es un socket Unix en un volumen que solo montan el servidor y la pasarela.
 - El servidor carga la configuración completa de la pasarela al arrancar y la comprueba cada 10 segundos. Si la
-  pasarela se reinicia vacía, el servidor vuelve a cargar las rutas de todas las apps en marcha.
+  pasarela se reinicia vacía, el servidor vuelve a cargar las rutas de todas las apps en marcha. Si el contenedor de la
+  pasarela se vuelve a crear, por ejemplo tras cambiar `ITS_HOSTED_PRIVATE_PORTS`, antes lo une de nuevo a las redes de
+  esas versiones.
+- El registro de la pasarela omite las peticiones fallidas y los errores del proxy, porque sus direcciones y cabeceras
+  pueden llevar secretos.
 - Cuando `ITS_HOSTED_PRIVATE_BIND` es una dirección LAN o de Tailscale, las apps también podrían llegar a ella. Docker
   pasa su tráfico por su NAT, así que llega a la pasarela desde la dirección propia de la red `edge`. La pasarela
   cierra sin respuesta toda conexión que venga de la subred edge, mientras que los equipos de la LAN o de la tailnet

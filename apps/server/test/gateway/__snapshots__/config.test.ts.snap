@@ -180,6 +180,16 @@ exports[`buildCaddyConfig > gives several apps their own listeners, in a stable 
       },
     },
   },
+  "logging": {
+    "logs": {
+      "default": {
+        "exclude": [
+          "http.log.error",
+          "http.handlers.reverse_proxy",
+        ],
+      },
+    },
+  },
 }
 `;
 
@@ -235,6 +245,16 @@ exports[`buildCaddyConfig > keeps the admin API on its socket and the probe list
             },
           ],
         },
+      },
+    },
+  },
+  "logging": {
+    "logs": {
+      "default": {
+        "exclude": [
+          "http.log.error",
+          "http.handlers.reverse_proxy",
+        ],
       },
     },
   },
@@ -316,6 +336,16 @@ exports[`buildCaddyConfig > routes one service on its private port, bound to the
             },
           ],
         },
+      },
+    },
+  },
+  "logging": {
+    "logs": {
+      "default": {
+        "exclude": [
+          "http.log.error",
+          "http.handlers.reverse_proxy",
+        ],
       },
     },
   },
@@ -449,6 +479,16 @@ exports[`buildCaddyConfig > tries the longest of two routes first and keeps the 
             },
           ],
         },
+      },
+    },
+  },
+  "logging": {
+    "logs": {
+      "default": {
+        "exclude": [
+          "http.log.error",
+          "http.handlers.reverse_proxy",
+        ],
       },
     },
   },

@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 /** A route as stored. Checked by the gateway before it is written. */
 export interface StoredRoute {
   path: string;
-  upstream: { host: string; port: number };
+  upstream: { host: string; port: number; network: string };
 }
 
 /** An app with its private port and the routes it serves now. */
@@ -19,6 +19,7 @@ interface RouteRow {
   path: string;
   upstream_host: string;
   upstream_port: number;
+  upstream_network: string;
 }
 
 /** Private ports and the routes the gateway serves. Callers run changes in a store transaction. */
@@ -71,10 +72,11 @@ export class RoutingRepository {
   setRoutes(app: string, routes: readonly StoredRoute[]): void {
     this.#db.prepare('DELETE FROM gateway_routes WHERE app = ?').run(app);
     const insert = this.#db.prepare(
-      'INSERT INTO gateway_routes (app, path, upstream_host, upstream_port) VALUES (?, ?, ?, ?)',
+      `INSERT INTO gateway_routes (app, path, upstream_host, upstream_port, upstream_network)
+       VALUES (?, ?, ?, ?, ?)`,
     );
     for (const route of routes) {
-      insert.run(app, route.path, route.upstream.host, route.upstream.port);
+      insert.run(app, route.path, route.upstream.host, route.upstream.port, route.upstream.network);
     }
   }
 
@@ -82,7 +84,7 @@ export class RoutingRepository {
   listRoutedApps(): RoutedApp[] {
     const rows = this.#db
       .prepare(
-        `SELECT p.app, p.port, r.path, r.upstream_host, r.upstream_port
+        `SELECT p.app, p.port, r.path, r.upstream_host, r.upstream_port, r.upstream_network
          FROM gateway_routes r JOIN app_ports p ON p.app = r.app
          ORDER BY p.app, r.path`,
       )
@@ -96,7 +98,11 @@ export class RoutingRepository {
       }
       app.routes.push({
         path: row.path,
-        upstream: { host: row.upstream_host, port: row.upstream_port },
+        upstream: {
+          host: row.upstream_host,
+          port: row.upstream_port,
+          network: row.upstream_network,
+        },
       });
     }
     return [...apps.values()];

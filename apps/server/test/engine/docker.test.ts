@@ -19,7 +19,7 @@ interface StubObject {
   /** For containers: the network named in the host config. For networks: attached running containers. */
   network?: string;
   /** For containers: the stored endpoints, keyed by network name, as `docker inspect` reports them. */
-  endpoints?: Record<string, { NetworkID?: string }>;
+  endpoints?: Record<string, { NetworkID?: string; IPAddress?: string }>;
   containers?: string[];
   /** For containers: the host config Docker stored, as `docker inspect` reports it. */
   hostConfig?: Record<string, unknown>;
@@ -173,6 +173,10 @@ class StubDocker implements DockerClient {
         } as unknown as Docker.NetworkInspectInfo;
       },
       remove: async () => void this.changes.push(`remove network ${idOrName}`),
+      connect: async (options: { Container: string }) => {
+        this.find(this.networks, idOrName);
+        this.changes.push(`connect ${options.Container} to ${idOrName}`);
+      },
     };
   }
 
@@ -586,6 +590,80 @@ describe('DockerContainerEngine start safety', () => {
 
     await engine.startContainer(created.id);
     expect(client.changes).toEqual([`start ${created.id}`]);
+  });
+});
+
+describe('DockerContainerEngine gateway networks', () => {
+  const ADDRESSES = ['10.237.10.2', '10.237.11.2'];
+
+  /** Caddy's container, as the deploy file creates it: on edge and control, with their fixed addresses. */
+  function gatewayContainer(client: StubDocker, addresses = ADDRESSES): void {
+    client.containers.push({
+      id: 'caddy-id',
+      name: 'its-hosted-gateway-1',
+      labels: { 'com.docker.compose.service': 'gateway' },
+      endpoints: Object.fromEntries(
+        addresses.map((address, index) => [
+          `net-${index}`,
+          { NetworkID: networkId(), IPAddress: address },
+        ]),
+      ),
+    });
+  }
+
+  const gateway = { container: 'its-hosted-gateway-1', addresses: ADDRESSES };
+
+  it('joins the release networks it has not joined yet, by the inspected container id', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client);
+    const first = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const second = await engine.createNetwork({ app: 'blog', release: 'b1' });
+    const caddy = client.containers[0];
+    if (caddy?.endpoints === undefined) throw new Error('No gateway container.');
+    caddy.endpoints[second.name] = { NetworkID: second.id, IPAddress: '172.30.0.3' };
+    client.changes.length = 0;
+
+    await engine.attachGateway(gateway, [first.id, second.id, first.id]);
+
+    expect(client.changes).toEqual([`connect caddy-id to ${first.id}`]);
+  });
+
+  it('refuses a container that does not hold the gateway addresses and joins nothing', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client, ['10.237.10.2']);
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    client.changes.length = 0;
+
+    await expectEngineError(engine.attachGateway(gateway, [network.id]), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('never joins a foreign network or one that copies the labels under another name, but joins the others', async () => {
+    const { client, engine, instanceId, other } = setup();
+    gatewayContainer(client);
+    const own = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const foreign = networkId();
+    client.networks.push({
+      id: foreign,
+      name: networkName(other, 'shop', 'r1'),
+      labels: ownLabels(other, { app: 'shop', release: 'r1' }),
+    });
+    const copied = networkId();
+    client.networks.push({
+      id: copied,
+      name: 'host-lan',
+      labels: ownLabels(instanceId, { app: 'shop', release: 'r1' }),
+    });
+    client.changes.length = 0;
+
+    const error = await expectEngineError(
+      engine.attachGateway(gateway, [foreign, own.id, copied]),
+      'engine_failed',
+    );
+
+    expect(error.message).toBe('The gateway could not join 2 release networks.');
+    expect(client.changes).toEqual([`connect caddy-id to ${own.id}`]);
+    await expectEngineError(engine.attachGateway(gateway, ['host']), 'invalid_spec');
   });
 });
 

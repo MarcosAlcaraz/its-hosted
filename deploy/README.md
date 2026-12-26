@@ -39,7 +39,10 @@ Change the subnets only if they clash with a network you already use.
   probe listener or the server through the gateway.
 - Its admin API is a Unix socket in a volume that only the server and the gateway mount.
 - The server loads the whole gateway configuration at start and checks it every 10 seconds. If the gateway restarts
-  empty, the server loads the routes of every running app again.
+  empty, the server loads the routes of every running app again. If the gateway container is recreated, for example
+  after `ITS_HOSTED_PRIVATE_PORTS` changed, it first joins it to the networks of those releases again.
+- The gateway's log leaves out failed requests and proxy errors, because their addresses and headers can carry
+  secrets.
 - When `ITS_HOSTED_PRIVATE_BIND` is a LAN or Tailscale address, apps could reach it too. Docker sends their traffic
   through its NAT, so it reaches the gateway from the `edge` network's own address. The gateway closes every
   connection from the edge subnet without an answer, while devices on the LAN or the tailnet keep their own address

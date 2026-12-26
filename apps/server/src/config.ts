@@ -13,6 +13,9 @@ const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'
 
 const PORT_MESSAGE = 'expected an integer between 1 and 65535';
 
+/** Docker's rule for container names. */
+const CONTAINER_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+
 const ip = z.union([z.ipv4(), z.ipv6()], { error: 'expected an IPv4 or IPv6 address' });
 
 /** `0.0.0.0` and `::` mean every interface, including the app networks the gateway joins. */
@@ -61,6 +64,11 @@ const ConfigSchema = z.object({
   ITS_HOSTED_GATEWAY_EDGE_ADDRESS: listenerAddress.default('10.237.10.2'),
   ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: listenerAddress.default('10.237.11.2'),
   ITS_HOSTED_GATEWAY_PROBE_PORT: port.default(8480),
+  // Caddy's container, which the server joins to release networks. `deploy/compose.yaml` sets it.
+  ITS_HOSTED_GATEWAY_CONTAINER: z
+    .string()
+    .regex(CONTAINER_NAME, { error: 'expected a container name' })
+    .optional(),
   // Where the private ports are published, and the edge network. They decide which clients the gateway refuses.
   ITS_HOSTED_PRIVATE_BIND: listenerAddress.default('127.0.0.1'),
   ITS_HOSTED_EDGE_SUBNET: subnet.default('10.237.10.0/24'),
@@ -138,6 +146,9 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
             probePort: values.ITS_HOSTED_GATEWAY_PROBE_PORT,
             privateBind: values.ITS_HOSTED_PRIVATE_BIND,
             edgeSubnet: values.ITS_HOSTED_EDGE_SUBNET,
+            ...(values.ITS_HOSTED_GATEWAY_CONTAINER === undefined
+              ? {}
+              : { container: values.ITS_HOSTED_GATEWAY_CONTAINER }),
           },
   };
 }

@@ -76,6 +76,11 @@ describe('deploy/compose.yaml', () => {
         }),
       'the admin API must listen on a Unix socket',
     ],
+    [
+      'a server that cannot find the gateway container',
+      (model) => delete model.services['server']?.environment?.['ITS_HOSTED_GATEWAY_CONTAINER'],
+      'the server must name the gateway container',
+    ],
   ])('finds %s', (_name, change, problem) => {
     const model = structuredClone(fixture.config);
     change(model);

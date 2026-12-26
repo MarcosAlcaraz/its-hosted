@@ -14,3 +14,10 @@ Gateway listeners and the admin API MUST NOT be reachable from an app network.
 #### Scenario: Listener on every interface
 - **WHEN** the edge, control or private bind address is `0.0.0.0` or `::`
 - **THEN** the configuration is refused
+
+### Requirement: No request data in gateway logs
+The gateway's log MUST NOT contain the URI or headers of a request it served or failed to serve.
+
+#### Scenario: Proxy request fails
+- **WHEN** a request with a secret in its query string and in a header fails in the reverse proxy
+- **THEN** the gateway's log does not contain the secret

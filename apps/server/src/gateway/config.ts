@@ -1,5 +1,5 @@
 import { BlockList, isIP } from 'node:net';
-import { SERVICE_ALIAS_PATTERN } from '../engine/policy.js';
+import { NETWORK_ID_PATTERN, SERVICE_ALIAS_PATTERN } from '../engine/policy.js';
 import { NAME_PATTERN } from '../engine/spec.js';
 import { invalidConfig } from './errors.js';
 
@@ -33,15 +33,22 @@ export interface GatewaySettings {
   privateBind: string;
   /** Subnet of the `edge` network, in CIDR notation. It contains `edgeAddress`. */
   edgeSubnet: string;
+  /**
+   * Name of Caddy's container (`ITS_HOSTED_GATEWAY_CONTAINER`), so the server can join it to release networks again
+   * after it was recreated. Not part of Caddy's configuration.
+   */
+  container?: string;
 }
 
 /**
  * A service container. `host` is its network alias (`serviceAlias`): unique across the release networks the gateway
- * joins, and short enough for DNS, unlike a container name.
+ * joins, and short enough for DNS, unlike a container name. `network` is the id of its release network, where the
+ * alias resolves: the gateway joins it before it routes or probes the service, also after Caddy was recreated.
  */
 export interface Upstream {
   host: string;
   port: number;
+  network: string;
 }
 
 /** Requests under `path` go to `upstream`, with the path unchanged. */
@@ -72,8 +79,17 @@ export interface GatewayState {
 /** The parts of Caddy's JSON configuration this module writes. */
 export interface CaddyConfig {
   admin: { listen: string; config: { persist: false } };
+  logging: { logs: { default: { exclude: string[] } } };
   apps: { http: { servers: Record<string, CaddyServer> } };
 }
+
+/**
+ * Caddy loggers that write request data: `http.log.error` logs each failed request with its URI (query string
+ * included) and headers, and the reverse proxy logs the request and the upstream's error with it. Requests come from
+ * clients and apps, so their URIs and headers can carry secrets. The gateway's log leaves these loggers out; Caddy's
+ * other logs (start, listeners, configuration loads) stay. Access logs are off, because no server sets `logs`.
+ */
+export const UNTRUSTED_LOGGERS = Object.freeze(['http.log.error', 'http.handlers.reverse_proxy']);
 
 export interface CaddyServer {
   listen: string[];
@@ -187,6 +203,7 @@ function hostPort(address: string, port: number): string {
  *   without an answer. Clients on the LAN or the tailnet keep their own address and are served.
  * - The probe listener binds to the control address only. Its own answers carry `GATEWAY_HEADER`.
  * - The admin API stays on its Unix socket: a configuration without `admin` would move it to a TCP port.
+ * - Caddy's log leaves out the loggers that write request URIs and headers (`UNTRUSTED_LOGGERS`).
  *
  * Every value is checked, and an invalid state throws `GATEWAY_INVALID_CONFIG` naming only declared fields.
  */
@@ -208,6 +225,7 @@ export function buildCaddyConfig(settings: GatewaySettings, state: GatewayState)
   servers[PROBE_SERVER] = probeServer(settings, state.probes);
   return {
     admin: { listen: `unix/${settings.adminSocket}`, config: { persist: false } },
+    logging: { logs: { default: { exclude: [...UNTRUSTED_LOGGERS] } } },
     apps: { http: { servers } },
   };
 }
@@ -317,6 +335,9 @@ function checkUpstream(upstream: Upstream, where: string): void {
     throw invalidConfig(`The upstream of ${where} is not a service container.`);
   }
   if (!isPort(upstream.port)) throw invalidConfig(`The upstream port of ${where} is not valid.`);
+  if (!NETWORK_ID_PATTERN.test(upstream.network)) {
+    throw invalidConfig(`The release network of ${where} is not valid.`);
+  }
 }
 
 function proxy(upstream: Upstream): CaddyHandler {

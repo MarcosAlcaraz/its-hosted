@@ -2,21 +2,54 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
+import { FakeContainerEngine } from '../../src/engine/fake.js';
 import { serviceAlias } from '../../src/engine/policy.js';
 import { CaddyAdminClient } from '../../src/gateway/admin.js';
 import type { Route } from '../../src/gateway/config.js';
 import { GatewayError } from '../../src/gateway/errors.js';
-import { Gateway } from '../../src/gateway/gateway.js';
+import { Gateway, type GatewayNetworks } from '../../src/gateway/gateway.js';
 import { PortAllocator } from '../../src/gateway/ports.js';
 import { prepareServer, startServer } from '../../src/start.js';
 import { Store } from '../../src/store/store.js';
 import { fakeSystem, fakeTimer, logCapture, tempDir, type FakeTimer } from '../helpers.js';
 import { FakeCaddy } from './fake-caddy.js';
-import { INSTANCE, SETTINGS } from './settings.js';
+import { INSTANCE, NETWORK, SETTINGS } from './settings.js';
 const SECRET_TEXT = 'text-from-caddy-not-to-repeat';
 
-function route(path: string, app: string, service: string): Route {
-  return { path, upstream: { host: serviceAlias(INSTANCE, app, 'r1', service), port: 8080 } };
+/** The network of release r2. */
+const NETWORK_R2 = 'b'.repeat(64);
+
+function route(path: string, app: string, service: string, release = 'r1'): Route {
+  return {
+    path,
+    upstream: {
+      host: serviceAlias(INSTANCE, app, release, service),
+      port: 8080,
+      network: release === 'r1' ? NETWORK : NETWORK_R2,
+    },
+  };
+}
+
+/** Stands for Caddy's release networks. `recreate` drops them, as recreating Caddy's container does. */
+class FakeNetworks implements GatewayNetworks {
+  readonly joined = new Set<string>();
+  readonly calls: string[][] = [];
+  /** How many loads Caddy had received at each call. */
+  readonly loadsBefore: number[] = [];
+  failure: unknown = null;
+
+  constructor(private readonly loads: () => number) {}
+
+  async attach(networkIds: readonly string[]): Promise<void> {
+    this.calls.push([...networkIds]);
+    this.loadsBefore.push(this.loads());
+    if (this.failure !== null) throw this.failure;
+    for (const id of networkIds) this.joined.add(id);
+  }
+
+  recreate(): void {
+    this.joined.clear();
+  }
 }
 
 async function expectGatewayError(promise: Promise<unknown>, code: string): Promise<GatewayError> {
@@ -30,6 +63,7 @@ async function expectGatewayError(promise: Promise<unknown>, code: string): Prom
 }
 
 interface Setup {
+  networks: FakeNetworks;
   caddy: FakeCaddy;
   store: Store;
   timer: FakeTimer;
@@ -47,9 +81,11 @@ async function setup(): Promise<Setup> {
   const store = Store.open(':memory:');
   const timer = fakeTimer();
   const errors: unknown[] = [];
+  const networks = new FakeNetworks(() => caddy.loads.length);
   const gateway = new Gateway({
     settings: SETTINGS,
     admin: caddy.client(),
+    networks,
     store,
     timer,
     onError: (error) => errors.push(error),
@@ -59,7 +95,7 @@ async function setup(): Promise<Setup> {
     () => store.close(),
     () => gateway.stop(),
   );
-  return { caddy, store, timer, gateway, errors };
+  return { networks, caddy, store, timer, gateway, errors };
 }
 
 /** Stores a running app with one route, as a deploy would. */
@@ -119,6 +155,7 @@ describe('Gateway', () => {
 
     expect(caddy.config).toEqual({
       admin: { listen: `unix/${SETTINGS.adminSocket}`, config: { persist: false } },
+      logging: expect.any(Object),
       apps: { http: { servers: { probe: expect.any(Object) } } },
     });
   });
@@ -135,6 +172,83 @@ describe('Gateway', () => {
 
     expect(await reloaded).toEqual(gateway.configuration());
     expect(caddy.loads).toHaveLength(2);
+  });
+
+  it('joins the release networks again after Caddy was recreated, before it loads the routes', async () => {
+    const { networks, caddy, store, timer, gateway } = await setup();
+    runningApp(store, timer, 'blog');
+    await gateway.addProbeTarget({
+      release: 'r2',
+      service: 'api',
+      upstream: route('/', 'blog', 'api', 'r2').upstream,
+    });
+    await gateway.start();
+    expect([...networks.joined].sort()).toEqual([NETWORK, NETWORK_R2]);
+
+    // A new Caddy container: empty, and only on edge and control.
+    networks.recreate();
+    caddy.config = null;
+    const reloaded = caddy.nextLoad();
+    timer.advance(10_000);
+    await reloaded;
+
+    // The networks were joined again before Caddy received the configuration that needs them.
+    expect(networks.calls.at(-1)?.sort()).toEqual([NETWORK, NETWORK_R2]);
+    expect(networks.loadsBefore.at(-1)).toBe(caddy.loads.length - 1);
+    expect([...networks.joined].sort()).toEqual([NETWORK, NETWORK_R2]);
+    expect(caddy.config).toEqual(gateway.configuration());
+  });
+
+  it('still loads the other routes when a network cannot be joined, and reports the failure', async () => {
+    const { networks, caddy, store, timer, gateway } = await setup();
+    runningApp(store, timer, 'blog');
+    networks.failure = new GatewayError('GATEWAY_NO_NETWORKS', 'No networks.');
+
+    await expectGatewayError(gateway.ensureLoaded(), 'GATEWAY_NO_NETWORKS');
+
+    expect(caddy.config).toEqual(gateway.configuration());
+  });
+
+  it('stores no route whose release network cannot be joined, and loads nothing', async () => {
+    const { networks, caddy, store, timer, gateway } = await setup();
+    new PortAllocator(store, timer).assign('shop');
+    networks.failure = new GatewayError('GATEWAY_NO_NETWORKS', 'No networks.');
+
+    await expectGatewayError(
+      gateway.setRoutes('shop', [route('/', 'shop', 'web')]),
+      'GATEWAY_NO_NETWORKS',
+    );
+    await expectGatewayError(
+      gateway.addProbeTarget({
+        release: 'r1',
+        service: 'web',
+        upstream: route('/', 'shop', 'web').upstream,
+      }),
+      'GATEWAY_NO_NETWORKS',
+    );
+
+    expect(caddy.loads).toEqual([]);
+    expect(gateway.state()).toEqual({ apps: [], probes: [] });
+  });
+
+  it('gives out copies of its state: changing them changes nothing it loads', async () => {
+    const { caddy, gateway } = await setup();
+    const target = { release: 'r1', service: 'api', upstream: route('/', 'shop', 'api').upstream };
+    await gateway.addProbeTarget(target);
+    const committed = gateway.configuration();
+
+    const [snapshot] = gateway.state().probes;
+    if (snapshot === undefined) throw new Error('No probe target.');
+    snapshot.release = 'r9';
+    snapshot.upstream.port = 1;
+    target.upstream.port = 2;
+    caddy.config = null;
+    await gateway.ensureLoaded();
+
+    expect(gateway.state().probes).toEqual([
+      { ...target, upstream: { ...target.upstream, port: 8080 } },
+    ]);
+    expect(caddy.config).toEqual(committed);
   });
 
   it('reports a rejected load at start and tries again at the next check', async () => {
@@ -176,12 +290,7 @@ describe('Gateway', () => {
     const { caddy, store, timer, gateway } = await setup();
     new PortAllocator(store, timer).assign('shop');
     const r1 = [{ path: '/', upstream: route('/', 'shop', 'web').upstream }];
-    const r2 = [
-      {
-        path: '/',
-        upstream: { host: serviceAlias(INSTANCE, 'shop', 'r2', 'web'), port: 8080 },
-      },
-    ];
+    const r2 = [route('/', 'shop', 'web', 'r2')];
     await gateway.setRoutes('shop', r1);
     const active = caddy.config;
 
@@ -206,9 +315,7 @@ describe('Gateway', () => {
     const { caddy, store, timer, gateway } = await setup();
     new PortAllocator(store, timer).assign('shop');
     const r1 = [route('/', 'shop', 'web')];
-    const r2 = [
-      { path: '/', upstream: { host: serviceAlias(INSTANCE, 'shop', 'r2', 'web'), port: 8080 } },
-    ];
+    const r2 = [route('/', 'shop', 'web', 'r2')];
     await gateway.setRoutes('shop', r1);
     const active = caddy.config;
     caddy.dropAnswers = 1;
@@ -352,6 +459,39 @@ describe('server start', () => {
     cleanups.push(() => result.server.close());
 
     expect(JSON.stringify(await loaded)).toContain('app-blog');
+  });
+
+  it('joins the gateway container named in the settings to the networks of the stored routes', async () => {
+    const engine = new FakeContainerEngine({ instanceId: INSTANCE });
+    const gatewayId = engine.host.addContainer({
+      name: 'its-hosted-gateway-1',
+      addresses: [SETTINGS.edgeAddress, SETTINGS.controlAddress],
+    });
+    const network = await engine.createNetwork({ app: 'blog', release: 'r1' });
+    const caddy = await FakeCaddy.start();
+    cleanups.push(() => caddy.close());
+    const config = loadConfig({
+      ITS_HOSTED_DATA_DIR: tempDir(),
+      ITS_HOSTED_GATEWAY_SOCKET: SETTINGS.adminSocket,
+      ITS_HOSTED_GATEWAY_CONTAINER: 'its-hosted-gateway-1',
+    });
+    const server = prepareServer(config, {
+      system: fakeSystem,
+      timer: fakeTimer(),
+      gatewayAdmin: caddy.client(),
+      engine,
+    });
+    cleanups.push(() => server.close());
+    new PortAllocator(server.store, fakeTimer()).assign('blog');
+    const web = route('/', 'blog', 'web');
+    server.store.routing.setRoutes('blog', [
+      { ...web, upstream: { ...web.upstream, network: network.id } },
+    ]);
+
+    await server.gateway?.start();
+
+    expect(engine.host.joinedNetworks(gatewayId)).toEqual([network.id]);
+    expect(JSON.stringify(caddy.config)).toContain('app-blog');
   });
 
   it('moves apps into a changed private port range before it rebuilds the gateway', async () => {

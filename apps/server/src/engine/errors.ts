@@ -47,3 +47,20 @@ export function releaseNetworkReplaced(container: string): EngineError {
     'Remove the container, create the release network again and recreate the service.',
   );
 }
+
+export function notGateway(): EngineError {
+  return new EngineError(
+    'conflict',
+    'The gateway container does not hold the gateway addresses.',
+    'Check ITS_HOSTED_GATEWAY_CONTAINER and the gateway addresses.',
+  );
+}
+
+/** The error for networks the gateway could not join: one failure as it is, several as a count with fixed text. */
+export function joinFailure(failures: readonly unknown[]): unknown {
+  if (failures.length <= 1) return failures[0];
+  return new EngineError(
+    'engine_failed',
+    `The gateway could not join ${failures.length} release networks.`,
+  );
+}

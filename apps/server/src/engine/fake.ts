@@ -5,6 +5,7 @@ import {
   type ContainerEngine,
   type ContainerState,
   type ContainerSummary,
+  type GatewayContainer,
   type ImageSummary,
   type InspectOptions,
   type NetworkScope,
@@ -12,7 +13,14 @@ import {
   type RemoveOptions,
   type StopOptions,
 } from './engine.js';
-import { EngineError, notOwned, notReleaseNetwork, releaseNetworkReplaced } from './errors.js';
+import {
+  EngineError,
+  joinFailure,
+  notGateway,
+  notOwned,
+  notReleaseNetwork,
+  releaseNetworkReplaced,
+} from './errors.js';
 import {
   LABELS,
   assertValidInstanceId,
@@ -26,7 +34,9 @@ import {
 import {
   ContainerPolicy,
   assertBoundToNetwork,
+  isReleaseNetwork,
   networkName,
+  releaseNetworkIds,
   type ContainerDefinition,
   type PolicyOptions,
 } from './policy.js';
@@ -47,6 +57,10 @@ interface FakeContainer extends FakeObject {
   /** Restarts by the restart policy. Tests may raise it to stand for a crash loop. */
   restartCount: number;
   definition: ContainerDefinition | null;
+  /** Addresses on its networks, as the deploy file fixes them for the gateway. */
+  addresses: string[];
+  /** Ids of the networks joined after creation, as the gateway joins release networks. */
+  joined: Set<string>;
 }
 
 interface FakeImage extends FakeObject {
@@ -73,7 +87,12 @@ export class FakeDockerHost {
 
   /** Adds a container created outside the engine, for example by another program on the host. */
   addContainer(
-    input: HostObjectInput & { image?: string; state?: ContainerState; network?: string } = {},
+    input: HostObjectInput & {
+      image?: string;
+      state?: ContainerState;
+      network?: string;
+      addresses?: string[];
+    } = {},
   ): string {
     const id = newId();
     this.containers.set(id, {
@@ -86,8 +105,20 @@ export class FakeDockerHost {
       exitCode: null,
       restartCount: 0,
       definition: null,
+      addresses: [...(input.addresses ?? [])],
+      joined: new Set(),
     });
     return id;
+  }
+
+  /** Ids of the networks a container joined after creation. */
+  joinedNetworks(idOrName: string): string[] {
+    return [...(findIn(this.containers, idOrName)?.joined ?? [])];
+  }
+
+  /** Disconnects a container from every network it joined after creation, as recreating it would. */
+  leaveNetworks(idOrName: string): void {
+    findIn(this.containers, idOrName)?.joined.clear();
   }
 
   addNetwork(input: HostObjectInput = {}): string {
@@ -189,12 +220,45 @@ export class FakeContainerEngine implements ContainerEngine {
   async removeNetwork(idOrName: string): Promise<void> {
     const network = this.owned(this.host.networks, idOrName, 'Network');
     const inUse = [...this.host.containers.values()].some(
-      (container) => container.network === network.id || container.network === network.name,
+      (container) =>
+        container.network === network.id ||
+        container.network === network.name ||
+        container.joined.has(network.id),
     );
     if (inUse) {
       throw new EngineError('conflict', `Network ${network.name} still has containers attached.`);
     }
     this.host.networks.delete(network.id);
+  }
+
+  async attachGateway(
+    gateway: GatewayContainer,
+    networkIds: readonly string[],
+    options: InspectOptions = {},
+  ): Promise<void> {
+    const wanted = releaseNetworkIds(networkIds);
+    options.signal?.throwIfAborted();
+    const container = findIn(this.host.containers, gateway.container);
+    if (container === undefined) {
+      throw new EngineError('not_found', 'The gateway container does not exist.');
+    }
+    if (!gateway.addresses.every((address) => container.addresses.includes(address))) {
+      throw notGateway();
+    }
+    const failures: unknown[] = [];
+    for (const id of wanted) {
+      if (container.joined.has(id)) continue;
+      const network = this.host.networks.get(id);
+      if (network === undefined) {
+        failures.push(new EngineError('not_found', 'A release network does not exist.'));
+      } else if (!isReleaseNetwork(this.instanceId, network.name, network.labels)) {
+        failures.push(notOwned('Network', id));
+      } else {
+        container.joined.add(id);
+      }
+    }
+    const failure = joinFailure(failures);
+    if (failure !== undefined) throw failure;
   }
 
   async createService(input: Parameters<ContainerEngine['createService']>[0]) {
@@ -221,6 +285,8 @@ export class FakeContainerEngine implements ContainerEngine {
       exitCode: null,
       restartCount: 0,
       definition: structuredClone(definition),
+      addresses: [],
+      joined: new Set(),
     };
     this.host.containers.set(id, container);
     return toContainerSummary(container);

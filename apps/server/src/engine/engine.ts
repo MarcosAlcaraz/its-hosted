@@ -35,6 +35,15 @@ export interface NetworkSummary {
   release: string;
 }
 
+/**
+ * Caddy's container, which the deploy file creates, not the engine. It is found by name, and it must hold every one of
+ * `addresses` (its fixed addresses on `edge` and `control`, which the server configures) to count as the gateway.
+ */
+export interface GatewayContainer {
+  container: string;
+  addresses: readonly string[];
+}
+
 export interface ImageSummary {
   id: string;
   tags: string[];
@@ -64,6 +73,16 @@ export interface ContainerEngine {
   createNetwork(scope: NetworkScope): Promise<NetworkSummary>;
   listNetworks(filter?: LabelFilter): Promise<NetworkSummary[]>;
   removeNetwork(idOrName: string): Promise<void>;
+  /**
+   * Joins the gateway container to the given release networks (by id) that it has not joined yet. Each network must
+   * be a release network of this installation. Other networks are still joined when one fails; the call then rejects.
+   * Changes nothing on the gateway container but its network endpoints.
+   */
+  attachGateway(
+    gateway: GatewayContainer,
+    networkIds: readonly string[],
+    options?: InspectOptions,
+  ): Promise<void>;
 
   /** Creates (without starting) a container for a service on its release network, using the container policy. */
   createService(spec: ServiceSpec): Promise<ContainerSummary>;

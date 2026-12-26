@@ -152,11 +152,7 @@ export class Prober {
       signal.throwIfAborted();
       const remaining = deadline - this.#now();
       if (remaining <= 0) break;
-      const answer = await this.#get(url, {
-        signal,
-        timeoutMs: Math.min(this.#attemptTimeoutMs, remaining),
-      });
-      signal.throwIfAborted();
+      const answer = await this.#attempt(url, Math.min(this.#attemptTimeoutMs, remaining), signal);
       if (this.#now() > deadline) {
         // An answer after the limit does not count.
         last = { kind: 'connection', error: 'timeout' };
@@ -182,6 +178,35 @@ export class Prober {
       await this.#timer.sleep(wait, signal);
     }
     return this.#unhealthy(check.service, started, last);
+  }
+
+  /**
+   * One request, limited to `timeoutMs` by the injected timer whether or not `get` keeps to it. When the time runs
+   * out first, the request is cancelled through its signal and counts as a timeout.
+   */
+  async #attempt(url: string, timeoutMs: number, signal: AbortSignal): Promise<ProbeAnswer> {
+    const attempt = new AbortController();
+    const forward = (): void => attempt.abort(signal.reason);
+    signal.addEventListener('abort', forward, { once: true });
+    try {
+      const timedOut = this.#timer.sleep(timeoutMs, attempt.signal).then(
+        (): ProbeAnswer => ({ kind: 'failed', reason: 'timeout' }),
+        (): ProbeAnswer => ({ kind: 'failed', reason: 'timeout' }),
+      );
+      const answer = await Promise.race([
+        this.#get(url, { signal: attempt.signal, timeoutMs }),
+        timedOut,
+      ]).catch((error: unknown) => {
+        signal.throwIfAborted();
+        throw error;
+      });
+      signal.throwIfAborted();
+      return answer;
+    } finally {
+      signal.removeEventListener('abort', forward);
+      // Ends the request or the timeout, whichever is still waiting.
+      attempt.abort(new GatewayError('GATEWAY_STOPPED', 'The probe attempt ended.'));
+    }
   }
 
   /**

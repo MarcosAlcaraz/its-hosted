@@ -3,6 +3,8 @@ import { loadConfig } from '../../src/config.js';
 
 /** The parts of `docker compose config --format json` that the checks read. */
 export interface ComposeModel {
+  /** The project name. Compose names containers `<project>-<service>-<number>`. */
+  name?: string;
   services: Record<string, ComposeService>;
   networks?: Record<string, ComposeNetwork>;
 }
@@ -126,6 +128,10 @@ export function checkCompose(model: ComposeModel): string[] {
   if (settings.edgeAddress !== edge?.ipv4_address) fail('the edge address must be the gateway one');
   if (settings.controlAddress !== control?.ipv4_address) {
     fail('the control address must be the gateway one');
+  }
+  // The server joins this container to release networks, also after it was recreated.
+  if (settings.container !== `${model.name ?? ''}-gateway-1`) {
+    fail('the server must name the gateway container');
   }
   // The gateway refuses connections from the edge subnet when the bind is not loopback.
   if (!hosts.has(settings.privateBind)) fail('the private bind must be the published address');
