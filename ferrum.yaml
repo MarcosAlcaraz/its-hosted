@@ -18,7 +18,8 @@ limits:
   # Effectively unlimited: the maintainer runs on subscriptions. Time and fix attempts still apply.
   # Using an API key? Lower these first.
   costUsdPerChange: 1000
-  costUsdPerRun: 1000
+  # Each running change reserves its whole limit, so this must be at least concurrency x costUsdPerChange.
+  costUsdPerRun: 10000
 run:
   concurrency: 4
   dependencies: stack
