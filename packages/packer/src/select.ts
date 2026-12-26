@@ -1,8 +1,9 @@
 import type { Dirent } from 'node:fs';
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import ignore, { type Ignore } from 'ignore';
 import { PackError } from './errors.js';
+import { openNoFollow, regularStats, type FileIdentity } from './open.js';
 
 /** Ignore files read in every folder. Their rules apply to that folder and below. */
 export const IGNORE_FILES = ['.gitignore', '.dockerignore'] as const;
@@ -32,6 +33,8 @@ export interface SelectedFile {
   size: number;
   /** Whether any execute bit is set. The archive stores 0755 or 0644. */
   executable: boolean;
+  /** The file the path named when it was selected. Packing refuses any other file. */
+  identity: FileIdentity;
 }
 
 export interface Selection {
@@ -53,20 +56,24 @@ export function comparePaths(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * Reads the ignore files of `dir`. Each is opened once, without following a link or waiting on a
+ * pipe, and read through that descriptor only if it is a regular file with one name, so a file
+ * replaced after a check cannot be read instead. A link, pipe or other special ignore file is not
+ * read; the walk reports it unless an ignore rule leaves it out.
+ */
 async function readRules(dir: string, base: string): Promise<Rules | undefined> {
   let rules: Ignore | undefined;
   for (const name of IGNORE_FILES) {
-    let text: string;
+    const handle = await openNoFollow(join(dir, name));
+    if (handle === undefined) continue;
+    let text: string | undefined;
     try {
-      const stats = await lstat(join(dir, name));
-      // A linked ignore file is reported as a link by the walk; it is not read.
-      if (!stats.isFile()) continue;
-      text = await readFile(join(dir, name), 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
+      if ((await regularStats(handle)) !== undefined) text = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
     }
-    rules = (rules ?? ignore()).add(text);
+    if (text !== undefined) rules = (rules ?? ignore()).add(text);
   }
   return rules === undefined ? undefined : { base, rules };
 }
@@ -122,12 +129,19 @@ export async function selectFiles(root: string): Promise<Selection> {
       if (entry.isSymbolicLink()) {
         links.push(path);
       } else if (entry.isFile()) {
-        const stats = await lstat(join(dir, entry.name));
+        const stats = await lstat(join(dir, entry.name), { bigint: true });
         // A hard link can give `.env` or a key an ordinary name; a file with more than one name
         // is refused like any other link, so the fixed exclusions cannot be bypassed.
         if (!stats.isFile()) special.push(path);
-        else if (stats.nlink !== 1) links.push(path);
-        else files.push({ path, size: stats.size, executable: (stats.mode & 0o111) !== 0 });
+        else if (stats.nlink !== 1n) links.push(path);
+        else {
+          files.push({
+            path,
+            size: Number(stats.size),
+            executable: (stats.mode & 0o111n) !== 0n,
+            identity: { dev: stats.dev, ino: stats.ino },
+          });
+        }
       } else {
         special.push(path);
       }

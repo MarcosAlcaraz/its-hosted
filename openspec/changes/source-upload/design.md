@@ -27,10 +27,14 @@ Deploying must work from a local folder, without a git remote or a registry, and
   route and the service names are valid, so a message never repeats text the schema did not accept.
 - `.gitignore` and `.dockerignore` are read in every folder and apply to that folder and below, with git's precedence (deeper
   and later rules win). Both use gitignore rules, so a `.dockerignore` pattern without `/` also matches in subfolders, which
-  can leave out more than Docker would. The preview lists the files that look like secrets and stayed local.
+  can leave out more than Docker would. The preview lists the files that look like secrets and stayed local. An ignore
+  file is opened once, like an archive file (no links followed, `O_NONBLOCK`), and read through that descriptor only if
+  it is a regular file with one name; otherwise it is not read, and the walk reports it unless a rule leaves it out.
 - The archive holds regular files only, in path order, with owner 0, mode 0644 or 0755, the time 1980-01-01 and PAX headers
   for long paths. Each file is opened without following links and with `O_NONBLOCK`, so a file replaced by a pipe cannot
-  hang packing, and the open file must still be a regular file with one name and the size selected.
+  hang packing, and the open file must still be a regular file with one name, the size selected and the same device and
+  inode as at selection, so another file renamed over the path (an excluded environment file of the same size) is
+  refused. Where the file system reports no inode numbers, the other checks are all that is left.
   Node cannot open a path relative to an open folder, so a parent folder replaced between selection and packing is not
   detected; the packer runs as the developer on their own files, so whoever can replace it can already read them.
 - `POST /v1/sources` (scope `deploy`) takes `application/gzip` and streams it: compressed bytes are counted and hashed,
@@ -44,7 +48,8 @@ Deploying must work from a local folder, without a git remote or a registry, and
   file has taken all of it. Entries are written with `O_EXCL | O_NOFOLLOW` into a new folder under `sources/.staging`,
   then the folder is renamed to `sources/<id>`, with a random id that never changes, and recorded with `reply.audited`.
   On any failure the folder is removed before the answer. The extractor reads the request through a stream of its own,
-  so a failed extraction never destroys the request and its connection: a refusal sent before the body ends carries
+  so a failed extraction never destroys the request and its connection. A request already closed before its end when
+  extraction starts (the client left while the staging folder was made) fails as ended early. A refusal sent before the body ends carries
   `Connection: close`, the unread rest is read and dropped, and the connection closes once the answer is sent. Answers: `201`, `400 invalid_archive`, `413 source_too_large`.
   Error texts are fixed: entry names never appear in answers, logs or the audit log.
 - Server limits: `ITS_HOSTED_SOURCE_MAX_BYTES`, `ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES`, `ITS_HOSTED_SOURCE_MAX_FILES`.

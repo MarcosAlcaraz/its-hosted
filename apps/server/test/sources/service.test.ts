@@ -93,6 +93,22 @@ describe('SourceService', () => {
     );
   });
 
+  it('fails an upload whose client disconnected before extraction started', async () => {
+    const { dir, service } = setup();
+    const input = new PassThrough();
+    input.write(archiveOf([{ path: 'a.txt', body: 'x'.repeat(10_000) }]).subarray(0, 20));
+    input.destroy();
+    // `close` is emitted before the service has made its staging folder.
+    await new Promise((resolve) => input.once('close', resolve));
+
+    await expect(service.receive(input)).rejects.toMatchObject({
+      code: 'invalid_archive',
+      message: 'The upload ended early.',
+    });
+    expect(readdirSync(join(dir, '.staging'))).toEqual([]);
+    await service.stop();
+  });
+
   it('counts the compressed bytes of a stream without a declared length', async () => {
     const dir = tempDir();
     // Random text barely compresses, so the archive is larger than the upload limit.

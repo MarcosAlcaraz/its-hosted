@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { linkSync, readFileSync, rmSync, utimesSync } from 'node:fs';
+import { linkSync, readFileSync, renameSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { entries } from 'tar';
@@ -139,6 +139,16 @@ describe('writeArchive', () => {
     const packed = packAfter(root, () => {
       rmSync(join(root, 'config.txt'));
       linkSync(join(root, '.env'), join(root, 'config.txt'));
+    });
+    await expect(packed).rejects.toMatchObject({ code: 'changed', paths: ['config.txt'] });
+  });
+
+  it('refuses a selected file replaced by an excluded file of the same size', async () => {
+    const root = tempDir();
+    // Same size, one name each, both regular: only the file's identity tells them apart.
+    writeTree(root, { '.env': 'SECRET=1\n', 'config.txt': 'harmless\n' });
+    const packed = packAfter(root, () => {
+      renameSync(join(root, '.env'), join(root, 'config.txt'));
     });
     await expect(packed).rejects.toMatchObject({ code: 'changed', paths: ['config.txt'] });
   });

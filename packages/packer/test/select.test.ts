@@ -1,8 +1,35 @@
-import { linkSync, mkdirSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { linkSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import type * as FsPromises from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PackError, selectFiles } from '../src/index.js';
 import { tempDir, writeTree } from './helpers.js';
+
+/** Set by a test: swaps `target` once, right after the first file call on it returns. */
+const race = vi.hoisted(() => ({ target: '', replace: undefined as (() => void) | undefined }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  // Another process could replace the file at this point, between a check and a read.
+  const wrap = <F extends (...args: never[]) => Promise<unknown>>(call: F): F =>
+    (async (...args: Parameters<F>) => {
+      const result = await call(...args);
+      const replace = race.replace;
+      if (replace !== undefined && String(args[0]) === race.target) {
+        race.replace = undefined;
+        replace();
+      }
+      return result;
+    }) as F;
+  return {
+    ...actual,
+    lstat: wrap(actual.lstat),
+    stat: wrap(actual.stat),
+    open: wrap(actual.open),
+    readFile: wrap(actual.readFile),
+  };
+});
 
 async function selected(root: string): Promise<string[]> {
   return (await selectFiles(root)).files.map((file) => file.path);
@@ -83,7 +110,7 @@ describe('selectFiles', () => {
     const root = tempDir();
     writeTree(root, { 'a/b': 'xx', 'a-c': 'x', 'run.sh*': '#!/bin/sh\n' });
     const { files } = await selectFiles(root);
-    expect(files).toEqual([
+    expect(files.map(({ identity: _identity, ...file }) => file)).toEqual([
       { path: 'a-c', size: 1, executable: false },
       { path: 'a/b', size: 2, executable: false },
       { path: 'run.sh', size: 10, executable: true },
@@ -110,6 +137,51 @@ describe('selectFiles', () => {
     expect(error).toBeInstanceOf(PackError);
     expect(error).toMatchObject({ code: 'links', paths: ['config.txt'] });
   });
+
+  it('does not read a hard-linked ignore file', async () => {
+    const root = tempDir();
+    // Read, these rules would leave out both names of the file and nothing would be refused.
+    writeTree(root, { 'app.js': '', 'rules.txt': '.gitignore\nrules.txt\n' });
+    linkSync(join(root, 'rules.txt'), join(root, '.gitignore'));
+    await expect(selectFiles(root)).rejects.toMatchObject({
+      code: 'links',
+      paths: ['.gitignore', 'rules.txt'],
+    });
+  });
+
+  it('does not follow an ignore file replaced by a link after it was checked', async () => {
+    const root = tempDir();
+    const outside = tempDir();
+    writeTree(root, { 'app.js': '', '.gitignore': '*.log\n' });
+    // Followed, this would leave out the link itself and nothing would be refused.
+    writeTree(outside, { rules: '.gitignore\n' });
+    race.target = join(root, '.gitignore');
+    race.replace = () => {
+      rmSync(race.target);
+      symlinkSync(join(outside, 'rules'), race.target);
+    };
+    await expect(selectFiles(root)).rejects.toMatchObject({
+      code: 'links',
+      paths: ['.gitignore'],
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'does not wait on an ignore file replaced by a pipe after it was checked',
+    async () => {
+      const root = tempDir();
+      writeTree(root, { 'app.js': '', '.gitignore': '*.log\n' });
+      race.target = join(root, '.gitignore');
+      race.replace = () => {
+        rmSync(race.target);
+        execFileSync('mkfifo', [race.target]);
+      };
+      await expect(selectFiles(root)).rejects.toMatchObject({
+        code: 'special_files',
+        paths: ['.gitignore'],
+      });
+    },
+  );
 
   it('refuses an empty selection and a missing folder', async () => {
     const root = tempDir();

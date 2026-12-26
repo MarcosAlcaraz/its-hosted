@@ -269,7 +269,11 @@ function detached(input: Readable): { stream: PassThrough; release: () => void }
   };
   input.on('error', onError);
   input.on('close', onClose);
-  input.pipe(stream);
+  // The caller may do other work before extracting, and the client may disconnect meanwhile.
+  // An input destroyed before this point has already emitted `close` and will not end the
+  // stream, so it fails the same way here instead of leaving the extraction waiting.
+  if (input.destroyed && !input.readableEnded) onClose();
+  else input.pipe(stream);
   return {
     stream,
     release: () => {

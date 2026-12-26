@@ -1,0 +1,55 @@
+import { constants, type BigIntStats } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
+
+/**
+ * `O_NOFOLLOW` refuses a symbolic link at the last part of the path. `O_NONBLOCK` makes opening a
+ * pipe return at once instead of waiting for a writer, so a pipe is refused by the checks on the
+ * open file rather than hanging. It changes nothing for a regular file. Where the platform has no
+ * such flags (Windows), there are no pipes to open either.
+ */
+const OPEN_FLAGS =
+  constants.O_RDONLY |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0) |
+  (constants.O_NOCTTY ?? 0);
+
+/** Opening a link with `O_NOFOLLOW`, a path that is gone, or a socket. */
+const NOT_OPENED = new Set(['ELOOP', 'ENOENT', 'ENXIO']);
+
+/** Which file a name pointed to. Compared as bigints, so large inode numbers stay exact. */
+export interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+/**
+ * Opens a file for reading without following a link or waiting on a pipe. Returns `undefined`
+ * when the path is a link, is gone, or is a socket. Anything opened must still be checked with
+ * `regularStats` before it is read.
+ */
+export async function openNoFollow(path: string): Promise<FileHandle | undefined> {
+  try {
+    return await open(path, OPEN_FLAGS);
+  } catch (error) {
+    if (NOT_OPENED.has(String((error as NodeJS.ErrnoException).code))) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * The stats of the open file when it is a regular file with exactly one name, else `undefined`.
+ * A second name could be a hard link that gives a secret an ordinary name.
+ */
+export async function regularStats(handle: FileHandle): Promise<BigIntStats | undefined> {
+  const stats = await handle.stat({ bigint: true });
+  return stats.isFile() && stats.nlink === 1n ? stats : undefined;
+}
+
+/**
+ * Whether `stats` describe the file `expected` identified. A platform or file system that reports
+ * no inode numbers (zero) cannot tell files apart, and the other checks are all that is left.
+ */
+export function sameFile(expected: FileIdentity, stats: BigIntStats): boolean {
+  if (expected.ino === 0n) return true;
+  return stats.dev === expected.dev && stats.ino === expected.ino;
+}
