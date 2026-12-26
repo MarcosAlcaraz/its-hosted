@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stands in for the SSH program of the system. What it does is in `behaviour.json` next to it, and it leaves there how
 // it was run. With `api`, it joins its input and output to that port, as the real one does with `-W` once it has logged
-// in. With `stderr`, it writes that and ends without reading its input.
+// in, and `lastWords` is what it writes when that connection is lost. With `stderr`, it writes that and ends without
+// reading its input.
 import { appendFileSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -20,5 +21,10 @@ if (behaviour.stderr !== undefined) {
   process.stdin.on('data', (chunk) => appendFileSync(join(dir, 'sent.txt'), chunk));
   process.stdin.pipe(remote).pipe(process.stdout);
   remote.on('error', () => {});
-  if (!behaviour.stubborn) remote.on('close', () => process.exit(0));
+  if (!behaviour.stubborn) {
+    remote.on('close', () => {
+      if (behaviour.lastWords === undefined) process.exit(0);
+      process.stderr.write(behaviour.lastWords, () => process.exit(255));
+    });
+  }
 }

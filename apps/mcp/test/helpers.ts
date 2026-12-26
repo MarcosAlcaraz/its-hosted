@@ -66,7 +66,7 @@ export function configFolder(settings: unknown, token = TOKEN): string {
 }
 
 export type Behaviour =
-  | { api: number; stubborn?: boolean }
+  | { api: number; stubborn?: boolean; lastWords?: string }
   | {
       stderr: string;
       code: number;
@@ -79,6 +79,9 @@ export interface FakeSsh {
   /** What went into the tunnel. */
   sent(): string;
 }
+
+/** For tests that need no tunnel, so a mistake in one cannot start the SSH program of the system. */
+export const NO_SSH = '/nonexistent/ssh';
 
 /** Stands in for the SSH program of the system. See the fixture. */
 export function fakeSsh(behaviour: Behaviour): FakeSsh {
@@ -155,7 +158,7 @@ export async function connectTools(options: {
 }): Promise<TestClient> {
   const timer = testTimer();
   const home = options.home ?? tempDir();
-  const { configDir, cwd, roots, sshCommand } = options;
+  const { configDir, cwd, roots, sshCommand = NO_SSH } = options;
   const connection = new ServerConnection({ configDir, timer, env: process.env, sshCommand });
   const mcp = new ItsHostedMcp({
     connection,

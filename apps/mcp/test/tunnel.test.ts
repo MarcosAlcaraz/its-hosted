@@ -5,7 +5,15 @@ import type { FakeTimer } from '../../server/test/helpers.js';
 import { ServerConnection } from '../src/connection.js';
 import { ClientError } from '../src/errors.js';
 import { KILL_AFTER_MS, OPEN_TIMEOUT_MS, sshArguments } from '../src/tunnel.js';
-import { configFolder, fakeSsh, isRunning, testTimer, TOKEN, type FakeSsh } from './helpers.js';
+import {
+  configFolder,
+  fakeSsh,
+  isRunning,
+  NO_SSH,
+  testTimer,
+  TOKEN,
+  type FakeSsh,
+} from './helpers.js';
 
 const STATUS = {
   version: '1.2.3',
@@ -208,7 +216,7 @@ describe('when the connection is refused', () => {
       configDir: configFolder({ ssh: SSH }),
       timer: testTimer(),
       env: process.env,
-      sshCommand: '/nonexistent/program',
+      sshCommand: NO_SSH,
     });
     expect((await failure(connection.api())).hint).toBe('Install OpenSSH.');
   });
@@ -240,11 +248,20 @@ describe('direct mode', () => {
     );
     const direct = connectThrough(fakeSsh({ api: 1 }), { url: `http://127.0.0.1:${lost}` });
     const tunnelled = connectThrough(fakeSsh({ api: lost }));
-    for (const { connection } of [direct, tunnelled]) {
+    // What ssh writes when the network fails is the same before it has logged in and after.
+    const lastWords = 'Connection reset by 192.0.2.1 port 22\r\n';
+    const reset = connectThrough(fakeSsh({ api: lost, lastWords }));
+    for (const { connection } of [direct, tunnelled, reset]) {
       const change = await failure((await connection.api()).change('shop', 'stop'));
       expect(change.code).toBe('answer_lost');
       expect(change.hint).toContain('app_status');
     }
+    // Also for a second change at the same time, on a connection that has not received anything yet.
+    const client = await reset.connection.api();
+    const both = await Promise.all(
+      ['shop', 'other'].map((app) => failure(client.change(app, 'stop'))),
+    );
+    expect(both.map(({ code }) => code)).toEqual(['answer_lost', 'answer_lost']);
     expect((await failure((await direct.connection.api()).apps())).code).toBe('unreachable');
 
     // Nothing listens on this port any more.

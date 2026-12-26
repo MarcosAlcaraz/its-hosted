@@ -177,8 +177,10 @@ class StreamAgent extends Agent {
 class SshStream extends Duplex implements TunnelStream {
   /** Settles once the process has ended. */
   readonly ended: Promise<void>;
-  /** False when `ssh` ended before it forwarded anything. */
+  /** False only when `ssh` certainly ended before it forwarded anything. */
   mayHaveSent = true;
+  /** Something came back, so `ssh` was forwarding. */
+  #received = false;
   readonly #child: ChildProcess;
   readonly #timer: Timer;
   #alive = true;
@@ -190,6 +192,7 @@ class SshStream extends Duplex implements TunnelStream {
     this.#child = child;
     this.#timer = timer;
     child.stdout?.on('data', (chunk: Buffer) => {
+      this.#received = true;
       if (!this.push(chunk)) child.stdout?.pause();
     });
     // Only compared with known messages, never shown: it can hold anything the server sends.
@@ -249,12 +252,14 @@ class SshStream extends Duplex implements TunnelStream {
 
   /** Why `ssh` ended, in fixed text. */
   #explainEnd(started: boolean): ClientError {
-    const known = started
-      ? KNOWN_ENDS.find(({ pattern }) => pattern.test(this.#stderr))?.error()
-      : new ClientError('ssh', 'The ssh program could not be started.', 'Install OpenSSH.');
-    if (known !== undefined) {
+    if (!started) {
       this.mayHaveSent = false;
-      return known;
+      return new ClientError('ssh', 'The ssh program could not be started.', 'Install OpenSSH.');
+    }
+    const known = KNOWN_ENDS.find(({ pattern }) => pattern.test(this.#stderr));
+    if (known !== undefined) {
+      this.mayHaveSent = this.#received || known.alsoLater === true;
+      return known.error();
     }
     const code = this.#child.exitCode;
     // The connection was closed from the other side.
@@ -296,8 +301,23 @@ const COMPARE_KEYS =
   'This is a decision for the person who owns the server, not for an agent. On the console of the server run ' +
   '"ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub" and compare the fingerprint with the one that ssh shows.';
 
+function noServer(): ClientError {
+  return new ClientError(
+    'ssh',
+    'The server could not be reached over SSH.',
+    'Check "host" and "port" of the profile, that the server is on, and your network.',
+  );
+}
+
+interface KnownEnd {
+  pattern: RegExp;
+  error: () => ClientError;
+  /** `ssh` can write the same when it loses a connection that was already forwarding. */
+  alsoLater?: true;
+}
+
 /** What `ssh` writes when it ends before it has forwarded anything. The first match counts. */
-const KNOWN_ENDS: readonly { pattern: RegExp; error: () => ClientError }[] = [
+const KNOWN_ENDS: readonly KnownEnd[] = [
   {
     pattern: /REMOTE HOST IDENTIFICATION HAS CHANGED/,
     error: () =>
@@ -336,13 +356,12 @@ const KNOWN_ENDS: readonly { pattern: RegExp; error: () => ClientError }[] = [
       ),
   },
   {
-    pattern:
-      /Could not resolve hostname|connect to host \S+ port \d+|kex_exchange_identification|^Connection (?:closed|reset) by \S+ port \d+/m,
-    error: () =>
-      new ClientError(
-        'ssh',
-        'The server could not be reached over SSH.',
-        'Check "host" and "port" of the profile, that the server is on, and your network.',
-      ),
+    pattern: /Could not resolve hostname|connect to host \S+ port \d+|kex_exchange_identification/,
+    error: noServer,
+  },
+  {
+    pattern: /^Connection (?:closed|reset) by \S+ port \d+/m,
+    error: noServer,
+    alsoLater: true,
   },
 ];

@@ -49,7 +49,8 @@ The user's experience is asking an agent. The client connects the project folder
   progress for a few minutes is given up.
 - `app_status` with an operation waits up to 50 seconds too, so an agent does not have to ask in a loop.
 - The client never repeats a request that changes something. When its answer is lost, the result says that the server may
-  have accepted it and how to find out.
+  have accepted it and how to find out. When a connection is reset, `ssh` can write the same before it has logged in and
+  after, so that text does not count as proof that nothing was sent.
 - The marker of an untrusted block has a random value for each block, so the text cannot close it. Terminal escapes,
   invisible characters and token values are removed from everything a tool returns, and file names are written as JSON.
 - This package checks the arguments itself, because the errors of the SDK repeat them. `describeIssue`, `describeError`,

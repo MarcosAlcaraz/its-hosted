@@ -10,6 +10,7 @@ import {
   configFolder,
   fakeSsh,
   listeningServer,
+  NO_SSH,
   tempDir,
   testTimer,
   TOKEN,
@@ -34,7 +35,7 @@ async function run(
     stderr,
     signal: signal ?? new AbortController().signal,
     timer: testTimer(),
-    ...(ssh === undefined ? {} : { sshCommand: ssh.command }),
+    sshCommand: ssh?.command ?? NO_SSH,
   });
   const text = (stream: PassThrough): string => String(stream.read() ?? '');
   return { code, stdout: text(stdout), stderr: text(stderr) };
