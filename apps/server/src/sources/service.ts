@@ -80,6 +80,11 @@ export class SourceService {
     this.#rename = options.rename ?? rename;
   }
 
+  /** The folder of the stored sources, each in its subfolder named by its id. */
+  get dir(): string {
+    return this.#dir;
+  }
+
   /** The folder of a stored source. */
   pathOf(id: string): string {
     return join(this.#dir, id);
@@ -143,8 +148,9 @@ export class SourceService {
 
   /**
    * Removes sources not used for 24 hours: first their records, in one transaction, then their
-   * folders. A folder left behind by a failed removal is cleared at the next start. Returns how
-   * many sources were removed. Internal bookkeeping: it has no audit record.
+   * folders. Sources that queued or running builds need are kept. A folder left behind by a failed
+   * removal is cleared at the next start. Returns how many sources were removed. Internal
+   * bookkeeping: it has no audit record.
    */
   sweep(): Promise<number> {
     this.#sweeping ??= this.#track(this.#sweep()).finally(() => {

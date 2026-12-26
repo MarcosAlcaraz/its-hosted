@@ -116,7 +116,7 @@ export interface TestServer {
 /** An app on an in-memory store, closed after the current test. */
 export function testServer(
   routes: readonly RouteModule[] = [],
-  options: Pick<AppOptions, 'sources'> = {},
+  options: Pick<AppOptions, 'sources' | 'builds'> = {},
 ): TestServer {
   const store = Store.open(':memory:');
   const clock = fakeClock();

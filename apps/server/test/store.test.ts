@@ -27,6 +27,8 @@ describe('Store', () => {
     expect(tables(path)).toEqual([
       'app_ports',
       'audit_log',
+      'build_logs',
+      'builds',
       'gateway_routes',
       'installation',
       'operations',

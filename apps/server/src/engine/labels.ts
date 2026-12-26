@@ -8,6 +8,8 @@ export const LABELS = {
   service: 'its-hosted.service',
   /** On containers: the id of the release network the container was created on. */
   network: 'its-hosted.network',
+  /** On the BuildKit container of the image builder: the name of that builder. */
+  builder: 'its-hosted.builder',
 } as const;
 
 export type Labels = Readonly<Record<string, string>>;

@@ -66,12 +66,28 @@ const portRange = z.string().transform((value, context) => {
   return range;
 });
 
-const count = (fallback: number) =>
+const count = (fallback: number, max = Number.MAX_SAFE_INTEGER) =>
   z
     .string()
     .regex(/^\d{1,15}$/, { error: 'expected a positive integer' })
     .transform(Number)
     .refine((value) => value >= 1, { error: 'expected a positive integer' })
+    .refine((value) => value <= max, { error: `expected a positive integer of at most ${max}` })
+    .default(fallback);
+
+/**
+ * The longest build time limit. Node runs a timer set to more than 2^31 - 1 ms after about 1 ms,
+ * so a longer limit would end every build at once.
+ */
+export const MAX_BUILD_TIMEOUT_SECONDS = Math.floor((2 ** 31 - 1) / 1000);
+
+/** A positive decimal number, such as `2` or `1.5`. */
+const decimal = (fallback: number) =>
+  z
+    .string()
+    .regex(/^\d{1,6}(\.\d{1,3})?$/, { error: 'expected a positive number' })
+    .transform(Number)
+    .refine((value) => value > 0, { error: 'expected a positive number' })
     .default(fallback);
 
 const MIB = 1024 * 1024;
@@ -81,6 +97,16 @@ export const DEFAULT_SOURCE_LIMITS = Object.freeze({
   maxUploadBytes: 500 * MIB,
   maxExtractedBytes: 2048 * MIB,
   maxFiles: 50_000,
+});
+
+/** Defaults for image builds. */
+export const DEFAULT_BUILD_SETTINGS = Object.freeze({
+  concurrency: 1,
+  cpus: 2,
+  memoryMiB: 2048,
+  timeoutSeconds: 15 * 60,
+  cacheMaxMiB: 10 * 1024,
+  minFreeDiskMiB: 5 * 1024,
 });
 
 const ConfigSchema = z.object({
@@ -112,6 +138,15 @@ const ConfigSchema = z.object({
   ITS_HOSTED_SOURCE_MAX_BYTES: count(DEFAULT_SOURCE_LIMITS.maxUploadBytes),
   ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES: count(DEFAULT_SOURCE_LIMITS.maxExtractedBytes),
   ITS_HOSTED_SOURCE_MAX_FILES: count(DEFAULT_SOURCE_LIMITS.maxFiles),
+  ITS_HOSTED_BUILD_CONCURRENCY: count(DEFAULT_BUILD_SETTINGS.concurrency),
+  ITS_HOSTED_BUILD_CPUS: decimal(DEFAULT_BUILD_SETTINGS.cpus),
+  ITS_HOSTED_BUILD_MEMORY_MIB: count(DEFAULT_BUILD_SETTINGS.memoryMiB),
+  ITS_HOSTED_BUILD_TIMEOUT_SECONDS: count(
+    DEFAULT_BUILD_SETTINGS.timeoutSeconds,
+    MAX_BUILD_TIMEOUT_SECONDS,
+  ),
+  ITS_HOSTED_BUILD_CACHE_MAX_MIB: count(DEFAULT_BUILD_SETTINGS.cacheMaxMiB),
+  ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB: count(DEFAULT_BUILD_SETTINGS.minFreeDiskMiB),
 });
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -124,6 +159,22 @@ export interface Config {
   /** `null` when no gateway is configured. */
   gateway: GatewaySettings | null;
   sources: SourceLimits;
+  builds: BuildConfig;
+}
+
+/** How images are built. */
+export interface BuildConfig {
+  /** Builds that run at the same time. */
+  concurrency: number;
+  /** CPUs and memory of the builder. */
+  cpus: number;
+  memoryMiB: number;
+  /** Longest time a build may take. */
+  timeoutSeconds: number;
+  /** The build cache is pruned to this size after each build. */
+  cacheMaxMiB: number;
+  /** Builds are refused with less free disk than this. */
+  minFreeDiskMiB: number;
 }
 
 /** Limits for one uploaded archive. */
@@ -205,6 +256,14 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
       maxUploadBytes: values.ITS_HOSTED_SOURCE_MAX_BYTES,
       maxExtractedBytes: values.ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES,
       maxFiles: values.ITS_HOSTED_SOURCE_MAX_FILES,
+    },
+    builds: {
+      concurrency: values.ITS_HOSTED_BUILD_CONCURRENCY,
+      cpus: values.ITS_HOSTED_BUILD_CPUS,
+      memoryMiB: values.ITS_HOSTED_BUILD_MEMORY_MIB,
+      timeoutSeconds: values.ITS_HOSTED_BUILD_TIMEOUT_SECONDS,
+      cacheMaxMiB: values.ITS_HOSTED_BUILD_CACHE_MAX_MIB,
+      minFreeDiskMiB: values.ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB,
     },
   };
 }

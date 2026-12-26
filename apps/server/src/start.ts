@@ -1,7 +1,9 @@
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, type RouteModule } from './app.js';
+import type { Builder } from './builds/builder.js';
+import { BuildxBuilder } from './builds/buildx.js';
 import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
 import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
@@ -21,6 +23,11 @@ import { readVersion } from './version.js';
 export const DATABASE_FILE = 'its-hosted.db';
 /** Uploaded sources, one folder each, inside the data directory. */
 export const SOURCES_DIR = 'sources';
+/** Locks of running Docker CLI calls of the builder, inside the data directory. */
+export const BUILDS_RUN_DIR = 'build-runs';
+/** The id of the builder's BuildKit container and its buildx configuration, inside the data directory. */
+export const BUILDS_STATE_DIR = 'builder';
+const MIB = 1024 * 1024;
 
 /** Creates the data directory (owner only). */
 function ensureDataDir(dataDir: string): void {
@@ -52,6 +59,8 @@ export interface PrepareOptions {
   log?: boolean;
   /** Where log lines go when `log` is on. Defaults to standard output. */
   logStream?: LogStream;
+  /** Replaces `docker buildx`. For tests. */
+  builder?: (instanceId: string) => Builder;
 }
 
 export interface PreparedServer {
@@ -76,6 +85,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   try {
     store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
+    const opened = store;
     // Created at the first start and kept, so the labels of the objects created before a restart still match.
     const instanceId = store.installation.instanceId();
     const engine = (): ContainerEngine =>
@@ -100,12 +110,34 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
             onError: (error) =>
               app.log.error({ error: describeError(error) }, 'gateway check failed'),
           });
+    const builds = config.builds;
+    const builder =
+      options.builder?.(instanceId) ??
+      new BuildxBuilder({
+        instanceId,
+        runDir: resolve(config.dataDir, BUILDS_RUN_DIR),
+        stateDir: resolve(config.dataDir, BUILDS_STATE_DIR),
+        limits: {
+          cpus: builds.cpus,
+          memoryMiB: builds.memoryMiB,
+          timeoutMs: builds.timeoutSeconds * 1000,
+          cacheMaxBytes: builds.cacheMaxMiB * MIB,
+        },
+      });
     const app = buildApp({
       store,
       clock,
       system: options.system ?? hostSystem(config.dataDir),
       version: readVersion(),
       sources: { dir: join(config.dataDir, SOURCES_DIR), limits: config.sources },
+      builds: {
+        builder,
+        instanceId,
+        settings: {
+          concurrency: builds.concurrency,
+          minFreeDiskBytes: builds.minFreeDiskMiB * MIB,
+        },
+      },
       ...(options.log === true
         ? {
             log: {
@@ -121,7 +153,6 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
     if (moved > 0) {
       app.log.warn({ apps: moved }, 'apps moved to a private port inside ITS_HOSTED_PRIVATE_PORTS');
     }
-    const opened = store;
     return {
       app,
       store: opened,

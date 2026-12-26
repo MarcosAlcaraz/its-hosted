@@ -10,10 +10,43 @@ const MAX_STRING = 256;
 /** Client token values, wherever they appear in a text. */
 const TOKEN_VALUES = /ih_[A-Za-z0-9_-]{43}/g;
 
+/** The end of a text that more text could still turn into a token value. */
+const TOKEN_START = /i(?:h(?:_[A-Za-z0-9_-]{0,42})?)?$/;
+
+/** Replaces client token values in a text, whatever its length. */
+export function replaceTokenValues(text: string): string {
+  return text.replace(TOKEN_VALUES, REDACTED);
+}
+
 /** Drops token values and shortens the text for the audit log. */
 export function redactTokens(text: string): string {
-  const clean = text.replace(TOKEN_VALUES, REDACTED);
+  const clean = replaceTokenValues(text);
   return clean.length > MAX_STRING ? `${clean.slice(0, MAX_STRING)}…` : clean;
+}
+
+/**
+ * Replaces token values in a stream of bytes, also when one is split between chunks: the end of a
+ * chunk that could be the start of a token is held back until the next chunk or `end`. Tokens are
+ * ASCII, so the bytes are read as Latin-1 and any other encoding passes through unchanged.
+ */
+export class TokenRedactor {
+  #held = '';
+
+  /** The redacted bytes that can be released now. */
+  write(chunk: Buffer): Buffer {
+    const text = replaceTokenValues(this.#held + chunk.toString('latin1'));
+    // `[redacted]` holds no `i`, so a replacement never starts a held part.
+    const start = TOKEN_START.exec(text)?.index ?? text.length;
+    this.#held = text.slice(start);
+    return Buffer.from(text.slice(0, start), 'latin1');
+  }
+
+  /** What was held back. It is too short to be a token. */
+  end(): Buffer {
+    const rest = Buffer.from(this.#held, 'latin1');
+    this.#held = '';
+    return rest;
+  }
 }
 
 /** Schema types whose values are recorded as they are, unless marked secret. */
