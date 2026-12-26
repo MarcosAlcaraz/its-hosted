@@ -1,6 +1,9 @@
-import { constants } from 'node:fs';
-import { copyFile, mkdir, open, readdir, utimes, type FileHandle } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { mkdir, open, readdir, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+
+/** Bytes copied between two checks of the deadline of the build. */
+export const COPY_BLOCK_BYTES = 1024 * 1024;
 
 /** What `open` reports for a path that is missing, is a link, or goes through a file or a link. */
 const NOT_THERE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'ENXIO', 'ENAMETOOLONG']);
@@ -74,6 +77,30 @@ export async function openUnder(
   return current;
 }
 
+/** Copies an open file with its mode and times. Stops between blocks once `signal` aborts. */
+async function copyFile(
+  from: FileHandle,
+  target: string,
+  stats: Stats,
+  signal: AbortSignal,
+): Promise<void> {
+  const to = await open(target, 'wx', 0o600);
+  try {
+    const block = Buffer.allocUnsafe(COPY_BLOCK_BYTES);
+    for (;;) {
+      signal.throwIfAborted();
+      const { bytesRead } = await from.read(block, 0, block.length, null);
+      if (bytesRead === 0) break;
+      // Writes the whole block, also when the system takes it in parts.
+      await to.writeFile(block.subarray(0, bytesRead));
+    }
+    await to.chmod(stats.mode & 0o777);
+    await to.utimes(stats.atime, stats.mtime);
+  } finally {
+    await to.close();
+  }
+}
+
 /**
  * Copies what is in the open folder `from` into the empty folder `to`. Accepts only folders and
  * regular files, as uploads create, and reads each from what it opened: nothing swapped for a link
@@ -90,8 +117,7 @@ export async function copyFolder(from: FileHandle, to: string, signal: AbortSign
         await mkdir(target, { mode: 0o755 });
         await copyFolder(entry, target, signal);
       } else if (stats.isFile()) {
-        await copyFile(at(entry), target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-        await utimes(target, stats.atime, stats.mtime);
+        await copyFile(entry, target, stats, signal);
       } else {
         throw new NotPlainError();
       }
