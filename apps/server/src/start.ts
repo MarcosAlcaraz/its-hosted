@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, type RouteModule } from './app.js';
 import type { Builder } from './builds/builder.js';
@@ -16,6 +16,8 @@ import { readVersion } from './version.js';
 export const DATABASE_FILE = 'its-hosted.db';
 /** Uploaded sources, one folder each, inside the data directory. */
 export const SOURCES_DIR = 'sources';
+/** Locks of running Docker CLI calls of the builder, inside the data directory. */
+export const BUILDS_RUN_DIR = 'build-runs';
 /** The setting that holds the random id of this installation, created at the first start. */
 export const INSTANCE_ID_SETTING = 'instance_id';
 const MIB = 1024 * 1024;
@@ -71,6 +73,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       options.builder?.(instanceId) ??
       new BuildxBuilder({
         instanceId,
+        runDir: resolve(config.dataDir, BUILDS_RUN_DIR),
         limits: {
           cpus: builds.cpus,
           memoryMiB: builds.memoryMiB,

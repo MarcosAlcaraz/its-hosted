@@ -1,6 +1,11 @@
 /** Codes a build can fail with, apart from `interrupted`. */
 export type BuildErrorCode =
-  'invalid_manifest' | 'not_found' | 'build_failed' | 'build_timeout' | 'low_disk';
+  | 'invalid_manifest'
+  | 'not_found'
+  | 'build_failed'
+  | 'build_timeout'
+  | 'low_disk'
+  | 'builder_conflict';
 
 /**
  * A build that could not be done. Messages are fixed texts or name only declared fields and names
@@ -35,10 +40,18 @@ export interface BuildOptions {
 
 /** Turns a source folder into an image. The real one runs `docker buildx`; tests use a fake. */
 export interface Builder {
-  /** Makes sure the dedicated builder exists. Called before every build; cheap once it does. */
+  /**
+   * Makes sure the dedicated builder exists and has the expected configuration. Called before
+   * every build. Throws `BuildError` with `builder_conflict` when a builder with its name differs.
+   */
   prepare(options: BuildOptions): Promise<void>;
   /** Builds and loads the image. Throws `BuildError` with `build_failed` or `build_timeout`. */
   build(job: BuildJob, options: BuildOptions): Promise<{ imageId: string }>;
-  /** Shrinks the build cache to its limit. */
+  /** Shrinks the build cache to its limit, after checking the builder like `prepare`. */
   prune(signal: AbortSignal): Promise<void>;
+  /**
+   * Ends what a previous server process left running, such as a build that outlived a crash, and
+   * resolves once it has ended. Called once at start, before any build.
+   */
+  recover(signal: AbortSignal): Promise<void>;
 }

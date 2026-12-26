@@ -121,7 +121,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
   }
   const builds = context.builds;
   if (builds !== undefined) {
-    app.addHook('onReady', async () => builds.start());
+    app.addHook('onReady', () => builds.start());
     // Running builds end before the operations that wait for them and before the store closes.
     app.addHook('preClose', () => builds.stop());
   }

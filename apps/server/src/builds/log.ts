@@ -1,4 +1,5 @@
 import { FAILURE_LINES, type BuildFailure } from '@its-hosted/contracts';
+import { replaceTokenValues, TokenRedactor } from '../redact.js';
 import type { StoredLog } from '../store/builds.js';
 
 /** Default size of a stored build log. */
@@ -16,18 +17,25 @@ const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[
 // eslint-disable-next-line no-control-regex
 const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 
-/** The text without escapes and control characters, with `\n` as the only line break. */
+/**
+ * The text without escapes and control characters, with `\n` as the only line break, and without
+ * client token values, also those that removing a control character joined together.
+ */
 export function sanitize(text: string): string {
-  return text.replace(ESCAPES, '').replace(/\r\n?/g, '\n').replace(CONTROLS, '');
+  return replaceTokenValues(
+    text.replace(ESCAPES, '').replace(/\r\n?/g, '\n').replace(CONTROLS, ''),
+  );
 }
 
 /**
  * Collects a build's output in bounded memory: the first quarter of the limit and the most recent
- * rest. What falls between them is only counted.
+ * rest. What falls between them is only counted. Client token values are replaced as the output
+ * comes, before anything is kept, also when a token is split between chunks.
  */
 export class BoundedLog {
   readonly #headLimit: number;
   readonly #tailLimit: number;
+  readonly #redactor = new TokenRedactor();
   #head: Buffer[] = [];
   #headBytes = 0;
   #tail: Buffer[] = [];
@@ -40,6 +48,16 @@ export class BoundedLog {
   }
 
   append(chunk: Buffer): void {
+    this.#keep(this.#redactor.write(chunk));
+  }
+
+  /** Adds what was held back to tell whether it was a token. Call it once the output has ended. */
+  end(): void {
+    this.#keep(this.#redactor.end());
+  }
+
+  #keep(chunk: Buffer): void {
+    if (chunk.length === 0) return;
     this.#totalBytes += chunk.length;
     let rest = chunk;
     if (this.#headBytes < this.#headLimit) {
@@ -64,7 +82,10 @@ export class BoundedLog {
     }
   }
 
-  /** The log as stored: start, a marker line if something was left out, and end. */
+  /**
+   * The log as stored: start, a marker line if something was left out, and end. Until `end`, the
+   * last few bytes are left out if they could be the start of a token.
+   */
   snapshot(): StoredLog {
     let head = Buffer.concat(this.#head);
     let tail = Buffer.concat(this.#tail);
@@ -74,8 +95,13 @@ export class BoundedLog {
     // Whole lines only on both sides, so the marker stands on its own line.
     const lastNewline = head.lastIndexOf(0x0a);
     if (lastNewline >= 0) head = head.subarray(0, lastNewline + 1);
+    // When no whole line with text fits, as with one very long last line, the end of that line is
+    // kept instead: the tail is already bounded.
     const firstNewline = tail.indexOf(0x0a);
-    if (firstNewline >= 0) tail = tail.subarray(firstNewline + 1);
+    if (firstNewline >= 0) {
+      const lines = tail.subarray(firstNewline + 1);
+      if (lines.toString().trim() !== '') tail = lines;
+    }
     const omittedBytes = this.#totalBytes - head.length - tail.length;
     const start = sanitize(head.toString());
     const marker = `[its-hosted: ${omittedBytes} bytes of output left out]`;

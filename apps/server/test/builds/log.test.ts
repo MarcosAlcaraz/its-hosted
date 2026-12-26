@@ -21,6 +21,33 @@ describe('BoundedLog', () => {
     expect(Buffer.byteLength(text)).toBeLessThan(1100);
   });
 
+  it('keeps the end of a last line too long for the tail, after the marker', () => {
+    const log = new BoundedLog(1000);
+    log.append(Buffer.from('first line\n'));
+    log.append(Buffer.from(`${'x'.repeat(5000)} the end\n`));
+    const { text, omittedBytes } = log.snapshot();
+    const lines = text.split('\n');
+
+    expect(lines[0]).toBe('first line');
+    expect(lines[1]).toBe(`[its-hosted: ${omittedBytes} bytes of output left out]`);
+    expect(lines[2]).toMatch(/^x+ the end$/);
+    expect(lines[3]).toBe('');
+    expect(Buffer.byteLength(text)).toBeLessThan(1100);
+  });
+
+  it('replaces client tokens, also when one is split between chunks', () => {
+    const token = `ih_${'Ab9_-'.repeat(8)}xyz`;
+    const log = new BoundedLog(1000);
+    log.append(Buffer.from(`token: ${token.slice(0, 1)}`));
+    log.append(Buffer.from(token.slice(1, 20)));
+    // While the output may still continue a token, its start is not shown.
+    expect(log.snapshot().text).toBe('token: ');
+    log.append(Buffer.from(`${token.slice(20)} done\nsecond ${token}\x1b[0m\n`));
+    log.append(Buffer.from('ih_short'));
+    log.end();
+    expect(log.snapshot().text).toBe('token: [redacted] done\nsecond [redacted]\nih_short');
+  });
+
   it('keeps a short log whole', () => {
     const log = new BoundedLog(1000);
     log.append(Buffer.from('a\n'));
@@ -32,6 +59,10 @@ describe('BoundedLog', () => {
 describe('sanitize', () => {
   it('drops terminal escapes, control characters and direction overrides', () => {
     expect(sanitize('\x1b[31mred\x1b[0m\r\nnext\x07 \u202eevil\ttab')).toBe('red\nnext evil\ttab');
+  });
+
+  it('replaces a token that a control character split', () => {
+    expect(sanitize(`ih_${'a'.repeat(20)}\x1b[1m${'b'.repeat(23)}`)).toBe('[redacted]');
   });
 });
 

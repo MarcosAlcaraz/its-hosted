@@ -148,6 +148,7 @@ export class BuildService {
   readonly #running = new Map<string, RunningBuild>();
   readonly #waiters = new Map<string, Set<() => void>>();
   readonly #stopping = new AbortController();
+  #starting: Promise<void> | undefined;
   #started = false;
   #pumpScheduled = false;
 
@@ -166,9 +167,24 @@ export class BuildService {
     this.#onUnexpectedError = options.onUnexpectedError ?? (() => {});
   }
 
-  /** Fails what the previous process left running and starts the queue. */
-  start(): void {
-    if (this.#started || this.#stopping.signal.aborted) return;
+  /**
+   * Waits until the builder has ended what the previous process left running, fails those builds
+   * and starts the queue. Until then no build starts, so a leftover never runs beside a new one.
+   */
+  start(): Promise<void> {
+    this.#starting ??= this.#start();
+    return this.#starting;
+  }
+
+  async #start(): Promise<void> {
+    if (this.#stopping.signal.aborted) return;
+    try {
+      await this.#builder.recover(this.#stopping.signal);
+    } catch (error) {
+      if (this.#stopping.signal.aborted) return;
+      throw error;
+    }
+    if (this.#stopping.signal.aborted) return;
     this.#store.transaction(() => this.#store.builds.interruptRunning(this.#now()));
     this.#started = true;
     this.#schedulePump();
@@ -181,6 +197,7 @@ export class BuildService {
   async stop(): Promise<void> {
     const reason = new BuildsStoppingError('The server is stopping.');
     this.#stopping.abort(reason);
+    await this.#starting?.catch(() => {});
     for (const running of this.#running.values()) running.controller.abort(reason);
     while (this.#running.size > 0) {
       await Promise.allSettled([...this.#running.values()].map((running) => running.done));
@@ -395,45 +412,60 @@ export class BuildService {
 
   async #execute(record: BuildRecord, signal: AbortSignal, log: BoundedLog): Promise<Outcome> {
     const onOutput = (chunk: Buffer): void => log.append(chunk);
+    let outcome: Outcome;
     let built = false;
     try {
       const job = await this.#job(record);
-      await this.#checkDisk(signal);
+      // The builder is checked before anything uses it, including a prune for disk space.
       await this.#builder.prepare({ signal, onOutput });
-      const { imageId } = await this.#builder.build(job, { signal, onOutput });
+      await this.#checkDisk(signal);
       built = true;
-      return { status: 'succeeded', imageId };
+      const { imageId } = await this.#builder.build(job, { signal, onOutput });
+      outcome = { status: 'succeeded', imageId };
     } catch (error) {
-      if (signal.aborted) {
-        return signal.reason instanceof BuildCancelledError
-          ? { status: 'cancelled' }
-          : { status: 'failed', errorCode: 'interrupted', errorMessage: INTERRUPTED_MESSAGE };
-      }
-      if (error instanceof BuildError) {
-        built = error.code === 'build_failed' || error.code === 'build_timeout';
-        return { status: 'failed', errorCode: error.code, errorMessage: error.message };
-      }
-      this.#onUnexpectedError(error);
-      return { status: 'failed', errorCode: 'internal', errorMessage: 'The build failed.' };
-    } finally {
-      // Each build adds to the cache: bring it back under its limit.
-      if (built && !signal.aborted) await this.#prune(signal);
+      outcome = this.#failure(error, signal);
+      built &&= outcome.errorCode === 'build_failed' || outcome.errorCode === 'build_timeout';
     }
+    // Each build adds to the cache: bring it back under its limit.
+    if (built && !signal.aborted) await this.#prune(signal);
+    // A cancellation or a stop that came while cleaning up decides how the build ended.
+    return signal.aborted ? this.#aborted(signal) : outcome;
   }
 
-  #finish(record: BuildRecord, end: Outcome, log: BoundedLog): void {
+  #failure(error: unknown, signal: AbortSignal): Outcome {
+    if (signal.aborted) return this.#aborted(signal);
+    if (error instanceof BuildError) {
+      return { status: 'failed', errorCode: error.code, errorMessage: error.message };
+    }
+    this.#onUnexpectedError(error);
+    return { status: 'failed', errorCode: 'internal', errorMessage: 'The build failed.' };
+  }
+
+  #aborted(signal: AbortSignal): Outcome {
+    return signal.reason instanceof BuildCancelledError
+      ? { status: 'cancelled' }
+      : { status: 'failed', errorCode: 'interrupted', errorMessage: INTERRUPTED_MESSAGE };
+  }
+
+  #finish(record: BuildRecord, outcome: Outcome, log: BoundedLog): void {
+    log.end();
     const stored = log.snapshot();
-    const summarized =
-      end.errorCode === 'build_failed' || end.errorCode === 'build_timeout'
-        ? { failure: summarizeFailure(record.service, stored.text) }
-        : {};
-    this.#store.transaction(() =>
+    this.#store.transaction(() => {
+      // A cancellation committed before the build ended wins, even if its abort has not run yet.
+      const end: Outcome =
+        this.#store.builds.get(record.id)?.cancelRequested === true
+          ? { status: 'cancelled' }
+          : outcome;
+      const summarized =
+        end.errorCode === 'build_failed' || end.errorCode === 'build_timeout'
+          ? { failure: summarizeFailure(record.service, stored.text) }
+          : {};
       this.#store.builds.finish(
         record.id,
         { ...end, ...summarized, finishedAt: this.#now() },
         stored,
-      ),
-    );
+      );
+    });
   }
 
   /** Paths of the build, checked on disk: a folder and a file of the source, reached without links. */

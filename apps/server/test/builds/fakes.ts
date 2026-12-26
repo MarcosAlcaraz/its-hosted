@@ -20,8 +20,11 @@ export class FakeBuilder implements Builder {
   readonly started: PendingBuild[] = [];
   prepares = 0;
   prunes = 0;
-  /** Runs at each prune, such as freeing disk space. */
-  onPrune: () => void = () => {};
+  recovers = 0;
+  /** Runs at each prune, such as freeing disk space. A prune lasts until what it returns settles. */
+  onPrune: (signal: AbortSignal) => void | Promise<void> = () => {};
+  /** Recovery at start lasts until this settles. */
+  recovery: Promise<void> = Promise.resolve();
   readonly #waiting: ((build: PendingBuild) => void)[] = [];
   readonly #unclaimed: PendingBuild[] = [];
 
@@ -47,9 +50,14 @@ export class FakeBuilder implements Builder {
     });
   }
 
-  async prune(): Promise<void> {
+  async prune(signal: AbortSignal): Promise<void> {
     this.prunes += 1;
-    this.onPrune();
+    await this.onPrune(signal);
+  }
+
+  async recover(): Promise<void> {
+    this.recovers += 1;
+    await this.recovery;
   }
 
   /** The next build the queue starts, in order, including one it has already started. */

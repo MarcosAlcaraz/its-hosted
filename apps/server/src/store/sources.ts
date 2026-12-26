@@ -74,10 +74,20 @@ export class SourceRepository {
     this.#db.prepare('DELETE FROM sources WHERE id = ?').run(id);
   }
 
-  /** Deletes the sources not used since `cutoff` and returns their ids. */
+  /**
+   * Deletes the sources not used since `cutoff` and returns their ids. A source that a queued or
+   * running build still needs is kept, however long the build waited.
+   */
   deleteUnusedSince(cutoff: string): string[] {
     const rows = this.#db
-      .prepare('DELETE FROM sources WHERE last_used_at <= ? RETURNING id')
+      .prepare(
+        `DELETE FROM sources
+         WHERE last_used_at <= ?
+           AND NOT EXISTS (SELECT 1 FROM builds
+                           WHERE builds.source_id = sources.id
+                             AND builds.status IN ('queued', 'running'))
+         RETURNING id`,
+      )
       .all(cutoff) as unknown as { id: string }[];
     return rows.map((row) => row.id).sort();
   }

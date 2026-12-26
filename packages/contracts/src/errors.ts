@@ -17,6 +17,7 @@ export const ERROR_CODES = [
   'build_failed',
   'build_timeout',
   'low_disk',
+  'builder_conflict',
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);

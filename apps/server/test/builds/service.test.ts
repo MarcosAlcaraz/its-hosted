@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { BuildError } from '../../src/builds/builder.js';
 import { BuildService, BuildsStoppingError, type BuildSettings } from '../../src/builds/service.js';
 import { LABELS } from '../../src/engine/labels.js';
+import { SOURCE_TTL_MS, SourceService } from '../../src/sources/service.js';
 import { Store } from '../../src/store/store.js';
 import type { SystemInfo } from '../../src/system.js';
 import { fakeClock, tempDir } from '../helpers.js';
@@ -21,6 +22,7 @@ interface Shared {
 function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
   const store = shared?.store ?? Store.open(':memory:');
   const dir = shared?.dir ?? tempDir();
+  const clock = fakeClock();
   const builder = new FakeBuilder();
   let freeBytes = 50 * GIB;
   const system: SystemInfo = {
@@ -30,7 +32,7 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
   const errors: unknown[] = [];
   const service = new BuildService({
     store,
-    clock: fakeClock(),
+    clock,
     system,
     builder,
     instanceId: INSTANCE_ID,
@@ -50,7 +52,7 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
   const setFreeDisk = (bytes: number) => {
     freeBytes = bytes;
   };
-  return { dir, store, builder, service, source, enqueue, setFreeDisk, errors };
+  return { dir, store, clock, builder, service, source, enqueue, setFreeDisk, errors };
 }
 
 function signal(): AbortSignal {
@@ -145,7 +147,7 @@ describe('BuildService queue', () => {
     // A new process on the same store and sources. The first one never started its queue.
     const after = setup({}, before);
     const resumed = after.builder.next();
-    after.service.start();
+    await after.service.start();
     expect(after.service.get(running.id)).toMatchObject({
       status: 'failed',
       error: { code: 'interrupted' },
@@ -153,6 +155,107 @@ describe('BuildService queue', () => {
     expect((await resumed).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
     expect(after.service.get(queued.id)?.status).toBe('running');
     expect(after.errors).toEqual([]);
+  });
+
+  it('starts nothing until the builder has ended what the previous process left running', async () => {
+    const before = setup();
+    const left = before.enqueue('web');
+    const queued = before.enqueue('api');
+    before.store.builds.markRunning(left.id, new Date().toISOString());
+
+    const after = setup({}, before);
+    let recovered!: () => void;
+    after.builder.recovery = new Promise((resolve) => (recovered = resolve));
+    const started = after.service.start();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(after.builder.recovers).toBe(1);
+    // The leftover still holds its place in the queue, so nothing else starts beside it.
+    expect(after.service.get(left.id)?.status).toBe('running');
+    expect(after.service.get(queued.id)?.status).toBe('queued');
+    expect(after.builder.started).toHaveLength(0);
+
+    recovered();
+    await started;
+    expect(after.service.get(left.id)?.error?.code).toBe('interrupted');
+    expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+  });
+
+  it('keeps the source of a queued build past the retention time and builds it after a restart', async () => {
+    const before = setup();
+    const queued = before.enqueue('web');
+    const sources = new SourceService({
+      store: before.store,
+      clock: before.clock,
+      dir: before.dir,
+      limits: { maxUploadBytes: 1024, maxExtractedBytes: 1024, maxFiles: 1 },
+    });
+    // The server was down for two days.
+    before.clock.advance(2 * SOURCE_TTL_MS);
+    await sources.start();
+    await sources.stop();
+    expect(before.store.sources.get(before.source.id)).toBeDefined();
+
+    const after = setup({}, before);
+    await after.service.start();
+    const pending = await after.builder.next();
+    pending.succeed();
+    expect((await after.service.wait(queued.id, signal())).status).toBe('succeeded');
+
+    // Once no build needs it, the source expires as usual.
+    before.clock.advance(2 * SOURCE_TTL_MS);
+    expect(await sources.sweep()).toBe(1);
+    expect(before.store.sources.get(before.source.id)).toBeUndefined();
+  });
+
+  it('ends a build cancelled while its cache is pruned as cancelled', async () => {
+    const { service, builder, enqueue, store } = setup();
+    let pruning!: () => void;
+    const pruned = new Promise<void>((resolve) => (pruning = resolve));
+    let finishPrune!: () => void;
+    // A prune that does not stop when aborted, the worst case.
+    builder.onPrune = () => {
+      pruning();
+      return new Promise((resolve) => (finishPrune = resolve));
+    };
+    service.start();
+    const build = enqueue('web');
+    (await builder.next()).succeed();
+    await pruned;
+
+    expect(service.cancel(build.id)?.status).toBe('running');
+    await Promise.resolve();
+    finishPrune();
+    const ended = await service.wait(build.id, signal());
+    expect(ended.status).toBe('cancelled');
+    expect(ended.imageId).toBeUndefined();
+    expect(store.builds.get(build.id)?.status).toBe('cancelled');
+  });
+
+  it('keeps client tokens out of the log and the failure summary, even when split', async () => {
+    const { service, builder, enqueue, store } = setup();
+    service.start();
+    const build = enqueue('web');
+    const pending = await builder.next();
+    const token = `ih_${'t0Ken-_'.repeat(6)}q`;
+    pending.options.onOutput(
+      Buffer.from(`#5 [web 2/2] RUN ./build\n#5 0.1 using ${token.slice(0, 9)}`),
+    );
+    // While the build runs, the log shows nothing of a possible token.
+    expect(service.log(build.id)?.text).not.toContain('ih_');
+    pending.options.onOutput(Buffer.from(`${token.slice(9)}\n#5 ERROR: exit code: 1\n`));
+    pending.fail(new BuildError('build_failed', 'The build failed.'));
+
+    const failed = await service.wait(build.id, signal());
+    const texts = [
+      JSON.stringify(failed),
+      JSON.stringify(service.log(build.id)),
+      JSON.stringify(store.builds.get(build.id)),
+      JSON.stringify(store.builds.log(build.id)),
+    ];
+    for (const text of texts) expect(text).not.toContain(token.slice(0, 12));
+    expect(failed.failure?.lines).toContain('#5 0.1 using [redacted]');
+    expect(service.log(build.id)?.text).toContain('#5 0.1 using [redacted]\n');
   });
 
   it('interrupts running builds when stopping, waits for them and keeps the queue', async () => {

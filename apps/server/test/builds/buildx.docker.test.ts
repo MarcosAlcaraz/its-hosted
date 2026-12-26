@@ -13,11 +13,16 @@ import { addSource } from './fakes.js';
 // Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts). The first
 // build starts BuildKit and pulls its image, so it gets more time than the default.
 const BUILD_TIMEOUT_MS = 300_000;
+const MIB = 1024 * 1024;
+const LIMITS = { cpus: 1, memoryMiB: 1024, timeoutMs: BUILD_TIMEOUT_MS, cacheMaxBytes: 1024 ** 3 };
 const docker = new Docker();
 const instanceId = generateInstanceId();
-const builder = new BuildxBuilder({
-  instanceId,
-  limits: { cpus: 1, memoryMiB: 1024, timeoutMs: BUILD_TIMEOUT_MS, cacheMaxBytes: 1024 ** 3 },
+const builder = new BuildxBuilder({ instanceId, limits: LIMITS, runDir: join(tempDir(), 'runs') });
+/** A builder of another installation, whose name someone took first with other limits. */
+const taken = new BuildxBuilder({
+  instanceId: generateInstanceId(),
+  limits: LIMITS,
+  runDir: join(tempDir(), 'runs'),
 });
 
 afterAll(async () => {
@@ -25,7 +30,9 @@ afterAll(async () => {
     filters: { label: [`${LABELS.instance}=${instanceId}`] },
   });
   for (const image of images) await docker.getImage(image.Id).remove({ force: true });
-  spawnSync('docker', ['buildx', 'rm', '--force', builder.name], { stdio: 'ignore' });
+  for (const name of [builder.name, taken.name]) {
+    spawnSync('docker', ['buildx', 'rm', '--force', name], { stdio: 'ignore' });
+  }
 });
 
 describe('docker buildx', () => {
@@ -71,6 +78,15 @@ describe('docker buildx', () => {
         [LABELS.service]: 'web',
       });
 
+      // The limits are those Docker applies to the BuildKit container, not only what was asked.
+      const buildkit = await docker.getContainer(builder.containerName).inspect();
+      expect(buildkit.HostConfig).toMatchObject({
+        Memory: 1024 * MIB,
+        MemorySwap: 1024 * MIB,
+        CpuPeriod: 100_000,
+        CpuQuota: 100_000,
+      });
+
       const failed = await service.wait(api.id, signal);
       expect(failed.error?.code).toBe('build_failed');
       expect(failed.failure?.service).toBe('api');
@@ -83,4 +99,33 @@ describe('docker buildx', () => {
     },
     BUILD_TIMEOUT_MS * 2,
   );
+
+  it('refuses a builder that has its name but other limits, and leaves it alone', async () => {
+    const created = spawnSync(
+      'docker',
+      [
+        'buildx',
+        'create',
+        '--name',
+        taken.name,
+        '--driver',
+        'docker-container',
+        '--driver-opt',
+        'memory=512m',
+      ],
+      { stdio: 'ignore' },
+    );
+    expect(created.status).toBe(0);
+    const options = { signal: new AbortController().signal, onOutput: () => {} };
+
+    await expect(taken.prepare(options)).rejects.toMatchObject({ code: 'builder_conflict' });
+    await expect(taken.prune(options.signal)).rejects.toMatchObject({ code: 'builder_conflict' });
+    const listed = spawnSync('docker', ['buildx', 'ls', '--format', 'json'], { encoding: 'utf8' });
+    const kept = listed.stdout
+      .split('\n')
+      .filter((line) => line.startsWith('{'))
+      .map((line) => JSON.parse(line) as { Name: string; Nodes: { DriverOpts?: object }[] })
+      .find((entry) => entry.Name === taken.name);
+    expect(kept?.Nodes[0]?.DriverOpts).toEqual({ memory: '512m' });
+  });
 });
