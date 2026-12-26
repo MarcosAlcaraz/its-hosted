@@ -1,7 +1,7 @@
 # private-access Specification
 
 ## Purpose
-Give each app one private address that stays the same across releases, restarts and changes of the gateway.
+Give each app one private address that stays the same across releases and restarts while the port range does not change.
 
 ## Requirements
 
