@@ -51,8 +51,16 @@ The gateway configuration SHALL be rebuilt from stored state when the server sta
 - **THEN** the server joins Caddy to the release networks of every app the loaded configuration keeps, and the other apps stay reachable
 
 #### Scenario: Docker stalls while the server stops
-- **WHEN** Docker does not answer a request to join Caddy to a release network and the server stops
-- **THEN** the gateway stops without waiting for Docker's answer and joins no further network
+- **WHEN** the server stops while Docker does not answer an inspection of Caddy's container or of a release network
+- **THEN** the gateway stops without waiting for Docker's answer and joins no network
+
+#### Scenario: Docker is joining a network while the server stops
+- **WHEN** the server stops while Docker is joining Caddy to a release network
+- **THEN** the server keeps its data directory locked until Docker has answered and joins no further network, and the next server finds that network joined
+
+#### Scenario: Docker takes longer to join a network than the server has to stop
+- **WHEN** the server was told to stop, its time to stop has passed and Docker is still joining Caddy to a release network
+- **THEN** the process does not end and its data directory stays locked until Docker has answered, however often it is told to stop, and no further change is sent to Docker
 
 #### Scenario: Refused change
 - **WHEN** Caddy refuses or cannot receive a change of an app's routes
