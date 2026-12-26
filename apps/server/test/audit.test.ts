@@ -4,7 +4,7 @@ import { secret } from '@its-hosted/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { RouteModule } from '../src/app.js';
-import { REDACTED, redact } from '../src/redact.js';
+import { REDACTED, redact, UNKNOWN_FIELDS } from '../src/redact.js';
 import { Store } from '../src/store/store.js';
 import { generateToken } from '../src/tokens.js';
 import { tempDir, testServer } from './helpers.js';
@@ -128,7 +128,7 @@ describe('audit log', () => {
   it('redacts unvalidated input by the same schema, unknown fields included', () => {
     expect(
       redact(DeployBody, { app: 42, password: { nested: 'x' }, services: 'k3y', extra: 'x' }),
-    ).toEqual({ app: 42, password: REDACTED, services: REDACTED, extra: REDACTED });
+    ).toEqual({ app: 42, password: REDACTED, services: REDACTED, [UNKNOWN_FIELDS]: REDACTED });
   });
 
   it('never keeps a token value from a path, a target or the input', async () => {
@@ -217,21 +217,38 @@ describe('audit log', () => {
       app: z.string(),
       services: z.array(z.object({ port: z.number() })),
       env: z.record(z.string(), z.number()),
+      mode: secret(z.literal('hidden-value')),
+      kind: z.object({ level: secret(z.enum(['hidden-value', 'hidden-other'])).optional() }),
+      piped: z.string().pipe(secret(z.literal('hidden-value'))),
     });
     const strictRoute: RouteModule = (v1) => {
       v1.post('/strict', { config: { scope: 'deploy', body: StrictBody } }, () => ({ ok: true }));
     };
-    const { app, bearer } = testServer([strictRoute]);
+    const { app, store, bearer } = testServer([strictRoute]);
 
     const response = await app.inject({
       method: 'POST',
       url: '/v1/strict',
       headers: { authorization: bearer('laptop', 'deploy') },
-      payload: { app: 's3cret', services: [{ port: 's3cret' }], env: { s3cret: 'x' }, s3cret: 1 },
+      payload: {
+        app: 's3cret',
+        services: [{ port: 's3cret' }],
+        env: { s3cret: 'x' },
+        s3cret: 1,
+        mode: 's3cret',
+        kind: { level: 's3cret' },
+        piped: 's3cret',
+      },
     });
 
     expect(response.statusCode).toBe(400);
-    expect(response.body).not.toContain('s3cret');
+    expect(response.body).not.toMatch(/s3cret|hidden/);
+    for (const field of ['mode', 'kind.level', 'piped']) {
+      expect(response.json().error.hint).toContain(`${field}: is not valid`);
+    }
+    const [record] = store.audit.list();
+    expect(record?.input).toMatchObject({ [UNKNOWN_FIELDS]: REDACTED, mode: REDACTED });
+    expect(Object.keys(record?.input as object)).not.toContain('s3cret');
     expect(response.json().error.hint).toMatch(/services\.0\.port: .*env\.\*: .*body: has unknown/);
   });
 

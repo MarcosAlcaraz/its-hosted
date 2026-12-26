@@ -3,6 +3,8 @@ import { isSecret } from '@its-hosted/contracts';
 import type { z } from 'zod';
 
 export const REDACTED = '[redacted]';
+/** Stands for every field the schema does not declare. */
+export const UNKNOWN_FIELDS = '(unknown fields)';
 const MAX_STRING = 256;
 
 /** Client token values, wherever they appear in a text. */
@@ -78,15 +80,13 @@ export function redact(schema: z.ZodType, value: unknown): unknown {
   }
   if (def.type === 'object' && def.shape !== undefined && isPlainObject(value)) {
     const shape = def.shape;
-    return Object.fromEntries(
-      Object.entries(value).map(([key, field]) => {
-        const fieldSchema = Object.hasOwn(shape, key) ? shape[key] : undefined;
-        return [
-          redactTokens(key),
-          fieldSchema === undefined ? REDACTED : redact(fieldSchema, field),
-        ];
-      }),
+    const known = Object.keys(value).filter((key) => Object.hasOwn(shape, key));
+    const recorded: Record<string, unknown> = Object.fromEntries(
+      known.map((key) => [key, redact(shape[key] as z.ZodType, value[key])]),
     );
+    // The names of unknown fields are the client's text too, so only their presence is recorded.
+    if (known.length < Object.keys(value).length) recorded[UNKNOWN_FIELDS] = REDACTED;
+    return recorded;
   }
   if (def.type === 'array' && def.element !== undefined && Array.isArray(value)) {
     const element = def.element;
@@ -95,28 +95,35 @@ export function redact(schema: z.ZodType, value: unknown): unknown {
   return REDACTED;
 }
 
-/** The path of an issue. Names the schema does not declare come from the client: they become `*`. */
-function safePath(schema: z.ZodType, path: readonly PropertyKey[]): string {
-  let current: z.ZodType | undefined = schema;
-  const names = path.map((segment) => {
-    let def: SchemaDef | undefined = current === undefined ? undefined : defOf(current);
-    while (def !== undefined && (def.innerType ?? def.in) !== undefined) {
-      def = defOf((def.innerType ?? def.in) as z.ZodType);
-    }
+/**
+ * Describes a validation issue without repeating anything the client sent or a secret the schema
+ * holds. Names the schema does not declare come from the client: they become `*`. The original
+ * message can list the accepted values, so it is only used for a declared field that is not secret.
+ */
+export function describeIssue(schema: z.ZodType, issue: z.core.$ZodIssue): string {
+  let current: z.ZodType | undefined = declaredField(schema);
+  const names: string[] = [];
+  for (const segment of issue.path) {
+    const def: SchemaDef | undefined = current === undefined ? undefined : defOf(current);
+    let next: z.ZodType | undefined;
     if (typeof segment === 'number') {
-      current = def?.element;
-      return String(segment);
+      next = def?.element;
+      names.push(String(segment));
+    } else {
+      const name = String(segment);
+      next =
+        def?.shape !== undefined && Object.hasOwn(def.shape, name) ? def.shape[name] : undefined;
+      names.push(next === undefined ? '*' : name);
     }
-    const name = String(segment);
-    const declared = def?.shape !== undefined && Object.hasOwn(def.shape, name);
-    current = declared ? def?.shape?.[name] : undefined;
-    return declared ? name : '*';
-  });
-  return names.join('.') || 'body';
+    current = next === undefined ? undefined : declaredField(next);
+  }
+  const path = names.join('.') || 'body';
+  if (issue.code === 'unrecognized_keys') return `${path}: has unknown fields`;
+  return `${path}: ${current === undefined ? 'is not valid' : issue.message}`;
 }
 
-/** Describes a validation issue without repeating anything the client sent. */
-export function describeIssue(schema: z.ZodType, issue: z.core.$ZodIssue): string {
-  const message = issue.code === 'unrecognized_keys' ? 'has unknown fields' : issue.message;
-  return `${safePath(schema, issue.path)}: ${message}`;
+/** The schema behind its wrappers, or nothing when it is secret or a pipe, which may hide one. */
+function declaredField(schema: z.ZodType): z.ZodType | undefined {
+  const inner = unwrap(schema);
+  return isSecret(inner) || defOf(inner).type === 'pipe' ? undefined : inner;
 }
