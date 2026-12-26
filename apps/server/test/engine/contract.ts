@@ -318,6 +318,17 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         }
       });
 
+      it('removes no volume while another volume carries the same labels', async () => {
+        const own = await f.hostVolume((name) => ownVolumeLabels(engine.instanceId, name));
+        // A copy made with the labels of the first volume: one deletion filtered on them would take both.
+        const copy = await f.hostVolume(ownVolumeLabels(engine.instanceId, own));
+
+        await expectEngineError(engine.removeVolume(own), 'conflict');
+        await expectEngineError(engine.removeVolume(copy), 'not_owned');
+        expect(await f.volumeExists(own)).toBe(true);
+        expect(await f.volumeExists(copy)).toBe(true);
+      });
+
       it('removes own images and refuses foreign ones', async () => {
         const own = await f.hostImage(ownLabels(engine.instanceId, { app: 'shop' }));
         const foreign = await f.hostImage();

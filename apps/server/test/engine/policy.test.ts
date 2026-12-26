@@ -62,6 +62,7 @@ describe('ContainerPolicy defaults', () => {
     expect(host.PublishAllPorts).toBe(false);
     expect(host.PortBindings).toEqual({});
     expect(host.IpcMode).toBe('private');
+    expect(host.CgroupnsMode).toBe('private');
     expect(host).not.toHaveProperty('PidMode');
     expect(host).not.toHaveProperty('Binds');
     expect(host).not.toHaveProperty('Mounts');
@@ -179,7 +180,9 @@ describe('ContainerPolicy network binding', () => {
   it('joins the checked network by id and records the id in a label', () => {
     const bound = policy.bindNetwork(policy.build(base), id);
     expect(bound.HostConfig.NetworkMode).toBe(id);
-    expect(bound.NetworkingConfig.EndpointsConfig).toEqual({ [id]: { Aliases: ['web'] } });
+    expect(bound.NetworkingConfig.EndpointsConfig).toEqual({
+      [id]: { Aliases: ['web'], NetworkID: id },
+    });
     expect(bound.Labels[LABELS.network]).toBe(id);
   });
 
@@ -194,6 +197,14 @@ describe('ContainerPolicy network binding', () => {
     const bound = policy.bindNetwork(policy.build(base), id);
     bound.Labels[LABELS.network] = 'b'.repeat(64);
     expect(codeOf(() => assertSafeDefinition(bound, instanceId))).toBe('unsafe_definition');
+  });
+
+  it('refuses a bound endpoint that does not pin the network id', () => {
+    for (const pinned of [{}, { NetworkID: '' }, { NetworkID: 'b'.repeat(64) }]) {
+      const bound = policy.bindNetwork(policy.build(base), id);
+      bound.NetworkingConfig.EndpointsConfig[id] = { Aliases: ['web'], ...pinned };
+      expect(codeOf(() => assertSafeDefinition(bound, instanceId))).toBe('unsafe_definition');
+    }
   });
 });
 
@@ -216,6 +227,7 @@ describe('assertSafeDefinition', () => {
     ],
     ['host PID namespace', (d) => (hostConfig(d)['PidMode'] = 'host')],
     ['host IPC namespace', (d) => (hostConfig(d)['IpcMode'] = 'host')],
+    ['host cgroup namespace', (d) => (hostConfig(d)['CgroupnsMode'] = 'host')],
     ['host UTS namespace', (d) => (hostConfig(d)['UTSMode'] = 'host')],
     ['host user namespace', (d) => (hostConfig(d)['UsernsMode'] = 'host')],
     ['host bind mounts', (d) => (hostConfig(d)['Binds'] = ['/:/host'])],

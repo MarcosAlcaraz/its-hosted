@@ -71,6 +71,34 @@ describe('FakeContainerEngine', () => {
     expect(definition?.HostConfig.Privileged).toBe(false);
   });
 
+  it('keeps a container stopped when its stored definition was made unsafe', async () => {
+    const engine = new FakeContainerEngine({ instanceId: generateInstanceId() });
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const unsafe: ((host: Record<string, unknown>) => void)[] = [
+      (host) => (host['Privileged'] = true),
+      (host) => {
+        delete host['Memory'];
+        delete host['NanoCpus'];
+        delete host['PidsLimit'];
+      },
+    ];
+    for (const [index, change] of unsafe.entries()) {
+      const service = `web${index}`;
+      const container = await engine.createService({
+        app: 'shop',
+        release: 'r1',
+        service,
+        image: 'shop-web:1',
+      });
+      const definition = engine.host.definitionOf(container.id);
+      if (!definition) throw new Error('the fake did not store the definition');
+      change(definition.HostConfig as unknown as Record<string, unknown>);
+
+      await expectEngineError(engine.startContainer(container.id), 'unsafe_definition');
+      expect((await engine.inspectContainer(container.id)).state).toBe('created');
+    }
+  });
+
   it('applies configured maximums', async () => {
     const engine = new FakeContainerEngine({
       instanceId: generateInstanceId(),

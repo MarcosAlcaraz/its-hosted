@@ -32,7 +32,12 @@ import {
   type LabelFilter,
   type Labels,
 } from './labels.js';
-import { ContainerPolicy, networkName, type PolicyOptions } from './policy.js';
+import {
+  ContainerPolicy,
+  assertBoundToNetwork,
+  networkName,
+  type PolicyOptions,
+} from './policy.js';
 import { checkStopTimeout, parseNetworkScope, type ServiceSpec } from './spec.js';
 
 /**
@@ -58,7 +63,8 @@ export interface DockerClient {
 
   /**
    * Volumes have no id, and deleting one by name would hit whichever volume holds the name at that moment. So there is
-   * no plain removal here: volumes are deleted only through a prune that Docker filters on their labels.
+   * no plain removal here: volumes are deleted only through a prune that Docker filters on their labels, and only
+   * after a listing shows that no other volume carries those labels.
    */
   getVolume(name: string): {
     inspect(): Promise<Docker.VolumeInspectInfo>;
@@ -248,6 +254,7 @@ export class DockerContainerEngine implements ContainerEngine {
     await this.assertOnReleaseNetwork(info, idOrName);
     await this.run(`start container ${idOrName}`, () => this.docker.getContainer(info.Id).start(), {
       alreadyDone: true,
+      notFound: `Container ${idOrName} or its release network no longer exists.`,
     });
   }
 
@@ -290,19 +297,41 @@ export class DockerContainerEngine implements ContainerEngine {
   /**
    * Volumes have no id to pin, so the deletion itself carries the ownership check: Docker prunes only unused volumes
    * whose labels name this installation and this volume. If the volume is replaced after the inspection, the
-   * replacement lacks those labels (or carries them, and so belongs to this installation) and is never deleted.
+   * replacement lacks those labels and is never deleted.
+   *
+   * The prune cannot filter on the volume name, so it would also delete any other volume that carries the same labels,
+   * for example a copy made with its labels. The engine lists the volumes those labels select and prunes only when the
+   * checked volume is the only one; otherwise it refuses and deletes nothing.
    */
   async removeVolume(name: string): Promise<void> {
     const volume = await this.ownedVolume(name);
-    const report = await this.run(`remove volume ${name}`, () =>
-      this.docker.pruneVolumes({
-        filters: {
-          label: [`${LABELS.instance}=${this.instanceId}`, `${LABELS.volume}=${volume.Name}`],
-          all: ['true'],
-        },
-      }),
+    const selectors = [`${LABELS.instance}=${this.instanceId}`, `${LABELS.volume}=${volume.Name}`];
+    const listed = await this.run('list volumes', () =>
+      this.docker.listVolumes({ filters: { label: selectors } }),
     );
-    if ((report.VolumesDeleted ?? []).includes(volume.Name)) return;
+    // Docker may ignore the filter, so the labels are matched again here.
+    const selected = (listed.Volumes ?? []).filter((candidate) =>
+      isOwnedVolume(candidate.Labels, this.instanceId, volume.Name),
+    );
+    if (selected.some((candidate) => candidate.Name !== volume.Name)) {
+      throw new EngineError(
+        'conflict',
+        `Another volume carries the labels of volume ${name}, so it cannot be removed alone.`,
+        "Remove the other volume outside It's Hosted first.",
+      );
+    }
+    const report = await this.run(`remove volume ${name}`, () =>
+      this.docker.pruneVolumes({ filters: { label: selectors, all: ['true'] } }),
+    );
+    const deleted = report.VolumesDeleted ?? [];
+    if (deleted.some((deletedName) => deletedName !== volume.Name)) {
+      // Only possible if a volume with the same labels was created between the listing and the prune.
+      throw new EngineError(
+        'engine_failed',
+        `Docker removed more than volume ${name}: another volume with its labels appeared during the removal.`,
+      );
+    }
+    if (deleted.includes(volume.Name)) return;
     // Docker skipped it: the volume is in use, was removed by someone else, or was replaced by a foreign one.
     await this.ownedVolume(name);
     throw new EngineError('conflict', `Volume ${name} is used by a container.`);
@@ -364,8 +393,9 @@ export class DockerContainerEngine implements ContainerEngine {
 
   /**
    * Before a start, checks that the container is still bound to the release network it was created on: the network
-   * with the recorded id still exists, belongs to the container's release, and is the only one Docker will attach.
-   * A network removed and created again under the same name is refused rather than joined.
+   * with the recorded id still exists, belongs to the container's release, and is the only one Docker will attach,
+   * pinned by its id. A network removed and created again under the same name is refused rather than joined, also when
+   * that happens after this check: Docker then looks the network up by the pinned id and fails.
    */
   private async assertOnReleaseNetwork(
     info: Docker.ContainerInspectInfo,
@@ -389,14 +419,7 @@ export class DockerContainerEngine implements ContainerEngine {
     ) {
       throw releaseNetworkReplaced(idOrName);
     }
-    const names = [network.Id, network.Name];
-    if (!names.includes(info.HostConfig.NetworkMode ?? '')) throw releaseNetworkReplaced(idOrName);
-    for (const [key, endpoint] of Object.entries(info.NetworkSettings?.Networks ?? {})) {
-      const endpointId = (endpoint as { NetworkID?: string } | null)?.NetworkID;
-      if (!names.includes(key) || (endpointId && endpointId !== network.Id)) {
-        throw releaseNetworkReplaced(idOrName);
-      }
-    }
+    assertBoundToNetwork(info, { id: network.Id, name: network.Name }, idOrName);
   }
 
   private assertOwned(labels: Labels | null | undefined, kind: string, idOrName: string): void {

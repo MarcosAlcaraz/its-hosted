@@ -1,4 +1,4 @@
-import { EngineError } from './errors.js';
+import { EngineError, releaseNetworkReplaced } from './errors.js';
 import { LABELS, assertValidInstanceId, isOwned, ownLabels } from './labels.js';
 import {
   DEFAULT_MAXIMUMS,
@@ -47,6 +47,7 @@ export interface ContainerDefinition {
     PublishAllPorts: false;
     PortBindings: Record<string, never>;
     IpcMode: 'private';
+    CgroupnsMode: 'private';
     CapDrop: ['ALL'];
     CapAdd: string[];
     SecurityOpt: [typeof NO_NEW_PRIVILEGES];
@@ -55,7 +56,8 @@ export interface ContainerDefinition {
     RestartPolicy: { Name: 'on-failure'; MaximumRetryCount: number };
   };
   NetworkingConfig: {
-    EndpointsConfig: Record<string, { Aliases: string[] }>;
+    /** After binding, the endpoint names the network id, which Docker resolves at start instead of the name. */
+    EndpointsConfig: Record<string, { Aliases: string[]; NetworkID?: string }>;
   };
 }
 
@@ -151,6 +153,7 @@ export class ContainerPolicy {
         PublishAllPorts: false,
         PortBindings: {},
         IpcMode: 'private',
+        CgroupnsMode: 'private',
         CapDrop: ['ALL'],
         CapAdd: [...ALLOWED_CAPABILITIES],
         SecurityOpt: [NO_NEW_PRIVILEGES],
@@ -174,7 +177,8 @@ export class ContainerPolicy {
 
   /**
    * Returns a copy of the definition that joins the release network by the id the engine inspected and checked, and
-   * records that id in a label. A network created later under the same name is then never joined instead.
+   * records that id in a label. Docker keys the stored endpoint by the network name, but resolves the endpoint's
+   * `NetworkID` first when the container starts, so a network created later under the same name is never joined.
    */
   bindNetwork(definition: ContainerDefinition, networkId: string): ContainerDefinition {
     if (!NETWORK_ID_PATTERN.test(networkId)) unsafe('the release network id is not valid');
@@ -182,14 +186,17 @@ export class ContainerPolicy {
     const aliases = Object.values(bound.NetworkingConfig.EndpointsConfig)[0]?.Aliases ?? [];
     bound.Labels[LABELS.network] = networkId;
     bound.HostConfig.NetworkMode = networkId;
-    bound.NetworkingConfig = { EndpointsConfig: { [networkId]: { Aliases: [...aliases] } } };
+    bound.NetworkingConfig = {
+      EndpointsConfig: { [networkId]: { Aliases: [...aliases], NetworkID: networkId } },
+    };
     assertSafeDefinition(bound, this.instanceId, this.maximums);
     return bound;
   }
 
   /**
    * Checks a container as Docker reports it (`docker inspect`) before it is started, and refuses it with
-   * `unsafe_definition` unless it runs as the policy would have created it. The release network is checked apart.
+   * `unsafe_definition` unless it runs as the policy would have created it. The release network is checked apart,
+   * with `assertBoundToNetwork`.
    */
   assertStartable(info: unknown, idOrName: string): void {
     assertSafeContainer(info, idOrName, this.maximums);
@@ -239,6 +246,7 @@ const ALLOWED_HOST_CONFIG = new Set([
   'PublishAllPorts',
   'PortBindings',
   'IpcMode',
+  'CgroupnsMode',
   'CapDrop',
   'CapAdd',
   'SecurityOpt',
@@ -246,6 +254,8 @@ const ALLOWED_HOST_CONFIG = new Set([
   'LogConfig',
   'RestartPolicy',
 ]);
+
+const ALLOWED_ENDPOINT = new Set(['Aliases', 'NetworkID']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -301,6 +311,15 @@ export function assertSafeDefinition(
   if (endpointNames.length !== 1 || endpointNames[0] !== network) {
     unsafe('the container must join its release network only');
   }
+  const endpoint = endpoints[network];
+  if (!isRecord(endpoint)) unsafe('the release network endpoint is missing');
+  for (const key of Object.keys(endpoint)) {
+    if (!ALLOWED_ENDPOINT.has(key)) unsafe(`endpoint option ${key} is not allowed`);
+  }
+  // A bound endpoint pins the network id; an unbound one has nothing to pin yet.
+  if (endpoint['NetworkID'] !== (boundId === undefined ? undefined : network)) {
+    unsafe('the endpoint must name the release network id');
+  }
 
   checkHostConfig(host, maximums, unsafe);
 }
@@ -333,6 +352,8 @@ function checkHostConfig(
   if (host['PublishAllPorts'] !== false) refuse('published ports');
   if (!isEmpty(host['PortBindings'])) refuse('published ports');
   if (host['IpcMode'] !== 'private') refuse('the IPC namespace must be private');
+  // An empty mode means the daemon default, which is the host cgroup namespace on cgroup v1 hosts.
+  if (host['CgroupnsMode'] !== 'private') refuse('the cgroup namespace must be private');
 
   const capDrop = host['CapDrop'];
   if (!Array.isArray(capDrop) || !capDrop.includes('ALL'))
@@ -373,10 +394,10 @@ function checkHostConfig(
     !isRecord(log) ||
     log['Type'] !== LOG_DRIVER ||
     !isRecord(logConfig) ||
-    typeof logConfig['max-size'] !== 'string' ||
-    typeof logConfig['max-file'] !== 'string'
+    logConfig['max-size'] !== LOG_MAX_SIZE ||
+    logConfig['max-file'] !== LOG_MAX_FILES
   ) {
-    refuse('logs must be rotated');
+    refuse(`logs must be rotated at ${LOG_MAX_SIZE} per file and ${LOG_MAX_FILES} files`);
   }
 }
 
@@ -432,4 +453,32 @@ export function assertSafeContainer(
     if (!isRecord(mount) || mount['Type'] !== 'volume') refuse('host mounts');
   }
   checkHostConfig(host, maximums, refuse);
+}
+
+/**
+ * Checks that a stored container can join only the given network when it starts. Docker resolves each stored
+ * endpoint by its `NetworkID` and falls back to the endpoint's key, which is usually the network name, when the id is
+ * empty. A name can be taken by a network created after this check, so only an endpoint pinned to the inspected id is
+ * accepted, and the network mode must name that id too.
+ */
+export function assertBoundToNetwork(
+  info: unknown,
+  network: { id: string; name: string },
+  idOrName: string,
+): void {
+  const replaced: () => never = () => {
+    throw releaseNetworkReplaced(idOrName);
+  };
+  if (!NETWORK_ID_PATTERN.test(network.id) || !isRecord(info)) replaced();
+  const host = info['HostConfig'];
+  if (!isRecord(host) || host['NetworkMode'] !== network.id) replaced();
+  const settings = info['NetworkSettings'];
+  const endpoints = isRecord(settings) ? settings['Networks'] : undefined;
+  if (!isRecord(endpoints)) replaced();
+  const entries = Object.entries(endpoints);
+  if (entries.length !== 1) replaced();
+  for (const [key, endpoint] of entries) {
+    if (![network.id, network.name].includes(key)) replaced();
+    if (!isRecord(endpoint) || endpoint['NetworkID'] !== network.id) replaced();
+  }
 }

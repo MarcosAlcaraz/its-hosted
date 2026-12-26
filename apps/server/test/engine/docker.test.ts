@@ -19,8 +19,8 @@ interface StubObject {
   running?: boolean;
   /** For containers: the network named in the host config. For networks: attached running containers. */
   network?: string;
-  /** For containers: the id of the network Docker resolved at creation. */
-  networkId?: string;
+  /** For containers: the stored endpoints, keyed by network name, as `docker inspect` reports them. */
+  endpoints?: Record<string, { NetworkID?: string }>;
   containers?: string[];
   /** For containers: the host config Docker stored, as `docker inspect` reports it. */
   hostConfig?: Record<string, unknown>;
@@ -78,6 +78,8 @@ class StubDocker implements DockerClient {
   /** Runs after a volume is inspected, to change the host between the engine's check and its next call. */
   afterVolumeInspect: (() => void) | null = null;
   readonly pruneOptions: unknown[] = [];
+  /** Ids of the networks that started containers joined. */
+  readonly joined: string[] = [];
 
   private find(list: StubObject[], idOrName: string): StubObject {
     if (this.failWith) throw this.failWith;
@@ -94,12 +96,14 @@ class StubDocker implements DockerClient {
     if (!network) throw new HttpError(404);
     this.changes.push(`create container ${options.name}`);
     const id = `c${this.containers.length}`;
+    // Like Docker, the endpoint is stored under the network name, keeping the NetworkID that was sent (if any).
+    const sent = Object.values(options.NetworkingConfig?.EndpointsConfig ?? {})[0];
     this.containers.push({
       id,
       name: options.name ?? id,
       labels: options.Labels ?? {},
       network: mode,
-      networkId: network.id,
+      endpoints: { [network.name]: { NetworkID: sent?.NetworkID ?? '' } },
       hostConfig: storedHostConfig(options),
       mounts: [],
     });
@@ -117,12 +121,21 @@ class StubDocker implements DockerClient {
           Config: { Labels: c.labels, Image: 'img' },
           HostConfig: { ...c.hostConfig, NetworkMode: c.network ?? 'default' },
           Mounts: c.mounts ?? [],
-          NetworkSettings: {
-            Networks: c.networkId ? { [c.network ?? '']: { NetworkID: c.networkId } } : {},
-          },
+          NetworkSettings: { Networks: c.endpoints ?? {} },
         } as unknown as Docker.ContainerInspectInfo;
       },
-      start: async () => void this.changes.push(`start ${idOrName}`),
+      start: async () => {
+        // Like Docker: each endpoint is looked up by its NetworkID, or by its key (the name) when the id is empty.
+        const c = this.find(this.containers, idOrName);
+        const joined = Object.entries(c.endpoints ?? {}).map(([key, endpoint]) => {
+          const target = endpoint.NetworkID || key;
+          const network = this.networks.find((n) => n.id === target || n.name === target);
+          if (!network) throw new HttpError(404);
+          return network.id;
+        });
+        this.changes.push(`start ${idOrName}`);
+        this.joined.push(...joined);
+      },
       stop: async () => void this.changes.push(`stop ${idOrName}`),
       remove: async () => void this.changes.push(`remove container ${idOrName}`),
     };
@@ -430,15 +443,62 @@ describe('DockerContainerEngine requests', () => {
     const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
     const created = await engine.createService(spec);
     const container = client.containers.find((c) => c.id === created.id);
-    if (container) container.networkId = networkId();
+    if (!container) throw new Error('the stub did not store the container');
+    container.endpoints = { [network.name]: { NetworkID: networkId() } };
     client.changes.length = 0;
 
     await expectEngineError(engine.startContainer(created.id), 'conflict');
     expect(client.changes).toEqual([]);
 
-    if (container) container.networkId = network.id;
+    container.endpoints = { [network.name]: { NetworkID: network.id } };
     await engine.startContainer(created.id);
     expect(client.changes).toEqual([`start ${created.id}`]);
+    expect(client.joined).toEqual([network.id]);
+  });
+
+  it('refuses a container bound to its release network by name only', async () => {
+    const { client, engine } = setup();
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const container = client.containers.find((c) => c.id === created.id);
+    if (!container) throw new Error('the stub did not store the container');
+    client.changes.length = 0;
+
+    // Docker would look up either of these by name at start, and could find a network created after the check.
+    for (const [mode, endpointId] of [
+      [network.name, network.id],
+      [network.id, ''],
+      [network.name, ''],
+    ] as const) {
+      container.network = mode;
+      container.endpoints = { [network.name]: { NetworkID: endpointId } };
+      await expectEngineError(engine.startContainer(created.id), 'conflict');
+    }
+    container.endpoints = {};
+    container.network = network.id;
+    await expectEngineError(engine.startContainer(created.id), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('never joins a network that replaces the release network after its check', async () => {
+    const { client, engine, instanceId } = setup();
+    const original = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const replacement = networkId();
+    client.afterNetworkInspect = () => {
+      client.networks.splice(0, client.networks.length, {
+        id: replacement,
+        name: original.name,
+        labels: ownLabels(instanceId, { app: 'shop', release: 'r1' }),
+      });
+      client.afterNetworkInspect = null;
+    };
+    client.changes.length = 0;
+
+    // The check passes on the original network; Docker then looks up the pinned id, which no longer exists.
+    await expectEngineError(engine.startContainer(created.id), 'not_found');
+    expect(client.changes).toEqual([]);
+    expect(client.joined).toEqual([]);
   });
 
   it('refuses to remove a running container without force, or a network with containers', async () => {
@@ -493,6 +553,37 @@ describe('DockerContainerEngine volume removal', () => {
     expect(client.volumes).toEqual([replacement]);
   });
 
+  it('deletes nothing when another volume carries the same labels under another name', async () => {
+    const { client, engine, instanceId } = setup();
+    client.volumes.push(
+      { id: 'data', name: 'data', labels: ownVolumeLabels(instanceId, 'data') },
+      { id: 'backup', name: 'backup', labels: ownVolumeLabels(instanceId, 'data') },
+    );
+
+    await expectEngineError(engine.removeVolume('data'), 'conflict');
+    await expectEngineError(engine.removeVolume('backup'), 'not_owned');
+    expect(client.pruneOptions).toEqual([]);
+    expect(client.changes).toEqual([]);
+    expect(client.volumes.map((v) => v.name)).toEqual(['data', 'backup']);
+  });
+
+  it('reports a volume with the same labels created during the removal', async () => {
+    const { client, engine, instanceId } = setup();
+    client.volumes.push({ id: 'data', name: 'data', labels: ownVolumeLabels(instanceId, 'data') });
+    const listVolumes = client.listVolumes.bind(client);
+    client.listVolumes = async (options) => {
+      const listed = await listVolumes(options);
+      client.volumes.push({
+        id: 'late',
+        name: 'late',
+        labels: ownVolumeLabels(instanceId, 'data'),
+      });
+      return listed;
+    };
+
+    await expectEngineError(engine.removeVolume('data'), 'engine_failed');
+  });
+
   it('reports a volume in use as a conflict and keeps it', async () => {
     const { client, engine, instanceId } = setup();
     client.volumes.push({
@@ -527,6 +618,8 @@ describe('DockerContainerEngine start safety', () => {
     'all ports published': (host) => (host['PublishAllPorts'] = true),
     'the host PID namespace': (host) => (host['PidMode'] = 'host'),
     'the host IPC namespace': (host) => (host['IpcMode'] = 'host'),
+    'the host cgroup namespace': (host) => (host['CgroupnsMode'] = 'host'),
+    'the default cgroup namespace': (host) => delete host['CgroupnsMode'],
     'the host user namespace': (host) => (host['UsernsMode'] = 'host'),
     'an added capability': (host) =>
       (host['CapAdd'] = [...(host['CapAdd'] as string[]), 'CAP_SYS_ADMIN']),
@@ -543,6 +636,10 @@ describe('DockerContainerEngine start safety', () => {
     'limits above the maximum': (host) => (host['PidsLimit'] = 1_000_000),
     'another cgroup parent': (host) => (host['CgroupParent'] = '/'),
     'unrotated logs': (host) => (host['LogConfig'] = { Type: 'json-file', Config: {} }),
+    'oversized log files': (host) =>
+      (host['LogConfig'] = { Type: 'local', Config: { 'max-size': '100g', 'max-file': '3' } }),
+    'too many log files': (host) =>
+      (host['LogConfig'] = { Type: 'local', Config: { 'max-size': '10m', 'max-file': '1000' } }),
   };
 
   for (const [name, change] of Object.entries(unsafe)) {

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Safe container definition
-Every app container MUST run without privileged mode, host network, host PID or IPC namespace, host bind mounts, devices, the Docker socket or published ports, and MUST have memory, CPU and PID limits.
+Every app container MUST run without privileged mode, host network, host PID, IPC or cgroup namespace, host bind mounts, devices, the Docker socket or published ports, and MUST have memory, CPU and PID limits.
 
 #### Scenario: Default service
 - **WHEN** a service is created without explicit resources
@@ -12,7 +12,7 @@ Every app container MUST run without privileged mode, host network, host PID or 
 - **THEN** creation is refused with code `limit_exceeded` and no container exists
 
 #### Scenario: Unsafe container at start
-- **WHEN** a start is requested for a container that carries this installation's labels but whose stored configuration has privileged mode, a host mount, a device, a published port, a host namespace, an added capability or a missing limit
+- **WHEN** a start is requested for a container that carries this installation's labels but whose stored configuration has privileged mode, a host mount, a device, a published port, a host namespace, an added capability, a missing limit or log limits other than the policy's
 - **THEN** the start is refused with code `unsafe_definition` and the container is not started
 
 ### Requirement: Bounded logs

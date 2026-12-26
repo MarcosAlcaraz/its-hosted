@@ -15,6 +15,10 @@ The engine SHALL list, stop and remove only containers, networks, volumes and im
 - **WHEN** an own volume is removed and replaced by a volume without this installation's labels after the engine checked it
 - **THEN** the replacement is not deleted and the removal is refused with code `not_owned`
 
+#### Scenario: Volume labels copied to another volume
+- **WHEN** an own volume is removed while a volume under another name carries the same instance and volume labels
+- **THEN** the removal is refused with code `conflict` and neither volume is deleted
+
 #### Scenario: Image removal
 - **WHEN** an own image is removed
 - **THEN** its untagged parent images are kept
@@ -36,3 +40,11 @@ A service MUST join only the network created for its own app and release, and MU
 #### Scenario: Replaced network
 - **WHEN** a release network is removed and created again under the same name after a service was created on it
 - **THEN** starting the service is refused with code `conflict` and the container is not started
+
+#### Scenario: Network bound by name only
+- **WHEN** a start is requested for a container whose stored network mode or endpoint names the release network without its id
+- **THEN** the start is refused with code `conflict` and the container is not started
+
+#### Scenario: Network replaced during the start
+- **WHEN** the release network is replaced after the engine checked it and before Docker starts the container
+- **THEN** Docker finds no network with the pinned id and the container joins no network

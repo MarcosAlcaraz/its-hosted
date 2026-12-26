@@ -26,6 +26,7 @@ import {
 } from './labels.js';
 import {
   ContainerPolicy,
+  assertBoundToNetwork,
   networkName,
   type ContainerDefinition,
   type PolicyOptions,
@@ -131,7 +132,10 @@ export class FakeDockerHost {
     return findImage(this.images, idOrTag) !== undefined;
   }
 
-  /** The definition the policy produced for a container, for assertions in tests. */
+  /**
+   * The definition stored for a container, as `docker inspect` would report it. Tests may change it, as someone with
+   * Docker access could change a container, and the engine checks it again before a start.
+   */
   definitionOf(idOrName: string): ContainerDefinition | null {
     return findIn(this.containers, idOrName)?.definition ?? null;
   }
@@ -261,6 +265,8 @@ export class FakeContainerEngine implements ContainerEngine {
         'Remove the container and create the service again.',
       );
     }
+    const stored = inspectView(container.definition);
+    this.policy.assertStartable(stored, idOrName);
     // Like Docker, a container stays bound to the network id it was created on, never to a later one of that name.
     const networkId = container.labels[LABELS.network];
     const network = networkId ? this.host.networks.get(networkId) : undefined;
@@ -273,6 +279,7 @@ export class FakeContainerEngine implements ContainerEngine {
     ) {
       throw releaseNetworkReplaced(idOrName);
     }
+    assertBoundToNetwork(stored, network, idOrName);
     container.state = 'running';
     container.exitCode = null;
   }
@@ -313,6 +320,18 @@ export class FakeContainerEngine implements ContainerEngine {
     if (!volume) throw new EngineError('not_found', `Volume ${name} does not exist.`);
     // Like the Docker engine, which deletes a volume only through a prune filtered on these labels.
     if (!isOwnedVolume(volume.labels, this.instanceId, volume.name)) throw notOwned('Volume', name);
+    // That prune would also delete other volumes with the same labels, so the engine refuses when one exists.
+    const twins = [...this.host.volumes.values()].filter(
+      (other) =>
+        other.name !== volume.name && isOwnedVolume(other.labels, this.instanceId, volume.name),
+    );
+    if (twins.length > 0) {
+      throw new EngineError(
+        'conflict',
+        `Another volume carries the labels of volume ${name}, so it cannot be removed alone.`,
+        "Remove the other volume outside It's Hosted first.",
+      );
+    }
     this.host.volumes.delete(volume.id);
   }
 
@@ -339,6 +358,25 @@ export class FakeContainerEngine implements ContainerEngine {
     if (!isOwned(object.labels, this.instanceId)) throw notOwned(kind, idOrName);
     return object;
   }
+}
+
+/**
+ * The stored container as Docker's inspection reports it: the host options as created, no mounts, and endpoints keyed
+ * by network name with the network id Docker will resolve at start.
+ */
+function inspectView(definition: ContainerDefinition): unknown {
+  return {
+    HostConfig: definition.HostConfig,
+    Mounts: [],
+    NetworkSettings: {
+      Networks: Object.fromEntries(
+        Object.entries(definition.NetworkingConfig.EndpointsConfig).map(([key, endpoint]) => [
+          key,
+          { NetworkID: endpoint.NetworkID ?? '' },
+        ]),
+      ),
+    },
+  };
 }
 
 function toNetworkSummary(network: FakeObject): NetworkSummary {
