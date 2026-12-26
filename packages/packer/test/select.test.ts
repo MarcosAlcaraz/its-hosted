@@ -78,6 +78,31 @@ describe('selectFiles', () => {
     expect(await selected(root)).toEqual(['.dockerignore', '.gitignore', 'app.js']);
   });
 
+  it('keeps a folder named like a secret local with all its contents', async () => {
+    const root = tempDir();
+    writeTree(root, {
+      '.gitignore': '!.env.production/\n!.env.production/**\n!config.json\n',
+      '.env.production/config.json': '{}',
+      'deploy/id_rsa/notes.txt': '',
+      'credentials.pem/cert.txt': '',
+      'app.js': '',
+    });
+    const selection = await selectFiles(root);
+    expect(selection.files.map((file) => file.path)).toEqual(['.gitignore', 'app.js']);
+    expect(selection.secretFiles).toEqual(['.env.production', 'credentials.pem', 'deploy/id_rsa']);
+  });
+
+  it('matches ignore rules with the case of each name, like Git', async () => {
+    const root = tempDir();
+    writeTree(root, {
+      '.gitignore': '*.json\n!Public.json\n',
+      'public.json': '',
+      'Public.json': '',
+      'app.js': '',
+    });
+    expect(await selected(root)).toEqual(['.gitignore', 'Public.json', 'app.js']);
+  });
+
   it('applies nested ignore files to their own folder, with deeper rules winning', async () => {
     const root = tempDir();
     writeTree(root, {

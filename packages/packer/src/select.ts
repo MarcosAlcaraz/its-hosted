@@ -41,7 +41,7 @@ export interface Selection {
   root: string;
   /** In path order. */
   files: SelectedFile[];
-  /** Files kept local by the fixed rules for secrets, in path order. */
+  /** Files and folders kept local by the fixed rules for secrets, in path order. */
   secretFiles: string[];
 }
 
@@ -73,7 +73,9 @@ async function readRules(dir: string, base: string): Promise<Rules | undefined> 
     } finally {
       await handle.close();
     }
-    if (text !== undefined) rules = (rules ?? ignore()).add(text);
+    // Git matches case-sensitively unless `core.ignoreCase` is set, so `!Public.json` does not
+    // bring back `public.json`. The library is case-insensitive by default.
+    if (text !== undefined) rules = (rules ?? ignore({ ignorecase: false })).add(text);
   }
   return rules === undefined ? undefined : { base, rules };
 }
@@ -117,12 +119,14 @@ export async function selectFiles(root: string): Promise<Selection> {
     for (const entry of entries) {
       const path = relative === '' ? entry.name : `${relative}/${entry.name}`;
       if (ALWAYS_EXCLUDED.has(entry.name.toLowerCase())) continue;
-      if (entry.isDirectory()) {
-        if (!isIgnored(stack, path, true)) await walk(join(dir, entry.name), path, stack);
-        continue;
-      }
+      // Checked before descending: a folder named like a secret, such as `.env.production/`, is
+      // kept local with everything in it, whatever an ignore file says.
       if (isSecretFile(entry.name)) {
         secretFiles.push(path);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (!isIgnored(stack, path, true)) await walk(join(dir, entry.name), path, stack);
         continue;
       }
       if (isIgnored(stack, path, false)) continue;

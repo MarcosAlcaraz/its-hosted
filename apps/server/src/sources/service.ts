@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
-import type { Source } from '@its-hosted/contracts';
+import { SourceIdSchema, type Source } from '@its-hosted/contracts';
 import type { Clock } from '../clock.js';
 import type { SourceLimits } from '../config.js';
 import type { Store } from '../store/store.js';
@@ -166,12 +166,21 @@ export class SourceService {
     }
   }
 
-  /** Folders without a record and records without a folder both come from an interrupted change. */
+  /**
+   * Folders without a record and records without a folder both come from an interrupted change.
+   * Only folders named like a generated source id are considered: any other entry was not made
+   * by this service and is left alone.
+   */
   async #recover(): Promise<void> {
     await mkdir(this.#dir, { recursive: true, mode: 0o700 });
     await rm(join(this.#dir, STAGING), { recursive: true, force: true });
     const known = new Set(this.#store.sources.ids());
-    const present = new Set(await readdir(this.#dir));
+    const entries = await readdir(this.#dir, { withFileTypes: true });
+    const present = new Set(
+      entries
+        .filter((entry) => entry.isDirectory() && SourceIdSchema.safeParse(entry.name).success)
+        .map((entry) => entry.name),
+    );
     for (const name of present) {
       if (!known.has(name)) await rm(this.pathOf(name), { recursive: true, force: true });
     }

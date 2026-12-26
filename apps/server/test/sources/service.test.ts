@@ -66,7 +66,9 @@ describe('SourceService', () => {
     const gone = await add();
     mkdirSync(join(dir, '.staging', 'src_half'), { recursive: true });
     writeFileSync(join(dir, '.staging', 'src_half', 'part'), 'x');
-    mkdirSync(join(dir, 'src_orphan'));
+    const orphan = `src_${'0'.repeat(32)}`;
+    mkdirSync(join(dir, orphan));
+    writeFileSync(join(dir, orphan, 'a.txt'), 'x');
     rmSync(service.pathOf(gone), { recursive: true });
 
     await service.start();
@@ -74,6 +76,25 @@ describe('SourceService', () => {
 
     expect(readdirSync(dir)).toEqual([id]);
     expect(store.sources.ids()).toEqual([id]);
+  });
+
+  it('leaves entries it did not make alone when it starts', async () => {
+    const { dir, service, add } = setup();
+    const id = await add();
+    mkdirSync(join(dir, 'backup'));
+    writeFileSync(join(dir, 'backup', 'keep.txt'), 'x');
+    writeFileSync(join(dir, 'notes.txt'), 'x');
+    // Named like a source id, but a file: the service only ever makes folders.
+    writeFileSync(join(dir, `src_${'1'.repeat(32)}`), 'x');
+    mkdirSync(join(dir, 'src_orphan'));
+
+    await service.start();
+    await service.stop();
+
+    expect(readdirSync(dir).sort()).toEqual(
+      ['backup', 'notes.txt', id, `src_${'1'.repeat(32)}`, 'src_orphan'].sort(),
+    );
+    expect(existsSync(join(dir, 'backup', 'keep.txt'))).toBe(true);
   });
 
   it('cuts a running upload short when it stops and removes its staging folder', async () => {

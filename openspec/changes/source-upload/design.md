@@ -15,7 +15,7 @@ Deploying must work from a local folder, without a git remote or a registry, and
 - The manifest has `name`, optional plain `env`, and `services` (1 to 5). A service has `path`, `dockerfile`, optional `port`, `route`, `health`, `resources` and `env`.
 - `env` is for public configuration. Names that look secret (`*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_KEY`) are refused with a hint, because secrets arrive in milestone 2.
 - Archive format: gzip-compressed tar, in path order with fixed timestamps, so equal content gives an equal digest.
-- Always excluded: `.git`, `node_modules`, `.env` and `.env.*` except `.env.example`, private keys (`*.pem`, `*.key`, `id_*`) and `.ferrum`. `.gitignore` and `.dockerignore` are applied after that and cannot re-include them.
+- Always excluded: `.git`, `node_modules`, `.env` and `.env.*` except `.env.example`, private keys (`*.pem`, `*.key`, `id_*`) and `.ferrum`. A folder with one of these names is left out with everything in it. `.gitignore` and `.dockerignore` are applied after that and cannot re-include them.
 - Limits: 500 MiB compressed, 2 GiB extracted, 50 000 files. All configurable on the server.
 - Only regular files and directories are accepted. Links are refused instead of resolved, hard links too: a file with
   more than one name could give an environment file or a key an ordinary name and bypass the fixed exclusions.
@@ -26,7 +26,7 @@ Deploying must work from a local folder, without a git remote or a registry, and
   keys appear as `*` or are counted ("has 2 fields that are not known"), and a repeated route is reported only when the
   route and the service names are valid, so a message never repeats text the schema did not accept.
 - `.gitignore` and `.dockerignore` are read in every folder and apply to that folder and below, with git's precedence (deeper
-  and later rules win). Both use gitignore rules, so a `.dockerignore` pattern without `/` also matches in subfolders, which
+  and later rules win). Both use gitignore rules, matched case-sensitively like git without `core.ignoreCase`, so a `.dockerignore` pattern without `/` also matches in subfolders, which
   can leave out more than Docker would. The preview lists the files that look like secrets and stayed local. An ignore
   file is opened once, like an archive file (no links followed, `O_NONBLOCK`), and read through that descriptor only if
   it is a regular file with one name; otherwise it is not read, and the walk reports it unless a rule leaves it out.
@@ -56,7 +56,8 @@ Deploying must work from a local folder, without a git remote or a registry, and
 - A source unused for 24 hours is removed by an hourly sweep that reads the injected clock: its record is deleted in one
   transaction, then its folder. A later change marks a source as used (`markUsed`) in the same transaction as the work that
   needs it. The sweep is internal bookkeeping and has no audit record. At start the server empties `sources/.staging`,
-  removes folders without a record and records without a folder. When the server stops, running uploads are cut short
+  removes folders without a record and records without a folder. Only folders named like a generated id (`src_` and 32
+  hex digits) count: any other entry was not made by the server and is left alone. When the server stops, running uploads are cut short
   (`503 interrupted`) and their folders removed before the store closes.
 
 ## Risks / Trade-offs
