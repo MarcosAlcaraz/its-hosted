@@ -23,8 +23,9 @@ Read `docs/PRODUCT.md`, `docs/ARCHITECTURE.md` and the change you are working on
 The independent review kept finding these. Look for them in your own diff first, and prove each one that applies with a test.
 - **Untrusted text in messages.** Keys, paths, names and arguments come from the client, not only values. Errors, logs, stderr
   and audit records use declared field names or fixed text. Reuse `describeIssue`, `redact` and `describeError`.
-- **Changes without a record.** Every state change goes through `reply.audited`, with all its writes in that transaction.
-  A refused request changes nothing.
+- **Changes without a record.** What a request changes goes through `reply.audited`, in one transaction with its record.
+  A refused request changes nothing but the audit log. Internal bookkeeping (a token's last use on reads, the progress of
+  a running operation) is not audited.
 - **Check, then act.** Something can be replaced between a check and its use. Act on an immutable id. When the platform has
   none, refuse or leave the feature out and say so in the design.
 - **Labels are not proof.** Anyone with Docker access can copy them. Check the stored configuration before starting anything.
