@@ -1,7 +1,7 @@
 # image-build Specification
 
 ## Purpose
-Build images from uploaded sources on the server without starving it or reading anything outside the source.
+Build images from a Dockerfile and context inside an uploaded source, without starving the server.
 
 ## Requirements
 
