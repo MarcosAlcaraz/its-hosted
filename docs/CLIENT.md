@@ -87,7 +87,7 @@ If the key has a passphrase, load it in `ssh-agent`: the client never asks for i
 On the server:
 
 ```sh
-node apps/server/dist/bin/admin.js token create --name laptop --scope deploy
+docker compose -f deploy/compose.yaml exec server its-hosted-admin token create --name laptop --scope deploy
 ```
 
 On your computer, store it in a file that only you can read, named after the profile (`home` here):

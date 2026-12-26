@@ -1,0 +1,14 @@
+# Only what the server image is built from. A list of what to leave out would miss somebody's keys and tokens.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.base.json
+!apps/*/package.json
+!apps/server/tsconfig.build.json
+!apps/server/tsconfig.json
+!apps/server/src/**/*.ts
+!packages/*/package.json
+!packages/*/tsconfig.build.json
+!packages/*/tsconfig.json
+!packages/*/src/**/*.ts

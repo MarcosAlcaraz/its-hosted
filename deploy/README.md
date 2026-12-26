@@ -2,10 +2,11 @@
 
 [Español](README.es.md)
 
-`compose.yaml` runs the It's Hosted server and its Caddy gateway. Until the installer exists (milestone 2), build the
-server image yourself and set `ITS_HOSTED_SERVER_IMAGE`.
+`compose.yaml` runs the It's Hosted server and its Caddy gateway. You need Linux with Docker Engine 28 or later and its
+Compose plugin. Until the installer exists (milestone 2), build the server image from a clone of this repository:
 
 ```sh
+docker build -f deploy/Dockerfile -t its-hosted/server:dev .
 docker compose -f deploy/compose.yaml up -d
 ```
 
@@ -52,11 +53,10 @@ Change the subnets only if they clash with a network you already use.
 
 ## Delete an app
 
-Clients cannot delete apps. Use the admin CLI next to the running server (`node apps/server/dist/bin/admin.js` until the
-installer exists), and repeat the name of the app:
+Clients cannot delete apps. Use the admin CLI inside the running server, and repeat the name of the app:
 
 ```sh
-node apps/server/dist/bin/admin.js app delete blog --confirm blog
+docker compose -f deploy/compose.yaml exec server its-hosted-admin app delete blog --confirm blog
 ```
 
 This removes its containers, networks, images, releases and private address. It cannot be undone. The audit log keeps

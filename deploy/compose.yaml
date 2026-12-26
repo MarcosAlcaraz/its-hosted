@@ -6,9 +6,11 @@ name: its-hosted
 
 services:
   server:
-    # Built and published by the installer (milestone 2). Until then, build it and set ITS_HOSTED_SERVER_IMAGE.
+    # Published with the installer (milestone 2). Until then, build it with deploy/Dockerfile.
     image: ${ITS_HOSTED_SERVER_IMAGE:-its-hosted/server:dev}
     restart: unless-stopped
+    # Collects what the builder's processes leave behind when they are killed. The server gets every signal.
+    init: true
     # The server ends its work within 8 seconds, but waits longer for a change that Docker is still making. Killing it
     # earlier would let the next server start while Docker still changes something.
     stop_grace_period: 2m

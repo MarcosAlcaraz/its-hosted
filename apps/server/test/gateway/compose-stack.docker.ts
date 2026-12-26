@@ -36,7 +36,7 @@ export const PRIVATE_BIND = hostAddress();
 
 export function compose(
   args: string[],
-  settings: { privatePorts?: string; privateBind?: string } = {},
+  settings: { privatePorts?: string; privateBind?: string; env?: Record<string, string> } = {},
 ): Promise<{ stdout: string }> {
   return run(
     'docker',
@@ -46,6 +46,7 @@ export function compose(
         ...process.env,
         ITS_HOSTED_PRIVATE_PORTS: settings.privatePorts ?? PRIVATE_PORTS,
         ITS_HOSTED_PRIVATE_BIND: settings.privateBind ?? PRIVATE_BIND,
+        ...settings.env,
       },
       maxBuffer: 16 * 1024 * 1024,
     },
