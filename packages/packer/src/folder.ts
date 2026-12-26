@@ -9,7 +9,7 @@ import {
 import { lstat, open, readdir, stat, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { changed } from './errors.js';
-import { OPEN_FLAGS, sameFile, type FileIdentity } from './open.js';
+import { isNotOpened, OPEN_FLAGS, sameFile, type FileIdentity } from './open.js';
 
 const FOLDER_FLAGS = OPEN_FLAGS | (constants.O_DIRECTORY ?? 0);
 
@@ -26,7 +26,8 @@ export interface BindOptions {
  * Node has no `openat`. On Linux the path of a descriptor in `/proc` does the same. Elsewhere the working directory
  * does: it is a folder and not a path, so it is entered, compared and left again in one step that nothing else in this
  * process can come between. What is opened by its path there is only used if that folder has the same file under the
- * name. For the same reason it needs the main thread of the process.
+ * name, and a name is only missing if that folder does not have it. For the same reason it needs the main thread of the
+ * process.
  *
  * Failures of the system are thrown as they are, and quote paths.
  */
@@ -110,7 +111,14 @@ export class BoundFolder {
   async #open(name: string, flags: number): Promise<FileHandle> {
     checkName(name);
     if (this.#base !== undefined) return open(`${this.#base}/${name}`, flags);
-    const handle = await open(join(this.path, name), flags);
+    let handle: FileHandle;
+    try {
+      handle = await open(join(this.path, name), flags);
+    } catch (error) {
+      // It may be about another folder that was at the path for a moment. When the name is missing here, this says so.
+      const found = await this.lstat(name);
+      throw canFail(error, found, flags) ? error : changed();
+    }
     try {
       // The open file keeps its inode number, so no other one can have it now.
       const opened = await handle.stat({ bigint: true });
@@ -122,17 +130,41 @@ export class BoundFolder {
     }
   }
 
-  /** Runs `action` with this folder as the working directory. */
+  /**
+   * Runs `action` with this folder as the working directory. Only a failure of `action` can say that something is
+   * missing: when the folder itself is not at its path, nothing is known about what is in it.
+   */
   #inside<T>(action: () => T): T {
-    const before = process.cwd();
-    process.chdir(this.path);
+    const before = reach(() => process.cwd());
+    reach(() => process.chdir(this.path));
     try {
-      if (!sameFile(this.identity, statSync('.', { bigint: true }))) throw changed();
+      const here = reach(() => statSync('.', { bigint: true }));
+      if (!sameFile(this.identity, here)) throw changed();
       return action();
     } finally {
-      process.chdir(before);
+      reach(() => process.chdir(before));
     }
   }
+}
+
+function isMissing(error: unknown): boolean {
+  return isNotOpened(error) || (error as NodeJS.ErrnoException).code === 'ENOTDIR';
+}
+
+/** Runs a step on the way to a folder. One that is not there has changed, because it was open. */
+function reach<T>(step: () => T): T {
+  try {
+    return step();
+  } catch (error) {
+    throw isMissing(error) ? changed() : error;
+  }
+}
+
+/** Whether opening `found` with `flags` can end with `error`. A file or folder that is there is not missing or a link. */
+function canFail(error: unknown, found: BigIntStats, flags: number): boolean {
+  if (!isMissing(error)) return true;
+  if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+  return !found.isDirectory() && !(found.isFile() && flags === OPEN_FLAGS);
 }
 
 function descriptorPath(handle: FileHandle): string {

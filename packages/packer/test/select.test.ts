@@ -1,17 +1,52 @@
 import { execFileSync } from 'node:child_process';
+import type * as Fs from 'node:fs';
 import { linkSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Writable } from 'node:stream';
-import { describe, expect, it, vi } from 'vitest';
-import { LISTED_PATHS, PackError, selectFiles, writeArchive } from '../src/index.js';
-import { tempDir, writeTree } from './helpers.js';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import {
+  BoundFolder,
+  LISTED_PATHS,
+  PackError,
+  selectFiles,
+  writeArchive,
+  type Selection,
+} from '../src/index.js';
+import { tempDir, WAYS, writeTree } from './helpers.js';
 
 /** Set by a test: swaps `target` once, right after the first file call on it returns. */
 const race = vi.hoisted(() => ({ target: '', replace: undefined as (() => void) | undefined }));
 
 /** Set by a test: the named call on `target` fails like a permission error, quoting the path. */
-const refusal = vi.hoisted(() => ({ call: '', target: '' }));
+const refusal = vi.hoisted(() => ({
+  call: '',
+  target: '',
+  check(call: string, path: string): void {
+    if (this.call !== call || path !== this.target) return;
+    // Node's own message quotes the full path.
+    throw Object.assign(new Error(`EACCES: permission denied, ${call} '${path}'`), {
+      code: 'EACCES',
+      syscall: call,
+      path,
+    });
+  },
+}));
+
+// Used from the working directory, where there is no /proc.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof Fs>();
+  const wrap = <F extends (...args: never[]) => unknown>(call: F, name: string): F =>
+    ((...args: Parameters<F>) => {
+      refusal.check(name, resolve(String(args[0])));
+      return call(...args);
+    }) as F;
+  return {
+    ...actual,
+    lstatSync: wrap(actual.lstatSync as (...args: never[]) => unknown, 'lstatSync'),
+    readdirSync: wrap(actual.readdirSync as (...args: never[]) => unknown, 'readdirSync'),
+  };
+});
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
@@ -24,14 +59,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const wrap = <F extends (...args: never[]) => Promise<unknown>>(call: F, name: string): F =>
     (async (...args: Parameters<F>) => {
       const path = nameOf(String(args[0]));
-      if (refusal.call === name && path === refusal.target) {
-        // Node's own message quotes the full path.
-        throw Object.assign(new Error(`EACCES: permission denied, ${name} '${path}'`), {
-          code: 'EACCES',
-          syscall: name,
-          path,
-        });
-      }
+      refusal.check(name, path);
       const result = await call(...args);
       const replace = race.replace;
       if (replace !== undefined && path === race.target) {
@@ -52,6 +80,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 async function selected(root: string): Promise<string[]> {
   return (await selectFiles(root)).files.map((file) => file.path);
+}
+
+/** Selects the files of a folder that is reached in one of the two ways. */
+async function selectThrough(root: string, throughProc: boolean): Promise<Selection> {
+  const folder = await BoundFolder.open(root, { throughProc });
+  onTestFinished(() => folder.close());
+  return selectFiles(folder);
 }
 
 describe('selectFiles', () => {
@@ -247,39 +282,41 @@ describe('selectFiles', () => {
     });
   });
 
-  it('does not follow an ignore file replaced by a link after it was checked', async () => {
-    const root = tempDir();
-    const outside = tempDir();
-    writeTree(root, { 'app.js': '', '.gitignore': '*.log\n' });
-    // Followed, this would leave out the link itself and nothing would be refused.
-    writeTree(outside, { rules: '.gitignore\n' });
-    race.target = join(root, '.gitignore');
-    race.replace = () => {
-      rmSync(race.target);
-      symlinkSync(join(outside, 'rules'), race.target);
-    };
-    await expect(selectFiles(root)).rejects.toMatchObject({
-      code: 'links',
-      paths: ['.gitignore'],
-    });
-  });
+  describe.each(WAYS)('through $how', ({ throughProc }) => {
+    /** Without /proc a file is compared after it is opened, so the replacement is noticed even earlier. */
+    const refusedAs = (code: string) =>
+      throughProc ? { code, paths: ['.gitignore'] } : { code: 'changed' };
 
-  it.skipIf(process.platform === 'win32')(
-    'does not wait on an ignore file replaced by a pipe after it was checked',
-    async () => {
+    it('does not follow an ignore file replaced by a link after it was checked', async () => {
       const root = tempDir();
+      const outside = tempDir();
       writeTree(root, { 'app.js': '', '.gitignore': '*.log\n' });
+      // Followed, this would leave out the link itself and nothing would be refused.
+      writeTree(outside, { rules: '.gitignore\n' });
       race.target = join(root, '.gitignore');
       race.replace = () => {
         rmSync(race.target);
-        execFileSync('mkfifo', [race.target]);
+        symlinkSync(join(outside, 'rules'), race.target);
       };
-      await expect(selectFiles(root)).rejects.toMatchObject({
-        code: 'special_files',
-        paths: ['.gitignore'],
-      });
-    },
-  );
+      await expect(selectThrough(root, throughProc)).rejects.toMatchObject(refusedAs('links'));
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'does not wait on an ignore file replaced by a pipe after it was checked',
+      async () => {
+        const root = tempDir();
+        writeTree(root, { 'app.js': '', '.gitignore': '*.log\n' });
+        race.target = join(root, '.gitignore');
+        race.replace = () => {
+          rmSync(race.target);
+          execFileSync('mkfifo', [race.target]);
+        };
+        await expect(selectThrough(root, throughProc)).rejects.toMatchObject(
+          refusedAs('special_files'),
+        );
+      },
+    );
+  });
 
   it('refuses an empty selection and a missing folder', async () => {
     const root = tempDir();
@@ -323,16 +360,21 @@ describe('selectFiles', () => {
       expect(shown).not.toContain(root);
     }
 
-    it.each([
-      ['readdir', `${name}`, `${name}`],
-      ['lstat', `${name}/a.txt`, `${name}/a.txt`],
-      ['open', `${name}/.gitignore`, `${name}/.gitignore`],
-    ])('keeps the path out of the message when %s fails', async (call, target, shown) => {
-      const root = tempDir();
-      writeTree(root, { 'b.txt': 'b', [`${name}/a.txt`]: 'a', [`${name}/.gitignore`]: '' });
-      const error = await refused(call, join(root, target), () => selectFiles(root));
-      expectFixed(error, root, [shown]);
-    });
+    it.each(
+      WAYS.flatMap(({ throughProc }) => [
+        { throughProc, call: throughProc ? 'readdir' : 'readdirSync', path: name },
+        { throughProc, call: throughProc ? 'lstat' : 'lstatSync', path: `${name}/a.txt` },
+        { throughProc, call: 'open', path: `${name}/.gitignore` },
+      ]),
+    )(
+      'keeps the path out of the message when $call fails (through /proc: $throughProc)',
+      async ({ throughProc, call, path }) => {
+        const root = tempDir();
+        writeTree(root, { 'b.txt': 'b', [`${name}/a.txt`]: 'a', [`${name}/.gitignore`]: '' });
+        const error = await refused(call, join(root, path), () => selectThrough(root, throughProc));
+        expectFixed(error, root, [path]);
+      },
+    );
 
     it('keeps the path out of the message when a selected file cannot be opened', async () => {
       const root = tempDir();

@@ -57,8 +57,10 @@ The user's experience is asking an agent. The client connects the project folder
   open folders (`BoundFolder` in the packer). A folder that is replaced meanwhile, also if it is put back, cannot lead the
   manifest, the ignore files or a dry run outside. Node has no `openat`: on Linux the path of a descriptor in
   `/proc/self/fd` does the same. Elsewhere (macOS) the working directory of the process does: it is entered, compared and
-  left in one synchronous step, and a file opened by its path is only read if that folder has the same one. The archive is
-  written later and by path, and the packer refuses any file that is not the one selected.
+  left in one synchronous step, and a file opened by its path is only read if that folder has the same one. An ignore file
+  only counts as missing if that folder does not have it. When that cannot be told, or the folder has the file after all,
+  nothing is selected. The archive is written later and by path, and the packer refuses any file that is not the one
+  selected.
 - Reading a project ends with the time of the call, its cancellation or the client, which waits for it. At most four are
   read at a time, and one that hangs in the file system counts until it ends.
 - The archive is written straight into the request, without a temporary copy, and the digest that the server answers is

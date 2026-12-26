@@ -267,37 +267,59 @@ describe('the folder of a deploy', () => {
     }
   });
 
-  it('is the only one that is read, also when another one is in its place for a moment', async () => {
-    for (const manifest of ['name: shop\nsecret: 1\n', PROJECT['its-hosted.yaml']]) {
-      for (const moment of ['open', 'enter', 'list'] as const) {
-        const { project, other, away } = neighbours();
-        write(other, { 'its-hosted.yaml': manifest });
-        const { call } = await offline(join(project, '..'));
-        const original = BoundFolder.prototype[moment] as (name?: string) => Promise<never>;
-        const during = vi.spyOn(BoundFolder.prototype, moment).mockImplementation(async function (
-          this: BoundFolder,
-          name?: string,
-        ) {
-          // The folder above the project is still being opened.
-          if (this.path !== project) return original.call(this, name);
-          renameSync(project, away);
-          symlinkSync(other, project);
-          try {
-            return await original.call(this, name);
-          } finally {
-            rmSync(project);
-            renameSync(away, project);
+  // The second way is that of systems without /proc, such as macOS.
+  it.each([
+    ...(process.platform === 'linux' ? [{ how: 'a descriptor', throughProc: true }] : []),
+    { how: 'the working directory', throughProc: false },
+  ])(
+    'is the only one that is read through $how, also when another one is in its place for a moment',
+    async ({ throughProc }) => {
+      const openFolder = BoundFolder.open.bind(BoundFolder);
+      const opening = vi
+        .spyOn(BoundFolder, 'open')
+        .mockImplementation((path) => openFolder(path, { throughProc }));
+      onTestFinished(() => opening.mockRestore());
+      for (const manifest of ['name: shop\nsecret: 1\n', PROJECT['its-hosted.yaml']]) {
+        for (const moment of ['open', 'enter', 'list'] as const) {
+          const { project, other, away } = neighbours();
+          write(other, { 'its-hosted.yaml': manifest });
+          const { call } = await offline(join(project, '..'));
+          const original = BoundFolder.prototype[moment] as (name?: string) => Promise<never>;
+          const during = vi.spyOn(BoundFolder.prototype, moment).mockImplementation(async function (
+            this: BoundFolder,
+            name?: string,
+          ) {
+            // The folder above the project is still being opened.
+            if (this.path !== project) return original.call(this, name);
+            renameSync(project, away);
+            symlinkSync(other, project);
+            try {
+              return await original.call(this, name);
+            } finally {
+              rmSync(project);
+              renameSync(away, project);
+            }
+          });
+          onTestFinished(() => during.mockRestore());
+          const dryRun = () => call('deploy', { folder: project, dry_run: true });
+          const answer = await dryRun();
+          expect(during).toHaveBeenCalled();
+          during.mockRestore();
+          expect(`${answer.message}${answer.untrusted.join()}`).not.toContain('secret-word');
+          if (!throughProc) {
+            // The other folder is noticed, and nothing of it is used.
+            expect(answer.isError).toBe(true);
+            expect(answer.message).toContain('changed while it was packed');
           }
-        });
-        const answer = await call('deploy', { folder: project, dry_run: true });
-        expect(during).toHaveBeenCalled();
-        during.mockRestore();
-        expect(answer).toMatchObject({ isError: false });
-        expect(answer.untrusted.join()).toContain('"web/index.html"');
-        expect(answer.untrusted.join()).not.toContain('secret-word');
+          // Read all the time through a descriptor, and again once it is back in its place.
+          const read = throughProc ? answer : await dryRun();
+          expect(read).toMatchObject({ isError: false });
+          expect(read.untrusted.join()).toContain('"web/index.html"');
+        }
       }
-    }
-  });
+      expect(opening).toHaveBeenCalled();
+    },
+  );
 });
 
 describe('a project that cannot be deployed', () => {

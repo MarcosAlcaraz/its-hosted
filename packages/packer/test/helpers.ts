@@ -1,14 +1,20 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach } from 'vitest';
 
-/** A temporary folder removed after the current test. */
+/** A temporary folder without links in its path, removed after the current test. */
 export function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'its-hosted-packer-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'its-hosted-packer-')));
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+/** The ways a `BoundFolder` reaches what is in it. The second one is that of systems without /proc, such as macOS. */
+export const WAYS = [
+  ...(process.platform === 'linux' ? [{ how: 'a descriptor', throughProc: true }] : []),
+  { how: 'the working directory', throughProc: false },
+];
 
 /** Writes files given as `{ 'a/b.txt': 'content' }`. A name ending in `*` is made executable. */
 export function writeTree(root: string, files: Record<string, string>): void {
