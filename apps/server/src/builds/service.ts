@@ -14,7 +14,7 @@ import {
 import type { Clock } from '../clock.js';
 import { assertValidInstanceId, ownLabels } from '../engine/labels.js';
 import { NAME_PATTERN } from '../engine/spec.js';
-import type { BuildEnd, BuildRecord } from '../store/builds.js';
+import type { BuildEnd, BuildRecord, StoredLog } from '../store/builds.js';
 import type { Store } from '../store/store.js';
 import type { SystemInfo } from '../system.js';
 import { BuildError, type Builder, type BuildJob } from './builder.js';
@@ -25,6 +25,7 @@ const MIB = 1024 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const FINISHED = new Set<Build['status']>(['succeeded', 'failed', 'cancelled']);
 const INTERRUPTED_MESSAGE = 'The server stopped before the build finished.';
+const UNSTORED_LOG = '[its-hosted: the log of this build could not be stored]\n';
 
 export function newBuildId(): string {
   return `bld_${randomBytes(16).toString('hex')}`;
@@ -75,6 +76,21 @@ export class BuildsStoppingError extends Error {
 
 class BuildCancelledError extends Error {
   override readonly name = 'BuildCancelledError';
+}
+
+/**
+ * The result of a build could not be stored, even without its log. The queue stops: no build
+ * starts, none is queued, and waiting for one that has not ended fails, until the server restarts
+ * and fails the build with `interrupted`.
+ */
+export class BuildQueueFailedError extends Error {
+  override readonly name = 'BuildQueueFailedError';
+
+  constructor() {
+    super(
+      'The build queue stopped because a build result could not be stored. Restart the server.',
+    );
+  }
 }
 
 /** How a build ended, before the time is set. */
@@ -147,6 +163,8 @@ export class BuildService {
   readonly #onUnexpectedError: BuildErrorHandler;
   readonly #running = new Map<string, RunningBuild>();
   readonly #waiters = new Map<string, Set<() => void>>();
+  /** Set once a build result could not be stored: the queue then stays stopped. */
+  #failed: BuildQueueFailedError | undefined;
   readonly #stopping = new AbortController();
   #starting: Promise<void> | undefined;
   #started = false;
@@ -236,6 +254,7 @@ export class BuildService {
    */
   enqueue(request: BuildRequest): Build {
     if (this.#stopping.signal.aborted) throw new BuildsStoppingError('The server is stopping.');
+    if (this.#failed !== undefined) throw this.#failed;
     if (!NAME_PATTERN.test(request.release)) throw new TypeError('The release name is not valid.');
     const app = request.manifest.name;
     const service = Object.hasOwn(request.manifest.services, request.service)
@@ -317,7 +336,10 @@ export class BuildService {
     };
   }
 
-  /** Resolves with the build once it has ended. Rejects with the signal's reason on abort. */
+  /**
+   * Resolves with the build once it has ended. Rejects with the signal's reason on abort, and with
+   * `BuildQueueFailedError` if the queue stopped before the build ended.
+   */
   wait(id: string, signal: AbortSignal): Promise<Build> {
     return new Promise((resolvePromise, reject) => {
       const check = (): boolean => {
@@ -325,6 +347,7 @@ export class BuildService {
         if (build === undefined)
           reject(new BuildError('not_found', 'There is no build with this id.'));
         else if (FINISHED.has(build.status)) resolvePromise(build);
+        else if (this.#failed !== undefined) reject(this.#failed);
         else return false;
         return true;
       };
@@ -384,7 +407,7 @@ export class BuildService {
 
   /** Starts queued builds while there is room. */
   #pump(): void {
-    if (!this.#started || this.#stopping.signal.aborted) return;
+    if (!this.#started || this.#stopping.signal.aborted || this.#failed !== undefined) return;
     while (this.#running.size < this.#settings.concurrency) {
       const next = this.#store.transaction(() => {
         const queued = this.#store.builds.nextQueued();
@@ -400,34 +423,54 @@ export class BuildService {
     const controller = new AbortController();
     const log = new BoundedLog(this.#settings.maxLogBytes);
     const done = this.#execute(record, controller.signal, log)
-      .then((end) => this.#finish(record, end, log))
-      .catch((error: unknown) => this.#onUnexpectedError(error))
+      .catch((error: unknown): Outcome => {
+        this.#onUnexpectedError(error);
+        return { status: 'failed', errorCode: 'internal', errorMessage: 'The build failed.' };
+      })
+      .then((end) => this.#settle(record, end, log))
       .finally(() => {
         this.#running.delete(record.id);
-        this.#notify(record.id);
-        this.#schedulePump();
+        if (this.#failed === undefined) {
+          this.#notify(record.id);
+          this.#schedulePump();
+        } else {
+          // Every waiter, of this build or of one that will not start now, learns it at once.
+          for (const id of [...this.#waiters.keys()]) this.#notify(id);
+        }
       });
     this.#running.set(record.id, { controller, log, done });
   }
 
+  /**
+   * Runs one build under one deadline: the disk check, the preparation of the builder, the build
+   * and the prune after it share the time limit. `signal` aborts on a cancellation or a stop.
+   */
   async #execute(record: BuildRecord, signal: AbortSignal, log: BoundedLog): Promise<Outcome> {
     const onOutput = (chunk: Buffer): void => log.append(chunk);
+    const deadline = this.#builder.startDeadline(signal);
+    const limited = deadline.signal;
     let outcome: Outcome;
     let built = false;
     try {
       const job = await this.#job(record);
-      // The builder is checked before anything uses it, including a prune for disk space.
-      await this.#builder.prepare({ signal, onOutput });
-      await this.#checkDisk(signal);
+      // Disk first: preparing may create the builder and pull its image. The prune it may need
+      // never creates anything.
+      await this.#checkDisk(limited);
+      await this.#builder.prepare({ signal: limited, onOutput });
       built = true;
-      const { imageId } = await this.#builder.build(job, { signal, onOutput });
+      const { imageId } = await this.#builder.build(job, { signal: limited, onOutput });
       outcome = { status: 'succeeded', imageId };
     } catch (error) {
       outcome = this.#failure(error, signal);
       built &&= outcome.errorCode === 'build_failed' || outcome.errorCode === 'build_timeout';
     }
-    // Each build adds to the cache: bring it back under its limit.
-    if (built && !signal.aborted) await this.#prune(signal);
+    // Each build adds to the cache: bring it back under its limit, within what is left of the
+    // deadline. A prune the deadline stops does not change how the build ended.
+    try {
+      if (built && !limited.aborted) await this.#prune(limited);
+    } finally {
+      deadline.clear();
+    }
     // A cancellation or a stop that came while cleaning up decides how the build ended.
     return signal.aborted ? this.#aborted(signal) : outcome;
   }
@@ -447,9 +490,40 @@ export class BuildService {
       : { status: 'failed', errorCode: 'interrupted', errorMessage: INTERRUPTED_MESSAGE };
   }
 
-  #finish(record: BuildRecord, outcome: Outcome, log: BoundedLog): void {
-    log.end();
-    const stored = log.snapshot();
+  /**
+   * Stores how the build ended. When that fails, it is stored once more without the log and the
+   * failure summary, with a line that says the log is missing. When that fails too, the queue
+   * stops (`BuildQueueFailedError`), so its memory never disagrees with the store for long.
+   */
+  #settle(record: BuildRecord, outcome: Outcome, log: BoundedLog): void {
+    try {
+      log.end();
+      this.#finish(record, outcome, log.snapshot(), true);
+      return;
+    } catch (error) {
+      this.#onUnexpectedError(error);
+    }
+    try {
+      this.#finish(record, outcome, { text: UNSTORED_LOG, omittedBytes: 0 }, false);
+      return;
+    } catch (error) {
+      this.#onUnexpectedError(error);
+    }
+    try {
+      this.#finish(record, outcome, undefined, false);
+    } catch (error) {
+      this.#onUnexpectedError(error);
+      this.#failed = new BuildQueueFailedError();
+      this.#onUnexpectedError(this.#failed);
+    }
+  }
+
+  #finish(
+    record: BuildRecord,
+    outcome: Outcome,
+    stored: StoredLog | undefined,
+    summarize: boolean,
+  ): void {
     this.#store.transaction(() => {
       // A cancellation committed before the build ended wins, even if its abort has not run yet.
       const end: Outcome =
@@ -457,7 +531,9 @@ export class BuildService {
           ? { status: 'cancelled' }
           : outcome;
       const summarized =
-        end.errorCode === 'build_failed' || end.errorCode === 'build_timeout'
+        summarize &&
+        stored !== undefined &&
+        (end.errorCode === 'build_failed' || end.errorCode === 'build_timeout')
           ? { failure: summarizeFailure(record.service, stored.text) }
           : {};
       this.#store.builds.finish(

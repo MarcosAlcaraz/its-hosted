@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Docker from 'dockerode';
 import { afterAll, describe, expect, it } from 'vitest';
+import type { Builder } from '../../src/builds/builder.js';
 import { BuildxBuilder } from '../../src/builds/buildx.js';
 import { BuildService } from '../../src/builds/service.js';
 import { generateInstanceId, LABELS } from '../../src/engine/labels.js';
@@ -24,16 +25,73 @@ const taken = new BuildxBuilder({
   limits: LIMITS,
   runDir: join(tempDir(), 'runs'),
 });
+/** A builder of another installation, whose BuildKit container someone created first. */
+const squatted = new BuildxBuilder({
+  instanceId: generateInstanceId(),
+  limits: LIMITS,
+  runDir: join(tempDir(), 'runs'),
+});
+/** The time limit of a build that is meant to pass it. */
+const STEP_TIMEOUT_MS = 60_000;
+/** The argument of the `sleep` that the timed-out build runs, to find its process. */
+const STEP_MARK = 'sleep 4242';
+const signal = new AbortController().signal;
 
 afterAll(async () => {
   const images = await docker.listImages({
     filters: { label: [`${LABELS.instance}=${instanceId}`] },
   });
   for (const image of images) await docker.getImage(image.Id).remove({ force: true });
-  for (const name of [builder.name, taken.name]) {
+  await docker
+    .getContainer(squatted.containerName)
+    .remove({ force: true })
+    .catch(() => {});
+  for (const name of [builder.name, taken.name, squatted.name]) {
     spawnSync('docker', ['buildx', 'rm', '--force', name], { stdio: 'ignore' });
   }
 });
+
+/** A queue on `used` for one source whose services `web` and `api` have these Dockerfiles. */
+async function queueFor(used: Builder, release: string, web: string, api: string) {
+  const store = Store.open(':memory:');
+  const dir = tempDir();
+  const source = addSource(store, dir);
+  writeFileSync(join(source.path, 'web', 'Dockerfile'), web);
+  writeFileSync(join(source.path, 'api', 'Dockerfile'), api);
+  const service = new BuildService({
+    store,
+    clock: fakeClock(),
+    system: fakeSystem,
+    builder: used,
+    instanceId,
+    sourcePath: (id) => join(dir, id),
+    settings: { concurrency: 1, minFreeDiskBytes: 0 },
+  });
+  const manifest = await service.readManifest(source.id);
+  const enqueue = (name: string) =>
+    service.enqueue({ manifest, service: name, release, sourceId: source.id, createdBy: null });
+  const close = async (): Promise<void> => {
+    await service.stop();
+    store.close();
+  };
+  return { service, enqueue, close };
+}
+
+/** The processes of the builder's BuildKit container, build steps included, as `ps` lists them. */
+function buildkitProcesses(): string {
+  const listed = spawnSync('docker', ['container', 'exec', builder.containerName, 'ps'], {
+    encoding: 'utf8',
+  });
+  return listed.stdout ?? '';
+}
+
+async function until(check: () => boolean, ms: number, what: string): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`Gave up waiting: ${what}.`);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
 
 describe('docker buildx', () => {
   it(
@@ -64,7 +122,6 @@ describe('docker buildx', () => {
       const web = service.enqueue({ ...request, service: 'web' });
       const api = service.enqueue({ ...request, service: 'api' });
       service.start();
-      const signal = new AbortController().signal;
 
       const built = await service.wait(web.id, signal);
       expect(built.status).toBe('succeeded');
@@ -116,7 +173,7 @@ describe('docker buildx', () => {
       { stdio: 'ignore' },
     );
     expect(created.status).toBe(0);
-    const options = { signal: new AbortController().signal, onOutput: () => {} };
+    const options = { signal, onOutput: () => {} };
 
     await expect(taken.prepare(options)).rejects.toMatchObject({ code: 'builder_conflict' });
     await expect(taken.prune(options.signal)).rejects.toMatchObject({ code: 'builder_conflict' });
@@ -128,4 +185,122 @@ describe('docker buildx', () => {
       .find((entry) => entry.Name === taken.name);
     expect(kept?.Nodes[0]?.DriverOpts).toEqual({ memory: '512m' });
   });
+
+  it('never starts a stopped container that took the name of its BuildKit container', async () => {
+    const endpoint = spawnSync('docker', squatted.endpointArgs(), { encoding: 'utf8' });
+    expect(endpoint.status).toBe(0);
+    // The builder is stored exactly as this server creates it, but has no container yet.
+    const args = squatted.createArgs(endpoint.stdout.trim()).filter((arg) => arg !== '--bootstrap');
+    expect(spawnSync('docker', args, { stdio: 'ignore' }).status).toBe(0);
+    // Someone created a container with its name first, even with the same limits.
+    const created = spawnSync(
+      'docker',
+      [
+        'container',
+        'create',
+        '--name',
+        squatted.containerName,
+        '--memory',
+        '1024m',
+        '--memory-swap',
+        '1024m',
+        '--cpu-period',
+        '100000',
+        '--cpu-quota',
+        '100000',
+        'busybox:1.37',
+        'sleep',
+        '600',
+      ],
+      { stdio: 'ignore' },
+    );
+    expect(created.status).toBe(0);
+    const options = { signal, onOutput: () => {} };
+
+    await expect(squatted.prepare(options)).rejects.toMatchObject({ code: 'builder_conflict' });
+    await expect(squatted.prune(signal)).rejects.toMatchObject({ code: 'builder_conflict' });
+    const { State } = await docker.getContainer(squatted.containerName).inspect();
+    expect(State.Running).toBe(false);
+    expect(State.StartedAt).toBe('0001-01-01T00:00:00Z');
+  });
+
+  it(
+    'stops the work of a build that passed its time limit before the next queued build starts',
+    async () => {
+      // The same limits name the same builder: started here, so the deadline covers only the build.
+      await builder.prepare({ signal, onOutput: () => {} });
+      const timed = new BuildxBuilder({
+        instanceId,
+        limits: { ...LIMITS, timeoutMs: STEP_TIMEOUT_MS },
+        runDir: join(tempDir(), 'runs'),
+      });
+      let prepares = 0;
+      let atNextBuild: string | undefined;
+      const watching: Builder = {
+        startDeadline: (outer) => timed.startDeadline(outer),
+        prepare: async (options) => {
+          prepares += 1;
+          // The first thing the second build does with the builder.
+          if (prepares === 2) atNextBuild = buildkitProcesses();
+          await timed.prepare(options);
+        },
+        build: (job, options) => timed.build(job, options),
+        prune: (limit) => timed.prune(limit),
+        recover: (limit) => timed.recover(limit),
+      };
+      const queue = await queueFor(
+        watching,
+        'r2',
+        `FROM busybox:1.37\nRUN ${STEP_MARK}\n`,
+        'FROM busybox:1.37\nRUN echo next\n',
+      );
+      const slow = queue.enqueue('web');
+      const next = queue.enqueue('api');
+      await queue.service.start();
+
+      // The step runs in BuildKit before the limit passes, so its process can be seen there.
+      await until(
+        () => buildkitProcesses().includes(STEP_MARK),
+        STEP_TIMEOUT_MS,
+        'the step of the slow build',
+      );
+      const timedOut = await queue.service.wait(slow.id, signal);
+      expect(timedOut.error?.code).toBe('build_timeout');
+      expect((await queue.service.wait(next.id, signal)).status).toBe('succeeded');
+      expect(atNextBuild).toBeDefined();
+      expect(atNextBuild).not.toContain(STEP_MARK);
+      await queue.close();
+    },
+    BUILD_TIMEOUT_MS,
+  );
+
+  it(
+    'refuses Dockerfiles that ask for the network.host and security.insecure entitlements',
+    async () => {
+      const queue = await queueFor(
+        builder,
+        'r3',
+        'FROM busybox:1.37\nRUN --network=host echo host network\n',
+        '# syntax=docker/dockerfile:1-labs\nFROM busybox:1.37\nRUN --security=insecure echo insecure\n',
+      );
+      const host = queue.enqueue('web');
+      const insecure = queue.enqueue('api');
+      await queue.service.start();
+
+      const cases = [
+        [host.id, /network\.host[^\n]*not allowed/],
+        [insecure.id, /security\.insecure[^\n]*not allowed/],
+      ] as const;
+      for (const [id, refusal] of cases) {
+        const failed = await queue.service.wait(id, signal);
+        expect(failed.error?.code).toBe('build_failed');
+        expect(queue.service.log(id)?.text).toMatch(refusal);
+        await expect(docker.getImage(failed.image).inspect()).rejects.toMatchObject({
+          statusCode: 404,
+        });
+      }
+      await queue.close();
+    },
+    BUILD_TIMEOUT_MS,
+  );
 });

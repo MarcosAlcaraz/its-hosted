@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
-import { BuildError, type BuildJob, type BuildOptions, type Builder } from './builder.js';
+import {
+  BuildError,
+  type BuildJob,
+  type BuildOptions,
+  type Builder,
+  type Deadline,
+} from './builder.js';
 
 /** Timers, injected so tests never wait. Returns a function that cancels the timer. */
 export interface Timers {
@@ -34,6 +40,22 @@ const MAX_CAPTURE_BYTES = 4 * MIB;
 const ENDPOINT = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+$/;
 const LOCK_FILE = /^[0-9a-f]{32}\.lock$/;
 const SQLITE_BUSY = 5;
+const CONTAINER_ID = /^[0-9a-f]{64}$/;
+/** The image buildx runs BuildKit from when no `image` driver option is set, as this server does. */
+export const BUILDKIT_IMAGE = 'moby/buildkit:buildx-stable-1';
+/** Where buildx mounts the state volume of the BuildKit container. */
+const BUILDKIT_STATE_DIR = '/var/lib/buildkit';
+/**
+ * The only buildkitd flag buildx sets on a `docker-container` builder created without any. It lets
+ * the daemon grant `network.host`, which a build only gets if the client asks with `--allow`.
+ */
+const DEFAULT_BUILDKITD_FLAGS = ['--allow-insecure-entitlement=network.host'];
+/** Network modes Docker reports for a container created without one. */
+const DEFAULT_NETWORK_MODES = new Set(['', 'default', 'bridge']);
+const DEFAULT_IPC_MODES = new Set(['', 'private', 'shareable']);
+/** How often a started BuildKit container is asked whether it answers, and the step between waits. */
+export const READY_TRIES = 15;
+export const READY_POLL_MS = 120;
 
 /**
  * Variables the Docker CLI may need. Nothing else of the server's environment reaches it, so a
@@ -109,7 +131,10 @@ export interface BuilderLimits {
   cpus: number;
   /** Memory of the BuildKit container, without swap. */
   memoryMiB: number;
-  /** Longest time one command (a build, creating the builder, a prune) may take. */
+  /**
+   * Longest time one build may take, from the first check of the builder to the prune after it,
+   * all commands together.
+   */
   timeoutMs: number;
   /** Size the build cache is pruned to. */
   cacheMaxBytes: number;
@@ -132,7 +157,6 @@ export interface BuildxOptions {
 
 interface Run {
   exitCode: number | null;
-  timedOut: boolean;
   /** Standard output, when it was asked for. */
   stdout: string;
 }
@@ -153,17 +177,46 @@ interface ListedBuilder {
 interface ListedNode {
   Name?: unknown;
   Endpoint?: unknown;
+  Flags?: unknown;
   DriverOpts?: unknown;
   Files?: unknown;
 }
 
-/** The limits Docker applies to a container, from `docker container inspect`. */
-interface HostConfig {
-  Memory?: unknown;
-  MemorySwap?: unknown;
-  CpuPeriod?: unknown;
-  CpuQuota?: unknown;
+/** A container as `docker container inspect` describes it. Only the fields that are checked. */
+interface ContainerInfo {
+  Id?: unknown;
+  Name?: unknown;
+  State?: { Running?: unknown } | null;
+  Config?: { Image?: unknown; Entrypoint?: unknown; Cmd?: unknown } | null;
+  HostConfig?: {
+    Memory?: unknown;
+    MemorySwap?: unknown;
+    CpuPeriod?: unknown;
+    CpuQuota?: unknown;
+    Binds?: unknown;
+    CapAdd?: unknown;
+    Devices?: unknown;
+    VolumesFrom?: unknown;
+    NetworkMode?: unknown;
+    PidMode?: unknown;
+    IpcMode?: unknown;
+    UTSMode?: unknown;
+  } | null;
+  Mounts?: unknown;
 }
+
+interface ContainerMount {
+  Type?: unknown;
+  Name?: unknown;
+  Destination?: unknown;
+}
+
+const isEmpty = (value: unknown): boolean =>
+  value === undefined || value === null || (Array.isArray(value) && value.length === 0);
+
+/** No buildkitd flags, or only those buildx sets by default. */
+const hasDefaultFlags = (value: unknown): boolean =>
+  isEmpty(value) || isDeepStrictEqual(value, DEFAULT_BUILDKITD_FLAGS);
 
 function conflict(name: string): BuildError {
   return new BuildError(
@@ -179,9 +232,11 @@ function conflict(name: string): BuildError {
  *
  * The builder's name includes a digest of its limits: changing them creates a new builder rather
  * than removing one, and the old one is left for the admin to remove. Before every build and prune
- * the builder is checked: its stored driver, node, endpoint and options, and the limits Docker
- * applies to its BuildKit container, must be exactly those this server creates. Otherwise it is
- * refused with `builder_conflict` and left alone.
+ * the builder is checked: its stored driver, node, endpoint, flags and options must be exactly
+ * those this server creates, and so must the configuration Docker reports for its BuildKit
+ * container: image, command, limits, mounts and namespaces. An existing container is checked
+ * before it is started, and started by its immutable id. Otherwise it is refused with
+ * `builder_conflict` and left alone, stopped if it was.
  */
 export class BuildxBuilder implements Builder {
   readonly name: string;
@@ -262,9 +317,33 @@ export class BuildxBuilder implements Builder {
     return ['buildx', 'inspect', '--bootstrap', this.name];
   }
 
-  /** Arguments that print the limits Docker applies to the BuildKit container. */
-  containerArgs(): string[] {
-    return ['container', 'inspect', '--format', '{{json .HostConfig}}', this.containerName];
+  /** Arguments that print the full id of the BuildKit container, or nothing if there is none. */
+  containerListArgs(): string[] {
+    return [
+      'container',
+      'ls',
+      '--all',
+      '--no-trunc',
+      '--filter',
+      `name=^/?${this.containerName}$`,
+      '--format',
+      '{{.ID}}',
+    ];
+  }
+
+  /** Arguments that print the configuration Docker reports for the container `id`. */
+  containerArgs(id: string): string[] {
+    return ['container', 'inspect', '--format', '{{json .}}', id];
+  }
+
+  /** Arguments that start the container `id`, after it was checked. */
+  startArgs(id: string): string[] {
+    return ['container', 'start', id];
+  }
+
+  /** Arguments that succeed once BuildKit in the container `id` answers, as buildx waits for it. */
+  readyArgs(id: string): string[] {
+    return ['container', 'exec', id, 'buildctl', 'debug', 'workers'];
   }
 
   /** Arguments that build one image and load it into the engine. */
@@ -304,6 +383,26 @@ export class BuildxBuilder implements Builder {
     ];
   }
 
+  startDeadline(signal: AbortSignal): Deadline {
+    const controller = new AbortController();
+    const follow = (): void => controller.abort(signal.reason);
+    if (signal.aborted) follow();
+    else signal.addEventListener('abort', follow, { once: true });
+    const seconds = Math.round(this.#limits.timeoutMs / 1000);
+    const cancel = this.#timers.setTimeout(() => {
+      controller.abort(
+        new BuildError('build_timeout', `The build passed its time limit of ${seconds} seconds.`),
+      );
+    }, this.#limits.timeoutMs);
+    return {
+      signal: controller.signal,
+      clear: () => {
+        cancel();
+        signal.removeEventListener('abort', follow);
+      },
+    };
+  }
+
   async prepare(options: BuildOptions): Promise<void> {
     await this.#check(options, true);
   }
@@ -313,13 +412,6 @@ export class BuildxBuilder implements Builder {
     try {
       const iidFile = join(dir, 'iid');
       const run = await this.#run(this.buildArgs(job, iidFile), options);
-      if (run.timedOut) {
-        const seconds = Math.round(this.#limits.timeoutMs / 1000);
-        throw new BuildError(
-          'build_timeout',
-          `The build passed its time limit of ${seconds} seconds.`,
-        );
-      }
       if (run.exitCode !== 0) throw new BuildError('build_failed', 'The build failed.');
       const imageId = (await readFile(iidFile, 'utf8').catch(() => '')).trim();
       if (!IMAGE_ID.test(imageId)) {
@@ -331,7 +423,10 @@ export class BuildxBuilder implements Builder {
     }
   }
 
-  /** Prunes only a builder that passes the same check as before a build. Without one, it has nothing to do. */
+  /**
+   * Prunes only a builder that passes the same check as before a build. Without the builder or its
+   * container, it has nothing to do: neither is created, so no image is pulled.
+   */
   async prune(signal: AbortSignal): Promise<void> {
     if (!(await this.#check({ signal }, false))) return;
     const run = await this.#run(this.pruneArgs(), { signal, onOutput: () => {} });
@@ -353,10 +448,16 @@ export class BuildxBuilder implements Builder {
   }
 
   /**
-   * Checks the builder, creating it first when `create` is set. Returns false when it does not
-   * exist and was not created. Throws `builder_conflict` when it differs from what this server
-   * creates. A builder can still be replaced after this check by someone with Docker access: buildx
-   * has no immutable id to build on.
+   * Checks the builder, creating it first when `create` is set, and makes sure its BuildKit
+   * container runs. Returns false when the builder or its container does not exist and was not
+   * created. Throws `builder_conflict` when either differs from what this server creates; an
+   * existing container is checked before it is started, and is then started by its id.
+   *
+   * Two steps act on a name, because buildx offers no id for them: creating the container of a
+   * builder that has none (`buildx inspect --bootstrap`), and the build itself, which starts the
+   * builder's container if it was stopped. Someone with Docker access can put another builder or
+   * container in place between this check and those steps. The container is checked again after it
+   * was created, and the build fails then; it is not prevented.
    */
   async #check(options: RunOptions, create: boolean): Promise<boolean> {
     const quiet = { signal: options.signal };
@@ -368,7 +469,8 @@ export class BuildxBuilder implements Builder {
     if (listed === undefined) {
       if (!create) return false;
       // Its exit code is not trusted: with more than one build at a time, another build may have
-      // created it meanwhile. What counts is that the builder is now listed.
+      // created it meanwhile. What counts is that the builder is now listed. A timeout or an abort
+      // still ends the check, as the signal's reason.
       await this.#run(this.createArgs(endpoint), {
         signal: options.signal,
         onOutput: options.onOutput ?? (() => {}),
@@ -379,14 +481,67 @@ export class BuildxBuilder implements Builder {
       }
     }
     if (!this.#isOurs(listed, endpoint)) throw conflict(this.name);
-    const booted = await this.#run(this.bootstrapArgs(), quiet);
-    if (booted.exitCode !== 0) {
+    let id = await this.#containerId(quiet);
+    if (id === undefined) {
+      // Creating the container may pull the BuildKit image: only for a build, never for a prune.
+      if (!create) return false;
+      const booted = await this.#run(this.bootstrapArgs(), quiet);
+      if (booted.exitCode !== 0) {
+        throw new BuildError('build_failed', 'The builder could not be started.');
+      }
+      // Once the builder has started, a missing container means it runs somewhere else.
+      id = await this.#containerId(quiet);
+      if (id === undefined) throw conflict(this.name);
+    }
+    if (await this.#isRunning(id, quiet)) return true;
+    const started = await this.#run(this.startArgs(id), quiet);
+    if (started.exitCode !== 0) {
       throw new BuildError('build_failed', 'The builder could not be started.');
     }
-    // Once the builder has started, a missing container means it runs somewhere else.
-    const container = await this.#run(this.containerArgs(), quiet);
-    if (container.exitCode !== 0 || !this.#hasLimits(container.stdout)) throw conflict(this.name);
+    await this.#waitReady(id, options.signal);
+    if (!(await this.#isRunning(id, quiet))) {
+      throw new BuildError('build_failed', 'The builder could not be started.');
+    }
     return true;
+  }
+
+  /** The full id of the container named like the builder's BuildKit container, or undefined. */
+  async #containerId(options: RunOptions): Promise<string | undefined> {
+    const text = (await this.#read(this.containerListArgs(), options)).trim();
+    if (text === '') return undefined;
+    // Anything else than one id cannot be checked.
+    if (!CONTAINER_ID.test(text)) throw conflict(this.name);
+    return text;
+  }
+
+  /** Whether the container `id` runs. Throws `builder_conflict` unless it is the builder's own. */
+  async #isRunning(id: string, options: RunOptions): Promise<boolean> {
+    const run = await this.#run(this.containerArgs(id), options);
+    if (run.exitCode !== 0) {
+      throw new BuildError('build_failed', 'The builder could not be checked.');
+    }
+    let info: ContainerInfo;
+    try {
+      info = JSON.parse(run.stdout) as ContainerInfo;
+    } catch {
+      throw conflict(this.name);
+    }
+    if (typeof info !== 'object' || info === null || !this.#isOurContainer(info, id)) {
+      throw conflict(this.name);
+    }
+    return info.State?.Running === true;
+  }
+
+  /** Waits until BuildKit in the started container `id` answers, as buildx does after a start. */
+  async #waitReady(id: string, signal: AbortSignal): Promise<void> {
+    for (let attempt = 1; ; attempt += 1) {
+      const run = await this.#run(this.readyArgs(id), { signal });
+      if (run.exitCode === 0) return;
+      if (attempt >= READY_TRIES) {
+        throw new BuildError('build_failed', 'The builder could not be started.');
+      }
+      await this.#sleep(attempt * READY_POLL_MS, signal);
+    }
   }
 
   /** The stored builder with this name, or undefined. Other builders are never reported. */
@@ -424,25 +579,51 @@ export class BuildxBuilder implements Builder {
     return (
       node.Name === `${this.name}0` &&
       node.Endpoint === endpoint &&
+      hasDefaultFlags(node.Flags) &&
       isDeepStrictEqual(node.DriverOpts, this.driverOpts()) &&
       noFiles
     );
   }
 
-  #hasLimits(text: string): boolean {
-    let host: HostConfig;
-    try {
-      host = JSON.parse(text) as HostConfig;
-    } catch {
-      return false;
-    }
+  /**
+   * True when the container is the one buildx creates for this builder: its name and id, the
+   * default BuildKit image and command, the limits, only the state volume as a mount, and no host
+   * namespace, device, bind mount or added capability. Labels are not checked: buildx sets none,
+   * and anyone with Docker access could copy them.
+   */
+  #isOurContainer(info: ContainerInfo, id: string): boolean {
+    const config = info.Config;
+    const host = info.HostConfig;
+    if (typeof config !== 'object' || config === null) return false;
     if (typeof host !== 'object' || host === null) return false;
     const memory = this.#limits.memoryMiB * MIB;
+    const mounts = info.Mounts;
+    const mount = (
+      Array.isArray(mounts) && mounts.length === 1 ? mounts[0] : null
+    ) as ContainerMount | null;
     return (
+      info.Id === id &&
+      info.Name === `/${this.containerName}` &&
+      config.Image === BUILDKIT_IMAGE &&
+      (isEmpty(config.Entrypoint) || isDeepStrictEqual(config.Entrypoint, ['buildkitd'])) &&
+      hasDefaultFlags(config.Cmd) &&
       host.Memory === memory &&
       host.MemorySwap === memory &&
       host.CpuPeriod === CPU_PERIOD &&
-      host.CpuQuota === Math.round(this.#limits.cpus * CPU_PERIOD)
+      host.CpuQuota === Math.round(this.#limits.cpus * CPU_PERIOD) &&
+      isEmpty(host.Binds) &&
+      isEmpty(host.CapAdd) &&
+      isEmpty(host.Devices) &&
+      isEmpty(host.VolumesFrom) &&
+      DEFAULT_NETWORK_MODES.has(host.NetworkMode as string) &&
+      (host.PidMode ?? '') === '' &&
+      DEFAULT_IPC_MODES.has((host.IpcMode ?? '') as string) &&
+      (host.UTSMode ?? '') === '' &&
+      typeof mount === 'object' &&
+      mount !== null &&
+      mount.Type === 'volume' &&
+      mount.Name === `${this.containerName}_state` &&
+      mount.Destination === BUILDKIT_STATE_DIR
     );
   }
 
@@ -471,9 +652,10 @@ export class BuildxBuilder implements Builder {
 
   /**
    * Runs the CLI through `RUNNER`, in its own process group, so the `docker-buildx` plugin it
-   * starts is stopped with it, and so it is stopped if this server dies. On abort or timeout the
-   * group gets `SIGTERM`, then `SIGKILL` after a grace time. Resolves only once the process has
-   * ended; throws the abort reason if the signal aborted.
+   * starts is stopped with it, and so it is stopped if this server dies. On abort, including the
+   * build's deadline, the group gets `SIGTERM`, then `SIGKILL` after a grace time. Resolves only
+   * once the process has ended; throws the abort reason if the signal aborted. The time limit is the
+   * deadline's, shared by every command of a build: no command gets one of its own.
    */
   async #run(args: string[], options: RunOptions): Promise<Run> {
     options.signal.throwIfAborted();
@@ -485,16 +667,11 @@ export class BuildxBuilder implements Builder {
       ['-e', RUNNER, lockFile, String(process.pid), String(KILL_GRACE_MS), this.#binary, ...args],
       { shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], env: this.#env },
     );
-    let timedOut = false;
     let cancelKill: (() => void) | undefined;
     const stop = (): void => {
       signalGroup(child, 'SIGTERM');
       cancelKill ??= this.#timers.setTimeout(() => signalGroup(child, 'SIGKILL'), KILL_GRACE_MS);
     };
-    const cancelTimeout = this.#timers.setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, this.#limits.timeoutMs);
     options.signal.addEventListener('abort', stop, { once: true });
     // Nothing is written: the runner only waits for this pipe to close.
     child.stdin?.on('error', () => {});
@@ -526,13 +703,12 @@ export class BuildxBuilder implements Builder {
         throw new BuildError('build_failed', 'The Docker CLI could not be started.');
       }
       if (report.includes('runner_failed')) throw new Error('The Docker CLI runner failed.');
-      return { exitCode, timedOut, stdout: Buffer.concat(captured).toString() };
+      return { exitCode, stdout: Buffer.concat(captured).toString() };
     } catch (error) {
       if (options.signal.aborted) throw options.signal.reason;
       throw error;
     } finally {
       options.signal.removeEventListener('abort', stop);
-      cancelTimeout();
       cancelKill?.();
       child.stdin?.destroy();
       await removeLock(lockFile);

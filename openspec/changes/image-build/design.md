@@ -31,6 +31,16 @@ Developers should not need Docker or a registry, and a build must not starve a m
   queued ones run, so a leftover never runs beside a new build. When the server stops, running builds are aborted and
   waited for before the store closes; queued ones stay queued. Builds are started by the deploy pipeline, which cancels
   the builds of a release it abandons, so this change adds no route that queues or cancels a build.
+- Each build has one deadline (`ITS_HOSTED_BUILD_TIMEOUT_SECONDS`), started when it leaves the queue. The disk check
+  and its prune, the check and creation of the builder, the build and the prune after it share it, so together they never
+  take longer than the limit; no command gets a time limit of its own. When it passes, the running command is stopped
+  and the build fails with `build_timeout`, whichever step it was in. A prune after the build that the deadline stops
+  does not change how the build ended.
+- When the result of a build cannot be stored (the transaction that stores it rolls back), it is stored once more with
+  a line saying the log is missing, and once more without any log or failure summary. If that fails too, the queue
+  stops: no build starts or is queued, and every caller waiting for a build that has not ended gets
+  `BuildQueueFailedError` instead of waiting forever. The next start fails that build with `interrupted`, as after a
+  crash, and runs the queue again.
 - How a build ended is decided after its cache prune: a cancellation or a stop that arrives while pruning makes it
   `cancelled` or `interrupted`, and a cancellation committed before the result is stored wins even if its abort has not
   run yet.
@@ -44,7 +54,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
   engine never share one either. App and service names must end with a letter or digit to form a valid tag.
 - `docker buildx` runs with an argument array, with only `PATH`, `HOME`, `TMPDIR` and the `DOCKER_*`/`BUILDX_CONFIG`
   variables of the server's environment. A timeout or abort sends `SIGTERM` to its process group and `SIGKILL` after 10
-  seconds. `--allow` is never passed. The id written with `--iidfile` is stored as `imageId`; with Docker's containerd
+  seconds. `--allow` is never passed, so BuildKit refuses `RUN --network=host` and `RUN --security=insecure` even though
+  buildx lets its daemon grant `network.host` (a `test:docker` test proves both refusals). The id written with `--iidfile` is stored as `imageId`; with Docker's containerd
   image store it may be the config digest rather than the id Docker shows, so the deploy pipeline checks how it resolves
   before relying on it.
 - Each CLI call runs under a small Node runner (`node -e`) that leads the call's process group and holds an exclusive
@@ -57,21 +68,32 @@ Developers should not need Docker or a registry, and a build must not starve a m
 - The builder is named `its-hosted-<instance>-<digest of its limits>`. Before every build and every prune the server
   checks it: `docker context inspect` gives the endpoint of the current context, `docker buildx ls --format json`
   (buildx 0.13 or later) must list the name with the `docker-container` driver, a single node on that endpoint, exactly
-  the server's driver options and no buildkitd configuration file, and after `buildx inspect --bootstrap` the BuildKit
-  container must run with the expected memory, swap and CPU limits as Docker reports them. A builder with the name that
-  differs, including one someone created first, fails the build with `builder_conflict` and is never changed or
-  removed; the prune is skipped the same way. When the name is not listed the builder is created with those options on
-  that endpoint. Only builders with this name are read from the list; others are never reported. The check is done just
-  before each use, but buildx has no immutable builder id to act on: someone with Docker access can still replace the
-  builder between the check and the build. Docker access already allows replacing images and containers, so this is
-  accepted and not prevented. The server never removes a builder: changing the CPU or memory limits creates a new one,
+  the server's driver options, no buildkitd flags other than the one buildx adds by default
+  (`--allow-insecure-entitlement=network.host`) and no buildkitd configuration file. Then the BuildKit container is
+  looked up by name (`docker container ls`, which gives its full id) and inspected by that id before anything starts
+  it: its name, the default BuildKit image (`moby/buildkit:buildx-stable-1`) and command, the memory, swap and CPU
+  limits, the state volume as its only mount, no bind mount, device, added capability or shared host namespace. buildx
+  sets no labels on it, and labels could be copied anyway, so they are not checked. A stopped container that passes is
+  started by its id and the server waits until BuildKit answers (`buildctl debug workers`, as buildx does). A builder
+  or container that differs, including one someone created first, fails the build with `builder_conflict` and is never
+  changed, started or removed; the prune is skipped the same way. When the name is not listed the builder is created
+  with those options on that endpoint; when it has no container, `buildx inspect --bootstrap` creates one from the
+  stored configuration, which is then checked. A prune never creates the builder or its container, so it never pulls
+  the BuildKit image. Only builders with this name are read from the list; others are never reported. Two steps still
+  act on a name, because buildx has no immutable builder id: creating a missing container, and the build, which starts
+  the builder's container itself if it is stopped. Someone with Docker access can put another builder or container in
+  place between the check and those steps; a container created that way is caught by the check that follows, after it
+  was started. Docker access already allows replacing images and containers, so this is accepted and not prevented. The server never removes a builder: changing the CPU or memory limits creates a new one,
   and the old one is left for the admin to remove with `docker buildx rm`.
 - After each build that ran, the cache is pruned with `docker buildx prune --builder <name> --force --max-used-space
   <bytes>`. Free disk is read on the file system of the data directory. When Docker keeps its data on another disk, the
-  check does not cover that disk; the installer change decides how to measure it. When it is under the minimum, the cache is pruned first and the build fails with `low_disk` only if
-  that did not free enough.
+  check does not cover that disk; the installer change decides how to measure it. This check comes before the builder is checked or created, because creating it may pull the BuildKit
+  image. When it is under the minimum, the cache is pruned first (without creating anything) and the build fails with
+  `low_disk` only if that did not free enough.
 - Logs keep the first quarter of 1 MiB and the most recent rest, cut on whole lines, with a marker line that counts the
-  bytes left out. When no whole line fits in the end part, as with one very long last line, the end of that line is
+  bytes left out. The limit holds for the stored text as UTF-8, marker included: room for the marker is reserved, a
+  multibyte character is only kept whole, and when malformed UTF-8 grows into replacement characters the text is cut
+  further (those bytes are counted as left out too). When no whole line fits in the end part, as with one very long last line, the end of that line is
   kept after the marker. Terminal escapes, control characters and direction overrides are removed. Client token values
   (`ih_…`) are replaced with `[redacted]` as the output arrives, also when one is split between chunks (the few bytes
   that could start a token are held back until the next chunk), and again after removing control characters. The live

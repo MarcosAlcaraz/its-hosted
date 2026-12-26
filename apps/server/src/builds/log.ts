@@ -27,12 +27,66 @@ export function sanitize(text: string): string {
   );
 }
 
+/** Smallest stored log: room for the marker line and some output on each side of it. */
+export const MIN_LOG_BYTES = 256;
+
+function markerLine(omittedBytes: number): string {
+  return `[its-hosted: ${omittedBytes} bytes of output left out]\n`;
+}
+
+const isContinuation = (byte: number | undefined): boolean =>
+  byte !== undefined && (byte & 0xc0) === 0x80;
+
+/** The last index at or before `index` where a UTF-8 character starts, or the end. */
+function charBoundaryBefore(bytes: Buffer, index: number): number {
+  let cut = Math.min(index, bytes.length);
+  while (cut > 0 && isContinuation(bytes[cut])) cut -= 1;
+  return cut;
+}
+
+/** The length of `bytes` without a last UTF-8 character that the end cut short. */
+function completeLength(bytes: Buffer): number {
+  let lead = bytes.length - 1;
+  while (lead > 0 && bytes.length - lead < 4 && isContinuation(bytes[lead])) lead -= 1;
+  const byte = bytes[lead];
+  if (byte === undefined) return bytes.length;
+  const size = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+  return lead + size > bytes.length ? lead : bytes.length;
+}
+
+/** The first index at or after `index` where a UTF-8 character starts. */
+function charBoundaryAfter(bytes: Buffer, index: number): number {
+  let cut = Math.max(index, 0);
+  while (cut < bytes.length && isContinuation(bytes[cut])) cut += 1;
+  return cut;
+}
+
+/** At most `budget` bytes of the start of `text`, cut after its last whole line if it has one. */
+function keepStart(text: Buffer, budget: number): Buffer {
+  const start = text.subarray(0, charBoundaryBefore(text, budget));
+  const lastNewline = start.lastIndexOf(0x0a);
+  return lastNewline >= 0 ? start.subarray(0, lastNewline + 1) : start;
+}
+
+/**
+ * At most `budget` bytes of the end of `text`, from its first whole line. When no whole line with
+ * text fits, as with one very long last line, the end of that line is kept instead.
+ */
+function keepEnd(text: Buffer, budget: number): Buffer {
+  const end = text.subarray(charBoundaryAfter(text, text.length - budget));
+  const firstNewline = end.indexOf(0x0a);
+  if (firstNewline < 0) return end;
+  const lines = end.subarray(firstNewline + 1);
+  return lines.toString().trim() === '' ? end : lines;
+}
+
 /**
  * Collects a build's output in bounded memory: the first quarter of the limit and the most recent
  * rest. What falls between them is only counted. Client token values are replaced as the output
  * comes, before anything is kept, also when a token is split between chunks.
  */
 export class BoundedLog {
+  readonly #maxBytes: number;
   readonly #headLimit: number;
   readonly #tailLimit: number;
   readonly #redactor = new TokenRedactor();
@@ -43,6 +97,10 @@ export class BoundedLog {
   #totalBytes = 0;
 
   constructor(maxBytes = MAX_LOG_BYTES) {
+    if (!Number.isInteger(maxBytes) || maxBytes < MIN_LOG_BYTES) {
+      throw new TypeError(`The log limit must be an integer of at least ${MIN_LOG_BYTES} bytes.`);
+    }
+    this.#maxBytes = maxBytes;
     this.#headLimit = Math.floor(maxBytes * HEAD_SHARE);
     this.#tailLimit = maxBytes - this.#headLimit;
   }
@@ -83,30 +141,41 @@ export class BoundedLog {
   }
 
   /**
-   * The log as stored: start, a marker line if something was left out, and end. Until `end`, the
-   * last few bytes are left out if they could be the start of a token.
+   * The log as stored: start, a marker line if something was left out, and end. Its sanitized
+   * UTF-8 text never has more bytes than the limit, marker included. Until `end`, the last few
+   * bytes are left out if they could be the start of a token.
+   *
+   * `omittedBytes` counts the output bytes that were not kept, and the bytes of sanitized text
+   * dropped to fit the limit, such as the replacement characters of malformed UTF-8.
    */
   snapshot(): StoredLog {
-    let head = Buffer.concat(this.#head);
-    let tail = Buffer.concat(this.#tail);
-    if (this.#totalBytes === head.length + tail.length) {
-      return { text: sanitize(Buffer.concat([head, tail]).toString()), omittedBytes: 0 };
+    const head = Buffer.concat(this.#head);
+    const tail = Buffer.concat(this.#tail);
+    const whole = this.#totalBytes === head.length + tail.length;
+    if (whole) {
+      const text = sanitize(Buffer.concat([head, tail]).toString());
+      if (Buffer.byteLength(text) <= this.#maxBytes) return { text, omittedBytes: 0 };
     }
-    // Whole lines only on both sides, so the marker stands on its own line.
-    const lastNewline = head.lastIndexOf(0x0a);
-    if (lastNewline >= 0) head = head.subarray(0, lastNewline + 1);
-    // When no whole line with text fits, as with one very long last line, the end of that line is
-    // kept instead: the tail is already bounded.
-    const firstNewline = tail.indexOf(0x0a);
-    if (firstNewline >= 0) {
-      const lines = tail.subarray(firstNewline + 1);
-      if (lines.toString().trim() !== '') tail = lines;
-    }
-    const omittedBytes = this.#totalBytes - head.length - tail.length;
-    const start = sanitize(head.toString());
-    const marker = `[its-hosted: ${omittedBytes} bytes of output left out]`;
+    // A character cut by the limits of the start or the end is left out whole.
+    const rawStart = head.subarray(0, completeLength(head));
+    const rawEnd = tail.subarray(charBoundaryAfter(tail, 0));
+    const start = Buffer.from(sanitize(rawStart.toString()));
+    const end = Buffer.from(sanitize(rawEnd.toString()));
+    const rawOmitted = this.#totalBytes - rawStart.length - rawEnd.length;
+    // Room for the marker, with as many digits as the largest count it can show, and a line break
+    // before it.
+    const reserve = 1 + Buffer.byteLength(markerLine(rawOmitted + start.length + end.length));
+    const budget = this.#maxBytes - reserve;
+    let headBudget = Math.min(start.length, Math.floor(budget * HEAD_SHARE));
+    const tailBudget = Math.min(end.length, budget - headBudget);
+    headBudget = Math.min(start.length, budget - tailBudget);
+    const keptStart = keepStart(start, headBudget);
+    const keptEnd = keepEnd(end, tailBudget);
+    const omittedBytes = rawOmitted + start.length - keptStart.length + end.length - keptEnd.length;
+    const first = keptStart.toString();
+    const separator = first === '' || first.endsWith('\n') ? '' : '\n';
     return {
-      text: `${start}${start.endsWith('\n') ? '' : '\n'}${marker}\n${sanitize(tail.toString())}`,
+      text: `${first}${separator}${markerLine(omittedBytes)}${keptEnd.toString()}`,
       omittedBytes,
     };
   }

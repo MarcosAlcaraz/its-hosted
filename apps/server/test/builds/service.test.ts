@@ -1,8 +1,14 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { BuildError } from '../../src/builds/builder.js';
-import { BuildService, BuildsStoppingError, type BuildSettings } from '../../src/builds/service.js';
+import {
+  BuildQueueFailedError,
+  BuildService,
+  BuildsStoppingError,
+  type BuildSettings,
+} from '../../src/builds/service.js';
 import { LABELS } from '../../src/engine/labels.js';
 import { SOURCE_TTL_MS, SourceService } from '../../src/sources/service.js';
 import { Store } from '../../src/store/store.js';
@@ -57,6 +63,17 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
 
 function signal(): AbortSignal {
   return new AbortController().signal;
+}
+
+/**
+ * A store in a file, with a second connection that can make its writes fail the way a full disk or
+ * a broken file would: the transaction that stores a build result then rolls back.
+ */
+function fileStore(): Shared & { db: DatabaseSync } {
+  const dir = tempDir();
+  const file = join(dir, 'its-hosted.db');
+  const store = Store.open(file);
+  return { store, dir, source: addSource(store, dir), db: new DatabaseSync(file) };
 }
 
 describe('BuildService queue', () => {
@@ -348,12 +365,110 @@ describe('BuildService queue', () => {
       message: 'Free disk space is under the minimum of 5120 MiB for builds.',
     });
     expect(builder.prunes).toBe(1);
+    // Preparing could create the builder and pull its image: it never starts on a full disk.
+    expect(builder.prepares).toBe(0);
     expect(builder.started).toHaveLength(0);
 
     builder.onPrune = () => setFreeDisk(6 * GIB);
     setFreeDisk(4 * GIB);
     enqueue('web', 'r2');
     await builder.next();
+    expect(builder.calls.map((call) => call.name)).toEqual(['prune', 'prune', 'prepare', 'build']);
+  });
+
+  it('shares one deadline between the disk check, the preparation, the build and the prune', async () => {
+    const { service, builder, enqueue, setFreeDisk } = setup();
+    setFreeDisk(4 * GIB);
+    builder.onPrune = () => setFreeDisk(6 * GIB);
+    service.start();
+    const build = enqueue('web');
+    (await builder.next()).succeed();
+    await service.wait(build.id, signal());
+
+    expect(builder.deadlines).toHaveLength(1);
+    const [deadline] = builder.deadlines;
+    expect(builder.calls.map((call) => call.name)).toEqual(['prune', 'prepare', 'build', 'prune']);
+    for (const call of builder.calls) expect(call.signal).toBe(deadline?.controller.signal);
+    expect(deadline?.cleared).toBe(true);
+  });
+
+  it('fails with build_timeout when the time limit passes while preparing, and runs the next build', async () => {
+    const { service, builder, enqueue, errors } = setup();
+    let preparing!: () => void;
+    const prepared = new Promise<void>((resolve) => (preparing = resolve));
+    builder.onPrepare = (limit) =>
+      new Promise((_, reject) => {
+        limit.addEventListener('abort', () => reject(limit.reason), { once: true });
+        preparing();
+      });
+    service.start();
+    const late = enqueue('web');
+    const next = enqueue('api');
+    await prepared;
+
+    builder.onPrepare = () => {};
+    builder.expire();
+    expect(await service.wait(late.id, signal())).toMatchObject({
+      status: 'failed',
+      error: { code: 'build_timeout' },
+    });
+    // Nothing was built, so there is no cache to prune.
+    expect(builder.started).toHaveLength(0);
+    expect(builder.prunes).toBe(0);
+    expect(builder.deadlines[0]?.cleared).toBe(true);
+    expect((await builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
+    expect(service.get(next.id)?.status).toBe('running');
+    expect(errors).toEqual([]);
+  });
+
+  it('stores the result without its log when the log cannot be stored, and goes on', async () => {
+    const shared = fileStore();
+    shared.db.exec(`CREATE TRIGGER no_large_logs BEFORE INSERT ON build_logs
+                    WHEN length(NEW.text) > 100 BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    const { service, builder, enqueue, errors } = setup({}, shared);
+    service.start();
+    const build = enqueue('web');
+    const next = enqueue('api');
+    const pending = await builder.next();
+    pending.options.onOutput(Buffer.from(`#5 [web 2/2] RUN ./build\n${'x'.repeat(200)}\n`));
+    pending.fail(new BuildError('build_failed', 'The build failed.'));
+
+    const failed = await service.wait(build.id, signal());
+    expect(failed).toMatchObject({ status: 'failed', error: { code: 'build_failed' } });
+    expect(failed.failure).toBeUndefined();
+    expect(service.log(build.id)?.text).toBe(
+      '[its-hosted: the log of this build could not be stored]\n',
+    );
+    expect(errors).toHaveLength(1);
+    await builder.next();
+    expect(service.get(next.id)?.status).toBe('running');
+  });
+
+  it('stops the queue and settles every waiter when no result can be stored', async () => {
+    const shared = fileStore();
+    shared.db.exec(`CREATE TRIGGER no_results BEFORE UPDATE OF status ON builds
+                    WHEN NEW.status <> 'running' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    const { service, builder, enqueue, errors } = setup({}, shared);
+    service.start();
+    const build = enqueue('web');
+    const queued = enqueue('api');
+    const pending = await builder.next();
+    const waiting = [service.wait(build.id, signal()), service.wait(queued.id, signal())];
+    pending.succeed();
+
+    for (const wait of waiting) await expect(wait).rejects.toBeInstanceOf(BuildQueueFailedError);
+    await expect(service.wait(queued.id, signal())).rejects.toBeInstanceOf(BuildQueueFailedError);
+    expect(() => enqueue('web', 'r2')).toThrow(BuildQueueFailedError);
+    expect(builder.started).toHaveLength(1);
+    expect(errors.at(-1)).toBeInstanceOf(BuildQueueFailedError);
+    await service.stop();
+
+    // The next server fails the build it could not store and runs the queue again.
+    shared.db.exec('DROP TRIGGER no_results');
+    const after = setup({}, shared);
+    await after.service.start();
+    expect(after.service.get(build.id)?.error?.code).toBe('interrupted');
+    expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
   });
 
   it('removes the builds and logs of a release, once they have ended', async () => {

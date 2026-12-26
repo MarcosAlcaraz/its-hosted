@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { BoundedLog, failingStep, sanitize } from '../../src/builds/log.js';
+import { BoundedLog, failingStep, MIN_LOG_BYTES, sanitize } from '../../src/builds/log.js';
+
+/** The stored log of `chunks`, after asserting that it fits in `max` bytes as UTF-8. */
+function stored(max: number, chunks: Buffer[]) {
+  const log = new BoundedLog(max);
+  for (const chunk of chunks) log.append(chunk);
+  log.end();
+  const result = log.snapshot();
+  expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(max);
+  return result;
+}
 
 describe('BoundedLog', () => {
   it('keeps the start and the end of a very long log, with a marker between them', () => {
@@ -18,7 +28,7 @@ describe('BoundedLog', () => {
     // Everything appended is either kept or counted.
     const kept = Buffer.byteLength(text) - Buffer.byteLength(`${lines[marker]}\n`);
     expect(kept + omittedBytes).toBe(500 * 9);
-    expect(Buffer.byteLength(text)).toBeLessThan(1100);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1000);
   });
 
   it('keeps the end of a last line too long for the tail, after the marker', () => {
@@ -32,7 +42,44 @@ describe('BoundedLog', () => {
     expect(lines[1]).toBe(`[its-hosted: ${omittedBytes} bytes of output left out]`);
     expect(lines[2]).toMatch(/^x+ the end$/);
     expect(lines[3]).toBe('');
-    expect(Buffer.byteLength(text)).toBeLessThan(1100);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1000);
+  });
+
+  it.each([300, 1000, 4096])(
+    'never stores more than its limit of %i bytes, marker included',
+    (max) => {
+      const line = Buffer.from(`${'y'.repeat(10 * max)}\n`);
+      const { text, omittedBytes } = stored(max, [line]);
+      expect(text).toMatch(/^y+\n\[its-hosted: \d+ bytes of output left out\]\ny+\n$/);
+      expect(Buffer.byteLength(text) + omittedBytes).toBeGreaterThanOrEqual(line.length);
+    },
+  );
+
+  it('cuts multibyte characters only whole, also when a chunk splits one', () => {
+    const euro = Buffer.from('€'.repeat(2000));
+    // Chunks of 7 bytes split most of the three-byte characters.
+    const chunks = Array.from({ length: Math.ceil(euro.length / 7) }, (_, index) =>
+      euro.subarray(index * 7, index * 7 + 7),
+    );
+    const { text } = stored(1000, [...chunks, Buffer.from('\n')]);
+    expect(text).not.toContain('\ufffd');
+    const [start, marker, end] = text.split('\n');
+    expect(start).toMatch(/^€+$/);
+    expect(marker).toMatch(/^\[its-hosted: \d+ bytes of output left out\]$/);
+    expect(end).toMatch(/^€+$/);
+  });
+
+  it('keeps malformed UTF-8 within the limit, even when its replacement characters are longer', () => {
+    // Each byte becomes U+FFFD, three bytes in UTF-8: 900 bytes of output would be 2700.
+    const short = stored(1000, [Buffer.alloc(900, 0xff)]);
+    expect(short.text).toContain('[its-hosted:');
+    expect(short.omittedBytes).toBeGreaterThan(0);
+    stored(1000, [Buffer.alloc(50_000, 0xfe), Buffer.from('\n'), Buffer.alloc(9_000, 0xc3)]);
+    stored(MIN_LOG_BYTES, [Buffer.alloc(MIN_LOG_BYTES, 0xff)]);
+  });
+
+  it('refuses a limit too small for the marker', () => {
+    expect(() => new BoundedLog(MIN_LOG_BYTES - 1)).toThrow(TypeError);
   });
 
   it('replaces client tokens, also when one is split between chunks', () => {

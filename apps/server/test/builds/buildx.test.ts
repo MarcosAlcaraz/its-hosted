@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BuildJob } from '../../src/builds/builder.js';
 import {
+  BUILDKIT_IMAGE,
   BuildxBuilder,
   KILL_GRACE_MS,
   RUNNER,
@@ -26,16 +27,56 @@ const LIMITS = { cpus: 2, memoryMiB: 2048, timeoutMs: TIMEOUT_MS, cacheMaxBytes:
 
 const ENDPOINT = 'unix:///var/run/docker.sock';
 const MIB = 1024 * 1024;
+const NAME = new BuildxBuilder({ instanceId: INSTANCE_ID, limits: LIMITS, runDir: '/runs' }).name;
+const CONTAINER_ID = 'c'.repeat(64);
+
+/** The BuildKit container buildx creates for the builder, as `docker container inspect` shows it. */
+function containerOf(running: boolean, change: Record<string, unknown> = {}) {
+  const { HostConfig: host = {}, Config: config = {}, ...rest } = change;
+  return {
+    Id: CONTAINER_ID,
+    Name: `/buildx_buildkit_${NAME}0`,
+    State: { Running: running },
+    Config: {
+      Image: BUILDKIT_IMAGE,
+      Entrypoint: ['buildkitd'],
+      Cmd: ['--allow-insecure-entitlement=network.host'],
+      ...(config as object),
+    },
+    HostConfig: {
+      Memory: 2048 * MIB,
+      MemorySwap: 2048 * MIB,
+      CpuPeriod: 100_000,
+      CpuQuota: 200_000,
+      Privileged: true,
+      Binds: null,
+      CapAdd: null,
+      Devices: [],
+      VolumesFrom: null,
+      NetworkMode: 'bridge',
+      PidMode: '',
+      IpcMode: 'private',
+      UTSMode: '',
+      ...(host as object),
+    },
+    Mounts: [
+      { Type: 'volume', Name: `buildx_buildkit_${NAME}0_state`, Destination: '/var/lib/buildkit' },
+    ],
+    ...rest,
+  };
+}
 
 interface Behaviour {
   /** What `buildx build` does. */
   build?: 'succeed' | 'fail' | 'hang';
   /** Whether `buildx build` ignores `SIGTERM`, like a stuck process. */
   ignoreSigterm?: boolean;
+  /** Whether `buildx create` hangs, like a slow pull of the BuildKit image. */
+  createHangs?: boolean;
   /** The builder `buildx ls` lists under the expected name before any create. */
   builder?: unknown;
-  /** The `HostConfig` of its BuildKit container. */
-  hostConfig?: unknown;
+  /** Its BuildKit container, as `docker container inspect` describes it. */
+  container?: unknown;
 }
 
 /** Quotes a value for a POSIX shell script. */
@@ -48,22 +89,25 @@ function shellQuote(value: string): string {
  * Each Docker call already starts a Node runner, so the fake is a POSIX shell script, which
  * starts at once: only `buildx build` runs Node, to record the names of its environment variables
  * and to be stopped like a real build. `buildx create` stores the builder it was asked for, which
- * `buildx ls` and `container inspect` then report.
+ * `buildx ls` then reports, and its running BuildKit container. `buildx inspect --bootstrap` and
+ * `container start` start the container, as Docker would, whatever its configuration.
  */
 function fakeDocker(behaviour: Behaviour = {}) {
   const dir = tempDir();
   const calls = join(dir, 'calls');
   const envFile = join(dir, 'env.json');
   const builderFile = join(dir, 'builder.json');
-  const hostFile = join(dir, 'host.json');
+  const containerFile = join(dir, 'container.json');
   const binary = join(dir, 'docker');
   const buildScript = join(dir, 'build.js');
   if (behaviour.builder !== undefined) {
     writeFileSync(builderFile, `${JSON.stringify(behaviour.builder)}\n`);
   }
-  if (behaviour.hostConfig !== undefined) {
-    writeFileSync(hostFile, `${JSON.stringify(behaviour.hostConfig)}\n`);
+  if (behaviour.container !== undefined) {
+    writeFileSync(containerFile, `${JSON.stringify(behaviour.container)}\n`);
   }
+  const created = shellQuote(JSON.stringify(containerOf(true)));
+  const start = `sed -i 's/"Running":false/"Running":true/' ${shellQuote(containerFile)}`;
   const others = [
     { Name: 'default', Driver: 'docker', Nodes: [{ Name: 'default', Endpoint: 'default' }] },
     { Name: 'someone-else', Driver: 'docker-container', Nodes: [] },
@@ -77,9 +121,20 @@ case "$1 $2" in
 'context inspect')
   printf '%s\\n' ${shellQuote(ENDPOINT)}
   exit 0 ;;
+'container ls')
+  if [ -f ${q(containerFile)} ]; then printf '%s\\n' ${CONTAINER_ID}; fi
+  exit 0 ;;
 'container inspect')
-  [ -f ${q(hostFile)} ] || exit 1
-  cat ${q(hostFile)}
+  [ -f ${q(containerFile)} ] || exit 1
+  cat ${q(containerFile)}
+  exit 0 ;;
+'container start')
+  ${start}
+  exit 0 ;;
+'container exec')
+  exit 0 ;;
+'buildx inspect')
+  if [ -f ${q(containerFile)} ]; then ${start}; else printf '%s\\n' ${created} > ${q(containerFile)}; fi
   exit 0 ;;
 'buildx ls')
   printf '%s\\n' ${others.join(' ')}
@@ -87,6 +142,7 @@ case "$1 $2" in
   printf 'WARNING: not JSON\\n'
   exit 0 ;;
 'buildx create')
+  ${behaviour.createHangs === true ? "printf 'started\\n' >&2; exec sleep 1000" : ''}
   [ -f ${q(builderFile)} ] && exit 1
   shift 2
   while [ $# -gt 0 ]; do
@@ -108,8 +164,7 @@ case "$1 $2" in
   done
   printf '{"Name":"%s","Driver":"%s","Nodes":[{"Name":"%s0","Endpoint":"%s","DriverOpts":{"memory":"%s","memory-swap":"%s","cpu-period":"%s","cpu-quota":"%s"},"Status":"running"}]}\\n' \\
     "$name" "$driver" "$name" "$endpoint" "$memory" "$swap" "$period" "$quota" > ${q(builderFile)}
-  printf '{"Memory":%s,"MemorySwap":%s,"CpuPeriod":%s,"CpuQuota":%s,"Privileged":true}\\n' \\
-    "$((\${memory%m} * ${MIB}))" "$((\${swap%m} * ${MIB}))" "$period" "$quota" > ${q(hostFile)}
+  printf '%s\\n' ${created} > ${q(containerFile)}
   printf '%s\\n' "$name"
   exit 0 ;;
 'buildx build')
@@ -150,7 +205,9 @@ if (behaviour === 'hang') {
       : [];
   /** The names of the variables in the environment of the last build. */
   const buildEnv = (): string[] => JSON.parse(readFileSync(envFile, 'utf8')) as string[];
-  return { binary, recorded, buildEnv };
+  /** The BuildKit container as the fake engine now has it. */
+  const readContainer = (): unknown => JSON.parse(readFileSync(containerFile, 'utf8')) as unknown;
+  return { binary, recorded, buildEnv, readContainer };
 }
 
 /** Timers that only fire when the test says so. */
@@ -231,14 +288,17 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       ['buildx', 'ls', '--format', 'json'],
     ];
     const verify = [
-      ['buildx', 'inspect', '--bootstrap', builder.name],
       [
         'container',
-        'inspect',
+        'ls',
+        '--all',
+        '--no-trunc',
+        '--filter',
+        `name=^/?buildx_buildkit_${builder.name}0$`,
         '--format',
-        '{{json .HostConfig}}',
-        `buildx_buildkit_${builder.name}0`,
+        '{{.ID}}',
       ],
+      ['container', 'inspect', '--format', '{{json .}}', CONTAINER_ID],
     ];
     expect(recorded().map((call) => call.args)).toEqual([
       ...check,
@@ -278,13 +338,11 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       'cpu-quota': '200000',
     },
   };
-  const limits = {
-    Memory: 2048 * MIB,
-    MemorySwap: 2048 * MIB,
-    CpuPeriod: 100_000,
-    CpuQuota: 200_000,
-  };
-  const builderNamed = (name: string, change: Partial<typeof ours> = {}, nodes = 1) => {
+  const builderNamed = (
+    name: string,
+    change: Partial<typeof ours> & { Flags?: string[] } = {},
+    nodes = 1,
+  ) => {
     const { Driver, ...node } = { ...ours, ...change };
     return {
       Name: name,
@@ -292,38 +350,92 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       Nodes: Array.from({ length: nodes }, (_, index) => ({ Name: `${name}${index}`, ...node })),
     };
   };
-  const NAME = new BuildxBuilder({ instanceId: INSTANCE_ID, limits: LIMITS, runDir: '/runs' }).name;
+  const stored = builderNamed(NAME);
+  const running = containerOf(true);
 
   it.each([
+    ['other limits', builderNamed(NAME, { DriverOpts: { ...ours.DriverOpts, memory: '8192m' } })],
+    ['another endpoint', builderNamed(NAME, { Endpoint: 'tcp://10.0.0.9:2376' })],
+    ['another driver', builderNamed(NAME, { Driver: 'remote' })],
+    ['two nodes', builderNamed(NAME, {}, 2)],
     [
-      'other limits',
-      builderNamed(NAME, { DriverOpts: { ...ours.DriverOpts, memory: '8192m' } }),
-      limits,
+      'other buildkitd flags',
+      builderNamed(NAME, { Flags: ['--allow-insecure-entitlement=security.insecure'] }),
     ],
-    ['another endpoint', builderNamed(NAME, { Endpoint: 'tcp://10.0.0.9:2376' }), limits],
-    ['another driver', builderNamed(NAME, { Driver: 'remote' }), limits],
-    ['two nodes', builderNamed(NAME, {}, 2), limits],
-    ['a container with other limits', builderNamed(NAME), { ...limits, Memory: 0, MemorySwap: 0 }],
-  ])('refuses a builder with its name and %s, and leaves it alone', async (_, existing, host) => {
-    const { builder, recorded } = setup({ builder: existing, hostConfig: host });
+  ])('refuses a builder with its name and %s, and leaves it alone', async (_, existing) => {
+    const { builder, recorded } = setup({ builder: existing, container: running });
     await expect(builder.prepare(options())).rejects.toMatchObject({ code: 'builder_conflict' });
     const commands = recorded().map((call) => call.args.slice(0, 2).join(' '));
     expect(commands).not.toContain('buildx create');
     expect(commands).not.toContain('buildx rm');
+    expect(commands).not.toContain('container ls');
   });
 
-  it('refuses to prune a builder with its name and another configuration', async () => {
-    const { builder, recorded } = setup({ builder: builderNamed(NAME), hostConfig: {} });
+  it.each([
+    ['other limits', { HostConfig: { Memory: 0, MemorySwap: 0 } }],
+    ['another image', { Config: { Image: 'busybox:1.37' } }],
+    ['another command', { Config: { Cmd: ['--allow-insecure-entitlement=security.insecure'] } }],
+    ['a bind mount', { HostConfig: { Binds: ['/:/host'] } }],
+    ['the host network', { HostConfig: { NetworkMode: 'host' } }],
+    ['the host PID namespace', { HostConfig: { PidMode: 'host' } }],
+    ['an added capability', { HostConfig: { CapAdd: ['SYS_ADMIN'] } }],
+    [
+      'another volume',
+      { Mounts: [{ Type: 'volume', Name: 'x', Destination: '/var/lib/buildkit' }] },
+    ],
+    ['another name', { Name: '/someone-else' }],
+  ])('refuses a stopped BuildKit container with %s and never starts it', async (_, change) => {
+    const { builder, recorded, readContainer } = setup({
+      builder: stored,
+      container: containerOf(false, change),
+    });
+    await expect(builder.prepare(options())).rejects.toMatchObject({ code: 'builder_conflict' });
     await expect(builder.prune(new AbortController().signal)).rejects.toMatchObject({
       code: 'builder_conflict',
     });
-    expect(recorded().map((call) => call.args[1])).not.toContain('prune');
+    const commands = recorded().map((call) => call.args.slice(0, 2).join(' '));
+    expect(commands).not.toContain('container start');
+    expect(commands).not.toContain('buildx inspect');
+    expect(commands).not.toContain('buildx prune');
+    expect(readContainer()).toMatchObject({ State: { Running: false } });
   });
 
-  it('accepts a builder that another server of this installation created', async () => {
-    const { builder, recorded } = setup({ builder: builderNamed(NAME), hostConfig: limits });
+  it('refuses a running BuildKit container with the limits but another configuration', async () => {
+    const { builder } = setup({
+      builder: stored,
+      container: containerOf(true, { Config: { Image: 'evil:latest' } }),
+    });
+    await expect(builder.prepare(options())).rejects.toMatchObject({ code: 'builder_conflict' });
+  });
+
+  it('starts a stopped container of its own builder by its id, once BuildKit answers', async () => {
+    const { builder, recorded, readContainer } = setup({
+      builder: stored,
+      container: containerOf(false),
+    });
     await builder.prepare(options());
-    expect(recorded().map((call) => call.args[1])).not.toContain('create');
+    const calls = recorded().map((call) => call.args);
+    expect(calls.slice(3)).toEqual([
+      ['container', 'inspect', '--format', '{{json .}}', CONTAINER_ID],
+      ['container', 'start', CONTAINER_ID],
+      ['container', 'exec', CONTAINER_ID, 'buildctl', 'debug', 'workers'],
+      ['container', 'inspect', '--format', '{{json .}}', CONTAINER_ID],
+    ]);
+    expect(readContainer()).toMatchObject({ State: { Running: true } });
+  });
+
+  it('lets buildx create the missing container of its own builder, then checks it', async () => {
+    const { builder, recorded } = setup({ builder: stored });
+    await builder.prepare(options());
+    const calls = recorded().map((call) => call.args.slice(0, 2).join(' '));
+    expect(calls).toEqual([
+      'context inspect',
+      'buildx ls',
+      'container ls',
+      'buildx inspect',
+      'container ls',
+      'container inspect',
+    ]);
   });
 
   it('builds with the exact arguments, no entitlements and only the allowed environment', async () => {
@@ -367,15 +479,20 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     expect(Buffer.concat(output).toString()).toContain('load build definition');
   });
 
-  it('stops a build that passes the time limit and fails it with build_timeout', async () => {
+  it('gives all commands of a build one deadline, and stops the build when it passes', async () => {
     const { builder, recorded, fire, pending } = setup({ build: 'hang' });
+    const deadline = builder.startDeadline(new AbortController().signal);
+    // Several commands check and create the builder: none gets a time limit of its own.
+    await builder.prepare({ signal: deadline.signal, onOutput: () => {} });
+    expect([...pending].map((timer) => timer.ms)).toEqual([TIMEOUT_MS]);
+
     let started!: () => void;
-    const running = new Promise<void>((resolve) => (started = resolve));
-    const result = builder.build(
-      JOB,
-      options((chunk) => chunk.toString().includes('started') && started()),
-    );
-    await running;
+    const building = new Promise<void>((resolve) => (started = resolve));
+    const result = builder.build(JOB, {
+      signal: deadline.signal,
+      onOutput: (chunk) => chunk.toString().includes('started') && started(),
+    });
+    await building;
     expect([...pending].map((timer) => timer.ms)).toEqual([TIMEOUT_MS]);
 
     fire(TIMEOUT_MS);
@@ -383,8 +500,41 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       code: 'build_timeout',
       message: 'The build passed its time limit of 900 seconds.',
     });
-    expect(alive(recorded()[0]?.pid ?? 0)).toBe(false);
+    expect(alive(recorded().at(-1)?.pid ?? 0)).toBe(false);
     // The kill that follows SIGTERM was cancelled once the process ended.
+    expect(pending.size).toBe(0);
+    // What comes after the deadline fails at once, with the same code.
+    await expect(builder.prune(deadline.signal)).rejects.toMatchObject({ code: 'build_timeout' });
+    deadline.clear();
+  });
+
+  it('fails with build_timeout when the deadline passes while the builder is created', async () => {
+    const { builder, recorded, fire, pending } = setup({ createHangs: true });
+    let started!: () => void;
+    const creating = new Promise<void>((resolve) => (started = resolve));
+    const deadline = builder.startDeadline(new AbortController().signal);
+    const result = builder.prepare({
+      signal: deadline.signal,
+      onOutput: (chunk) => chunk.toString().includes('started') && started(),
+    });
+    await creating;
+
+    fire(TIMEOUT_MS);
+    await expect(result).rejects.toMatchObject({ code: 'build_timeout' });
+    const create = recorded().at(-1);
+    expect(create?.args.slice(0, 2)).toEqual(['buildx', 'create']);
+    expect(alive(create?.pid ?? 0)).toBe(false);
+    expect(pending.size).toBe(0);
+  });
+
+  it('stops counting when the deadline is cleared, and follows the signal it started with', () => {
+    const { builder, pending } = setup();
+    const outer = new AbortController();
+    const deadline = builder.startDeadline(outer.signal);
+    const reason = new Error('cancelled');
+    outer.abort(reason);
+    expect(deadline.signal.reason).toBe(reason);
+    deadline.clear();
     expect(pending.size).toBe(0);
   });
 
@@ -417,7 +567,7 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
   });
 
   it('prunes the build cache of its own builder down to the limit, after checking it', async () => {
-    const { builder, recorded } = setup({ builder: builderNamed(NAME), hostConfig: limits });
+    const { builder, recorded } = setup({ builder: stored, container: running });
     await builder.prune(new AbortController().signal);
     expect(recorded().at(-1)?.args).toEqual([
       'buildx',
@@ -435,6 +585,13 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     const { builder, recorded } = setup();
     await builder.prune(new AbortController().signal);
     expect(recorded().map((call) => call.args[1])).toEqual(['inspect', 'ls']);
+  });
+
+  it('does not create the missing container of its builder to prune, so pulls nothing', async () => {
+    const { builder, recorded } = setup({ builder: stored });
+    await builder.prune(new AbortController().signal);
+    const calls = recorded().map((call) => call.args.slice(0, 2).join(' '));
+    expect(calls).toEqual(['context inspect', 'buildx ls', 'container ls']);
   });
 
   it('reports a Docker CLI that cannot be started', async () => {

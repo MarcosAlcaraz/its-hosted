@@ -1,7 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseManifest, type Manifest } from '@its-hosted/contracts';
-import type { BuildJob, BuildOptions, Builder } from '../../src/builds/builder.js';
+import {
+  BuildError,
+  type BuildJob,
+  type BuildOptions,
+  type Builder,
+  type Deadline,
+} from '../../src/builds/builder.js';
 import { newSourceId } from '../../src/sources/service.js';
 import type { Store } from '../../src/store/store.js';
 
@@ -15,24 +21,60 @@ export interface PendingBuild {
   fail(error: unknown): void;
 }
 
+interface FakeDeadline {
+  controller: AbortController;
+  cleared: boolean;
+}
+
 /** A builder whose builds end when the test says so. */
 export class FakeBuilder implements Builder {
   readonly started: PendingBuild[] = [];
+  readonly deadlines: FakeDeadline[] = [];
+  /** The signal of each call, in order, such as `prepare` or `prune`. */
+  readonly calls: { name: 'prepare' | 'build' | 'prune'; signal: AbortSignal }[] = [];
   prepares = 0;
   prunes = 0;
   recovers = 0;
   /** Runs at each prune, such as freeing disk space. A prune lasts until what it returns settles. */
   onPrune: (signal: AbortSignal) => void | Promise<void> = () => {};
+  /** Runs at each preparation, which lasts until what it returns settles. */
+  onPrepare: (signal: AbortSignal) => void | Promise<void> = () => {};
   /** Recovery at start lasts until this settles. */
   recovery: Promise<void> = Promise.resolve();
   readonly #waiting: ((build: PendingBuild) => void)[] = [];
   readonly #unclaimed: PendingBuild[] = [];
 
-  async prepare(): Promise<void> {
+  startDeadline(signal: AbortSignal): Deadline {
+    const controller = new AbortController();
+    const follow = (): void => controller.abort(signal.reason);
+    if (signal.aborted) follow();
+    else signal.addEventListener('abort', follow, { once: true });
+    const deadline: FakeDeadline = { controller, cleared: false };
+    this.deadlines.push(deadline);
+    return {
+      signal: controller.signal,
+      clear: () => {
+        deadline.cleared = true;
+        signal.removeEventListener('abort', follow);
+      },
+    };
+  }
+
+  /** Lets the time limit of the latest build pass. */
+  expire(): void {
+    this.deadlines
+      .at(-1)
+      ?.controller.abort(new BuildError('build_timeout', 'The build passed its time limit.'));
+  }
+
+  async prepare(options: BuildOptions): Promise<void> {
     this.prepares += 1;
+    this.calls.push({ name: 'prepare', signal: options.signal });
+    await this.onPrepare(options.signal);
   }
 
   build(job: BuildJob, options: BuildOptions): Promise<{ imageId: string }> {
+    this.calls.push({ name: 'build', signal: options.signal });
     return new Promise((resolve, reject) => {
       const pending: PendingBuild = {
         job,
@@ -52,6 +94,7 @@ export class FakeBuilder implements Builder {
 
   async prune(signal: AbortSignal): Promise<void> {
     this.prunes += 1;
+    this.calls.push({ name: 'prune', signal });
     await this.onPrune(signal);
   }
 
