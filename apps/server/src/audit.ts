@@ -20,6 +20,9 @@ declare module 'fastify' {
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+/** Recorded instead of a path that matches no route. */
+const UNKNOWN_ROUTE = '(unknown route)';
+
 function outcomeFor(status: number): AuditOutcome {
   if (status === 401 || status === 403) return 'denied';
   if (status === 202) return 'accepted';
@@ -31,7 +34,7 @@ function outcomeFor(status: number): AuditOutcome {
  * pattern and a resolved target never keeps a token value.
  */
 function targetOf(request: FastifyRequest): string {
-  const { config, url: pattern = '' } = request.routeOptions;
+  const { config, url: pattern = UNKNOWN_ROUTE } = request.routeOptions;
   if (config.target === undefined) return pattern;
   try {
     return redactTokens(config.target(request));
@@ -47,7 +50,7 @@ function entryFor(context: ServerContext, request: FastifyRequest, status: numbe
     time: context.clock.now().toISOString(),
     source: 'api',
     tokenName: request.auth?.tokenName ?? null,
-    action: config.action ?? `${request.method} ${request.routeOptions.url ?? ''}`,
+    action: config.action ?? `${request.method} ${request.routeOptions.url ?? UNKNOWN_ROUTE}`,
     target: targetOf(request),
     outcome: outcomeFor(status),
     status,

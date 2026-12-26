@@ -1,5 +1,5 @@
 import type { ErrorBody, ErrorCode } from '@its-hosted/contracts';
-import type { FastifyError, FastifyInstance } from 'fastify';
+import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { describeError } from './logging.js';
 
 /** An error meant for the client. Its message must never contain secret values. */
@@ -31,11 +31,13 @@ const BY_STATUS: Partial<Record<number, { code: ErrorCode; message: string }>> =
   415: { code: 'unsupported_media_type', message: 'The content type is not supported.' },
 };
 
+export function notFound(_request: FastifyRequest, reply: FastifyReply): FastifyReply {
+  return reply.code(404).send(errorBody('not_found', 'Not found.'));
+}
+
 /** Sends every error as `{ error: { code, message, hint? } }`. */
 export function installErrorHandlers(app: FastifyInstance): void {
-  app.setNotFoundHandler((_request, reply) => {
-    return reply.code(404).send(errorBody('not_found', 'Not found.'));
-  });
+  app.setNotFoundHandler(notFound);
 
   app.setErrorHandler((error: FastifyError | ApiError, request, reply) => {
     if (error instanceof ApiError) {

@@ -3,7 +3,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import type { z } from 'zod';
 import { installAudit } from './audit.js';
 import type { Clock } from './clock.js';
-import { ApiError, installErrorHandlers } from './errors.js';
+import { ApiError, installErrorHandlers, notFound } from './errors.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
 import { OperationRunner } from './operations.js';
 import { describeIssue } from './redact.js';
@@ -87,6 +87,8 @@ export function buildApp(options: AppOptions): FastifyInstance {
       authenticate(v1, context);
       validateBody(v1);
       installAudit(v1, context);
+      // Its own handler, so unknown routes also need a token and leave an audit record.
+      v1.setNotFoundHandler(notFound);
       for (const routes of [...BUILT_IN_ROUTES, ...(options.routes ?? [])]) routes(v1, context);
     },
     { prefix: '/v1' },
@@ -117,6 +119,8 @@ function authenticate(v1: FastifyInstance, context: ServerContext): void {
       );
     }
     request.auth = auth;
+    // Unknown routes declare no scope: they go on to the 404 answer.
+    if (request.is404) return;
     if (required === undefined || !scopeAllows(auth.scope, required)) {
       throw new ApiError(
         403,

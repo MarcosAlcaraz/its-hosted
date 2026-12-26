@@ -263,6 +263,28 @@ describe('audit log', () => {
     expect(store.audit.list().map((r) => r.outcome)).toEqual(['failed']);
   });
 
+  it('records a state-changing request to an unknown route before answering', async () => {
+    const { app, store, bearer } = testServer();
+    const authorization = bearer('laptop', 'deploy');
+    const url = `/v1/unknown/${generateToken()}`;
+
+    const known = await app.inject({ method: 'POST', url, headers: { authorization } });
+    const anonymous = await app.inject({ method: 'POST', url });
+    await app.inject({ method: 'GET', url, headers: { authorization } });
+
+    expect([known.statusCode, anonymous.statusCode]).toEqual([404, 401]);
+    expect(known.json().error.code).toBe('not_found');
+    const records = store.audit.list().reverse();
+    expect(records.map((r) => [r.tokenName, r.action, r.target, r.outcome, r.status])).toEqual([
+      ['laptop', 'POST (unknown route)', '(unknown route)', 'failed', 404],
+      [null, 'POST (unknown route)', '(unknown route)', 'denied', 401],
+    ]);
+
+    failAuditWrites(store);
+    const unrecorded = await app.inject({ method: 'POST', url, headers: { authorization } });
+    expect(unrecorded.statusCode).toBe(500);
+  });
+
   it('is append-only', () => {
     const path = join(tempDir(), 'audit.db');
     const store = Store.open(path);
