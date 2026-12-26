@@ -1,0 +1,25 @@
+version: 1
+base: main
+checks:
+  setup:
+    - pnpm install --frozen-lockfile
+  commands:
+    - name: test
+      run: pnpm test
+    - name: lint
+      run: pnpm lint
+    - name: typecheck
+      run: pnpm typecheck
+    - name: build
+      run: pnpm build
+limits:
+  fixAttempts: 3
+  minutesPerChange: 90
+  costUsdPerChange: 15
+  costUsdPerRun: 60
+run:
+  concurrency: 2
+  dependencies: wait
+sandbox:
+  network:
+    - registry.npmjs.org

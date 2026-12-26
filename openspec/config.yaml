@@ -1,0 +1,14 @@
+schema: spec-driven
+
+context: |
+  It's Hosted: a self-hosted service, MCP client and panel that deploy apps as containers on one server.
+  Stack: TypeScript on Node.js 24, pnpm workspace, Fastify, zod, node:sqlite, dockerode, Vitest, ESLint.
+  Read docs/PRODUCT.md and docs/ARCHITECTURE.md. The rules in AGENTS.md are mandatory.
+  Checks: pnpm test, pnpm lint, pnpm typecheck, pnpm build. Docker tests (pnpm test:docker) run in CI only.
+
+rules:
+  proposal:
+    - Include a Dependencies section with change ids in backticks, or leave it empty.
+  tasks:
+    - Every task has a verifiable definition of done (a test or a command that passes).
+    - Never require Docker, network access or real credentials to mark a task as done.
