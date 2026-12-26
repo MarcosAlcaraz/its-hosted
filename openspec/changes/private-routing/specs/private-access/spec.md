@@ -11,6 +11,10 @@ Each app with a routed service SHALL keep the same private port across releases,
 - **WHEN** no port is free
 - **THEN** the operation fails with code `no_free_port` and other apps are unaffected
 
+#### Scenario: Port of a deleted app
+- **WHEN** an app is deleted
+- **THEN** its port goes to another app only after the gateway has stopped serving the deleted app, and when the gateway refuses or cannot receive the change the app keeps its port
+
 #### Scenario: Range changed
 - **WHEN** the server starts with a private port range that no longer contains an app's port
 - **THEN** the app moves to a free port in the range before the gateway is rebuilt, and when too few ports are free no app moves and the server refuses to start
@@ -32,3 +36,14 @@ The gateway configuration SHALL be rebuilt from stored state when the server sta
 #### Scenario: Refused change
 - **WHEN** Caddy refuses or cannot receive a change of an app's routes
 - **THEN** the stored routes stay as they were, and the previous release keeps its traffic
+
+#### Scenario: Answer lost
+- **WHEN** Caddy applies a change of an app's routes but its answer does not arrive
+- **THEN** the server loads the stored routes again before it reports the failure
+
+### Requirement: Resolvable upstreams
+The gateway SHALL reach every service by a name that fits in one DNS label.
+
+#### Scenario: Longest names
+- **WHEN** an app, release and service each have the longest valid name
+- **THEN** the gateway routes and probes the service

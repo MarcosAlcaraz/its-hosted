@@ -11,6 +11,7 @@ import {
   DockerContainerEngine,
   LABELS,
   generateInstanceId,
+  serviceAlias,
   type ContainerSummary,
   type NetworkSummary,
 } from '../../src/engine/index.js';
@@ -164,6 +165,11 @@ request.setTimeout(5000, () => request.destroy(Object.assign(new Error('timeout'
 request.on('error', (error) => process.stdout.write(JSON.stringify({ error: String(error.code) })));
 `;
 
+/** A busybox web server on port 8080 that serves the files the shell command writes under /www. */
+function serve(files: string): string[] {
+  return ['sh', '-c', `mkdir -p /www/api && ${files} && exec httpd -f -p 8080 -h /www`];
+}
+
 function connectResults(output: string): Record<string, string> {
   return Object.fromEntries(
     output
@@ -186,6 +192,28 @@ describe('gateway from deploy/compose.yaml', () => {
   let api: ContainerSummary;
   let caddyId: string;
   let config: CaddyConfig;
+
+  const shopUpstream = (service: string) => ({
+    host: serviceAlias(engine.instanceId, 'shop', 'r1', service),
+    port: 8080,
+  });
+
+  const shopApp = () => ({
+    app: 'shop',
+    port: APP_PORT,
+    routes: [
+      { path: '/', upstream: shopUpstream('web') },
+      { path: '/api', upstream: shopUpstream('api') },
+    ],
+  });
+
+  /** A GET request through the probe listener, from the control network. */
+  const probe = (path: string): Promise<string> =>
+    runHelper({
+      script: GET_SCRIPT,
+      args: [`http://${settings.controlAddress}:${settings.probePort}${path}`],
+      network: `${PROJECT}_control`,
+    });
 
   async function admin(
     method: string,
@@ -224,11 +252,6 @@ describe('gateway from deploy/compose.yaml', () => {
 
     // A release with a front end and a back end, joined by the gateway as a deploy does.
     network = await engine.createNetwork({ app: 'shop', release: 'r1' });
-    const serve = (files: string): string[] => [
-      'sh',
-      '-c',
-      `mkdir -p /www/api && ${files} && exec httpd -f -p 8080 -h /www`,
-    ];
     const base = { app: 'shop', release: 'r1', image: BUSYBOX, port: 8080 };
     web = await engine.createService({
       ...base,
@@ -245,17 +268,8 @@ describe('gateway from deploy/compose.yaml', () => {
     await docker.getNetwork(network.id).connect({ Container: caddyId });
 
     config = buildCaddyConfig(settings, {
-      apps: [
-        {
-          app: 'shop',
-          port: APP_PORT,
-          routes: [
-            { path: '/', upstream: { host: web.name, port: 8080 } },
-            { path: '/api', upstream: { host: api.name, port: 8080 } },
-          ],
-        },
-      ],
-      probes: [{ release: 'r1', service: 'api', upstream: { host: api.name, port: 8080 } }],
+      apps: [shopApp()],
+      probes: [{ release: 'r1', service: 'api', upstream: shopUpstream('api') }],
     });
   });
 
@@ -318,13 +332,6 @@ describe('gateway from deploy/compose.yaml', () => {
   });
 
   it('probes a release through the control listener', async () => {
-    const probe = (path: string): Promise<string> =>
-      runHelper({
-        script: GET_SCRIPT,
-        args: [`http://${settings.controlAddress}:${settings.probePort}${path}`],
-        network: `${PROJECT}_control`,
-      });
-
     expect(JSON.parse(await probe('/probe/r1/api/api/users'))).toEqual({
       status: 200,
       gateway: null,
@@ -380,5 +387,53 @@ describe('gateway from deploy/compose.yaml', () => {
     expect(Object.fromEntries(closed.map((target) => [target, fromApp[target]]))).toEqual(
       Object.fromEntries(closed.map((target) => [target, 'closed'])),
     );
+  });
+
+  it('routes and probes a service whose app, release and service names have the longest valid length', async () => {
+    const scope = { app: `app-${'a'.repeat(36)}`, release: `rel-${'r'.repeat(36)}` };
+    const service = `svc-${'s'.repeat(36)}`;
+    const port = APP_PORT + 1;
+    const long = await engine.createNetwork(scope);
+    let container: ContainerSummary | undefined;
+    try {
+      container = await engine.createService({
+        ...scope,
+        service,
+        image: BUSYBOX,
+        port: 8080,
+        command: serve('echo long > /www/index.html'),
+      });
+      // The container name does not fit in one DNS label; the alias the gateway dials does.
+      expect(container.name.length).toBeGreaterThan(63);
+      await engine.startContainer(container.id);
+      await docker.getNetwork(long.id).connect({ Container: caddyId });
+      const upstream = {
+        host: serviceAlias(engine.instanceId, scope.app, scope.release, service),
+        port: 8080,
+      };
+      const withLong = buildCaddyConfig(settings, {
+        apps: [shopApp(), { app: scope.app, port, routes: [{ path: '/', upstream }] }],
+        probes: [{ release: scope.release, service, upstream }],
+      });
+
+      expect(await admin('POST', '/load', JSON.stringify(withLong))).toEqual({
+        status: 200,
+        body: '',
+      });
+      expect(await (await fetch(`http://${PRIVATE_BIND}:${port}/`)).text()).toBe('long\n');
+      expect(JSON.parse(await probe(`/probe/${scope.release}/${service}/`))).toEqual({
+        status: 200,
+        gateway: null,
+        body: 'long',
+      });
+    } finally {
+      await admin('POST', '/load', JSON.stringify(config));
+      await docker
+        .getNetwork(long.id)
+        .disconnect({ Container: caddyId, Force: true })
+        .catch(() => {});
+      if (container !== undefined) await docker.getContainer(container.id).remove({ force: true });
+      await engine.removeNetwork(long.id);
+    }
   });
 });

@@ -37,7 +37,8 @@ export function formatPortRange(range: PortRange): string {
 
 /**
  * Gives each app a private port that stays the same across releases. A port is stored with its app and is free for
- * another app only after the app is deleted.
+ * another app only after the app is deleted. Ports are freed by `Gateway.releaseApp`, which first removes the app's
+ * listener from Caddy, never here.
  */
 export class PortAllocator {
   readonly range: Readonly<PortRange>;
@@ -112,11 +113,6 @@ export class PortAllocator {
       });
       return outside.length;
     });
-  }
-
-  /** Frees the port of a deleted app, together with its routes. */
-  release(app: string): boolean {
-    return this.#store.transaction(() => this.#store.routing.deleteApp(app));
   }
 
   #inRange(port: number): boolean {

@@ -67,7 +67,11 @@ export interface ContainerEngine {
 
   /** Creates (without starting) a container for a service on its release network, using the container policy. */
   createService(spec: ServiceSpec): Promise<ContainerSummary>;
-  inspectContainer(idOrName: string): Promise<ContainerDetails>;
+  /**
+   * Reads a container's state. When `signal` aborts, the request to Docker is cancelled and the call rejects with the
+   * signal's reason.
+   */
+  inspectContainer(idOrName: string, options?: InspectOptions): Promise<ContainerDetails>;
   listContainers(filter?: LabelFilter): Promise<ContainerSummary[]>;
   startContainer(idOrName: string): Promise<void>;
   stopContainer(idOrName: string, options?: StopOptions): Promise<void>;
@@ -75,6 +79,10 @@ export interface ContainerEngine {
 
   listImages(filter?: LabelFilter): Promise<ImageSummary[]>;
   removeImage(idOrName: string): Promise<void>;
+}
+
+export interface InspectOptions {
+  signal?: AbortSignal;
 }
 
 export const DEFAULT_STOP_TIMEOUT_SECONDS = 10;

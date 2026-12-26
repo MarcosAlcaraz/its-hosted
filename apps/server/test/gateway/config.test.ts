@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { containerName } from '../../src/engine/policy.js';
+import { serviceAlias } from '../../src/engine/policy.js';
 import {
   buildCaddyConfig,
   type GatewaySettings,
@@ -10,7 +10,7 @@ import { GatewayError } from '../../src/gateway/errors.js';
 import { INSTANCE, SETTINGS } from './settings.js';
 
 function upstream(app: string, release: string, service: string, port: number): Upstream {
-  return { host: containerName(INSTANCE, app, release, service), port };
+  return { host: serviceAlias(INSTANCE, app, release, service), port };
 }
 
 function expectInvalid(state: GatewayState, settings: GatewaySettings = SETTINGS): GatewayError {
@@ -134,6 +134,11 @@ describe('buildCaddyConfig', () => {
     ['an address', '10.237.11.1'],
     ['another host', 'server'],
     ['a placeholder', '{http.request.host}'],
+    // Up to 150 characters, more than one DNS label holds.
+    [
+      'a container name',
+      `its-hosted-${INSTANCE}_${'a'.repeat(40)}_${'b'.repeat(40)}_${'c'.repeat(40)}`,
+    ],
   ])('refuses an upstream that is %s', (_name, host) => {
     const error = expectInvalid({
       apps: [{ app: 'shop', port: 20000, routes: [{ path: '/', upstream: { host, port: 80 } }] }],

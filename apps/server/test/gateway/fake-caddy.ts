@@ -18,6 +18,8 @@ export class FakeCaddy {
   config: unknown = null;
   readonly loads: unknown[] = [];
   rejection: Rejection | null = null;
+  /** How many of the next loads are applied and then answered by closing the connection, as when the answer is lost. */
+  dropAnswers = 0;
   readonly #server: Server;
   #port = 0;
   #waiters: ((config: unknown) => void)[] = [];
@@ -30,8 +32,12 @@ export class FakeCaddy {
     const server = createServer();
     const caddy = new FakeCaddy(server);
     server.on('request', (request, response) => {
-      void caddy.#handle(request).then(({ status, body }) => {
-        response.writeHead(status, { 'content-type': 'application/json' }).end(body);
+      void caddy.#handle(request).then((answer) => {
+        if (answer === 'drop') {
+          response.socket?.destroy();
+          return;
+        }
+        response.writeHead(answer.status, { 'content-type': 'application/json' }).end(answer.body);
       });
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -58,7 +64,7 @@ export class FakeCaddy {
     return new Promise((resolve) => this.#server.close(() => resolve()));
   }
 
-  async #handle(request: IncomingMessage): Promise<{ status: number; body: string }> {
+  async #handle(request: IncomingMessage): Promise<{ status: number; body: string } | 'drop'> {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk as Buffer);
     if (request.headers.host !== 'localhost') {
@@ -78,6 +84,10 @@ export class FakeCaddy {
       const waiters = this.#waiters;
       this.#waiters = [];
       for (const waiter of waiters) waiter(config);
+      if (this.dropAnswers > 0) {
+        this.dropAnswers--;
+        return 'drop';
+      }
       return { status: 200, body: '' };
     }
     return { status: 404, body: '{"error":"not found"}' };

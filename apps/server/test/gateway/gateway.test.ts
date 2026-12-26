@@ -2,7 +2,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { containerName } from '../../src/engine/policy.js';
+import { serviceAlias } from '../../src/engine/policy.js';
 import { CaddyAdminClient } from '../../src/gateway/admin.js';
 import type { Route } from '../../src/gateway/config.js';
 import { GatewayError } from '../../src/gateway/errors.js';
@@ -16,7 +16,7 @@ import { INSTANCE, SETTINGS } from './settings.js';
 const SECRET_TEXT = 'text-from-caddy-not-to-repeat';
 
 function route(path: string, app: string, service: string): Route {
-  return { path, upstream: { host: containerName(INSTANCE, app, 'r1', service), port: 8080 } };
+  return { path, upstream: { host: serviceAlias(INSTANCE, app, 'r1', service), port: 8080 } };
 }
 
 async function expectGatewayError(promise: Promise<unknown>, code: string): Promise<GatewayError> {
@@ -179,7 +179,7 @@ describe('Gateway', () => {
     const r2 = [
       {
         path: '/',
-        upstream: { host: containerName(INSTANCE, 'shop', 'r2', 'web'), port: 8080 },
+        upstream: { host: serviceAlias(INSTANCE, 'shop', 'r2', 'web'), port: 8080 },
       },
     ];
     await gateway.setRoutes('shop', r1);
@@ -200,6 +200,60 @@ describe('Gateway', () => {
     expect(store.routing.listRoutedApps()).toEqual([{ app: 'shop', port: 20000, routes: r2 }]);
     expect(caddy.config).toEqual(gateway.configuration());
     expect(JSON.stringify(caddy.config)).toContain(r2[0]?.upstream.host);
+  });
+
+  it('loads the running release again at once when Caddy applied a change but its answer was lost', async () => {
+    const { caddy, store, timer, gateway } = await setup();
+    new PortAllocator(store, timer).assign('shop');
+    const r1 = [route('/', 'shop', 'web')];
+    const r2 = [
+      { path: '/', upstream: { host: serviceAlias(INSTANCE, 'shop', 'r2', 'web'), port: 8080 } },
+    ];
+    await gateway.setRoutes('shop', r1);
+    const active = caddy.config;
+    caddy.dropAnswers = 1;
+
+    await expectGatewayError(gateway.setRoutes('shop', r2), 'GATEWAY_UNREACHABLE');
+
+    // Caddy ran r2 when the change failed, and r1 again before the failure was reported.
+    expect(JSON.stringify(caddy.loads.at(-2))).toContain(r2[0]?.upstream.host);
+    expect(caddy.loads.at(-1)).toEqual(active);
+    expect(caddy.config).toEqual(active);
+    expect(store.routing.listRoutedApps()).toEqual([{ app: 'shop', port: 20000, routes: r1 }]);
+  });
+
+  it('frees a port only once Caddy removed the app, so the next app to get it never reaches the old one', async () => {
+    const { caddy, store, timer, gateway } = await setup();
+    const ports = new PortAllocator(store, timer, { first: 20000, last: 20000 });
+    ports.assign('blog');
+    await gateway.setRoutes('blog', [route('/', 'blog', 'web')]);
+
+    const released = gateway.releaseApp('blog');
+    // Caddy has not answered yet: the port still belongs to the deleted app.
+    expect(() => ports.assign('wiki')).toThrow(expect.objectContaining({ code: 'no_free_port' }));
+    expect(await released).toBe(true);
+
+    expect(JSON.stringify(caddy.config)).not.toContain(`${SETTINGS.edgeAddress}:20000`);
+    expect(caddy.config).toEqual(gateway.configuration());
+    expect(ports.assign('wiki')).toBe(20000);
+    expect(store.routing.listRoutedApps()).toEqual([]);
+    expect(await gateway.releaseApp('blog')).toBe(false);
+  });
+
+  it('keeps the port and routes of an app when Caddy refuses to remove it', async () => {
+    const { caddy, store, timer, gateway } = await setup();
+    const ports = new PortAllocator(store, timer, { first: 20000, last: 20000 });
+    ports.assign('blog');
+    const routes = [route('/', 'blog', 'web')];
+    await gateway.setRoutes('blog', routes);
+    const active = caddy.config;
+    caddy.rejection = { status: 400, body: '{"error":"invalid"}' };
+
+    await expectGatewayError(gateway.releaseApp('blog'), 'GATEWAY_REJECTED');
+
+    expect(caddy.config).toEqual(active);
+    expect(store.routing.listRoutedApps()).toEqual([{ app: 'blog', port: 20000, routes }]);
+    expect(() => ports.assign('wiki')).toThrow(expect.objectContaining({ code: 'no_free_port' }));
   });
 
   it('refuses an app without a port without naming it', async () => {

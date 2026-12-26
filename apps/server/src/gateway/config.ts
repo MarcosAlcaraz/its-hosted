@@ -1,5 +1,5 @@
 import { BlockList, isIP } from 'node:net';
-import { CONTAINER_NAME_PATTERN } from '../engine/policy.js';
+import { SERVICE_ALIAS_PATTERN } from '../engine/policy.js';
 import { NAME_PATTERN } from '../engine/spec.js';
 import { invalidConfig } from './errors.js';
 
@@ -35,7 +35,10 @@ export interface GatewaySettings {
   edgeSubnet: string;
 }
 
-/** A service container. `host` is its container name, which is unique across release networks. */
+/**
+ * A service container. `host` is its network alias (`serviceAlias`): unique across the release networks the gateway
+ * joins, and short enough for DNS, unlike a container name.
+ */
 export interface Upstream {
   host: string;
   port: number;
@@ -309,8 +312,8 @@ function gatewayAnswer(status: number | string, marker: string): CaddyHandler {
 }
 
 function checkUpstream(upstream: Upstream, where: string): void {
-  // Only container names: never an address, so no route can lead to the server or the host.
-  if (!CONTAINER_NAME_PATTERN.test(upstream.host)) {
+  // Only service aliases: never an address, so no route can lead to the server or the host.
+  if (!SERVICE_ALIAS_PATTERN.test(upstream.host)) {
     throw invalidConfig(`The upstream of ${where} is not a service container.`);
   }
   if (!isPort(upstream.port)) throw invalidConfig(`The upstream port of ${where} is not valid.`);

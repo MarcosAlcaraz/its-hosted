@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EngineError, releaseNetworkReplaced } from './errors.js';
 import { LABELS, assertValidInstanceId, isOwned, ownLabels } from './labels.js';
 import {
@@ -6,7 +7,6 @@ import {
   MIN_CPUS,
   MIN_MEMORY_MIB,
   MIN_PIDS,
-  NAME_PATTERN,
   parseServiceSpec,
   type ResourceLimits,
   type ServiceResources,
@@ -82,12 +82,25 @@ export function containerName(
   return ['its-hosted-' + instanceId, app, release, service].join(NAME_SEPARATOR);
 }
 
-const NAME_PART = NAME_PATTERN.source.slice(1, -1);
+/**
+ * The host name other containers on the release network, the gateway included, use to reach a service. A container
+ * name can be 150 characters long, more than the 63 a DNS label allows, so the alias is the instance id and the first
+ * 128 bits of a SHA-256 of app, release and service: always 60 characters, made of letters, digits and dashes only.
+ * The parts are joined with `/`, which names cannot contain, so different scopes hash different input; the instance id
+ * keeps two installations on one Docker engine apart.
+ */
+export function serviceAlias(
+  instanceId: string,
+  app: string,
+  release: string,
+  service: string,
+): string {
+  const digest = createHash('sha256').update([app, release, service].join('/')).digest('hex');
+  return `its-hosted-${instanceId}-${digest.slice(0, 32)}`;
+}
 
-/** Names `containerName` produces. Docker's DNS resolves them on every network the container joins. */
-export const CONTAINER_NAME_PATTERN = new RegExp(
-  `^its-hosted-[a-f0-9]{16}${NAME_SEPARATOR}${NAME_PART}${NAME_SEPARATOR}${NAME_PART}${NAME_SEPARATOR}${NAME_PART}$`,
-);
+/** Aliases `serviceAlias` produces. They fit in one DNS label. */
+export const SERVICE_ALIAS_PATTERN = /^its-hosted-[a-f0-9]{16}-[a-f0-9]{32}$/;
 
 /** Ids of local Docker networks: 64 lowercase hex characters. Names such as `host` or `bridge` never match. */
 export const NETWORK_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -173,7 +186,14 @@ export class ContainerPolicy {
         RestartPolicy: { Name: 'on-failure', MaximumRetryCount: 5 },
       },
       NetworkingConfig: {
-        EndpointsConfig: { [network]: { Aliases: [spec.service] } },
+        EndpointsConfig: {
+          [network]: {
+            Aliases: [
+              spec.service,
+              serviceAlias(this.instanceId, spec.app, spec.release, spec.service),
+            ],
+          },
+        },
       },
     };
     if (spec.command) definition.Cmd = [...spec.command];
@@ -327,6 +347,16 @@ export function assertSafeDefinition(
   // A bound endpoint pins the network id; an unbound one has nothing to pin yet.
   if (endpoint['NetworkID'] !== (boundId === undefined ? undefined : network)) {
     unsafe('the endpoint must name the release network id');
+  }
+  // The gateway reaches a service by its alias, so no container may take another service's name or alias.
+  const aliases = endpoint['Aliases'];
+  const expected = [service, serviceAlias(instanceId, app, release, service)];
+  if (
+    !Array.isArray(aliases) ||
+    aliases.length !== expected.length ||
+    aliases.some((alias, index) => alias !== expected[index])
+  ) {
+    unsafe('the network aliases must be the service name and its alias');
   }
 
   checkHostConfig(host, maximums, unsafe);

@@ -1,5 +1,6 @@
-import { createServer } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createServer, type IncomingMessage } from 'node:http';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DockerContainerEngine, generateInstanceId } from '../../src/engine/index.js';
 import { GATEWAY_FAILED, GATEWAY_HEADER, GATEWAY_NO_ROUTE } from '../../src/gateway/config.js';
 import {
   Prober,
@@ -36,6 +37,21 @@ function scripted(timer: FakeTimer, answers: (ProbeAnswer | 'hang')[]): Scripted
     return answer;
   };
   return { get, urls, times };
+}
+
+const servers: ReturnType<typeof createServer>[] = [];
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {
+  const server = createServer(handler);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 }
 
 const status = (code: number): ProbeAnswer => ({ kind: 'answer', status: code, gateway: null });
@@ -246,24 +262,32 @@ describe('Prober.running (services without a port)', () => {
     expect(result).toMatchObject({ healthy: false, last: { kind: 'restarted' } });
   });
 
-  it('gives up on an inspection that never answers at the total limit, and cancels it', async () => {
+  it('gives up on an inspection that never answers at the total limit, and ends its request to Docker', async () => {
     const timer = fakeTimer();
-    const inspect = (signal: AbortSignal): Promise<RunState> => {
-      signals.push(signal);
-      return new Promise(() => {});
-    };
-    const signals: AbortSignal[] = [];
+    // A stand-in for the Docker API that receives the inspection and never answers it.
+    let arrived!: (request: IncomingMessage) => void;
+    const request = new Promise<IncomingMessage>((resolve) => (arrived = resolve));
+    const base = new URL(await serve((incoming) => arrived(incoming)));
+    // The engine's own Docker client, as in production, connected to the stand-in.
+    vi.stubEnv('DOCKER_HOST', `tcp://${base.host}`);
+    vi.stubEnv('DOCKER_CERT_PATH', '');
+    const engine = new DockerContainerEngine({ instanceId: generateInstanceId() });
+    vi.unstubAllEnvs();
 
-    const result = await drive(timer, probe(timer, inspect));
+    const result = probe(timer, (signal) => engine.inspectContainer('worker', { signal }));
+    const pending = await request;
+    const ended = new Promise((resolve) => pending.socket.once('close', resolve));
+    expect(pending.url).toMatch(/\/containers\/worker\/json/);
+    timer.advance(30_000);
 
-    expect(result).toMatchObject({
+    expect(await result).toMatchObject({
       healthy: false,
       elapsedMs: 30_000,
       last: { kind: 'no_state' },
       message: 'Docker did not report the state of the service within 30 seconds.',
     });
-    expect(signals).toHaveLength(1);
-    expect(signals[0]?.aborted).toBe(true);
+    // The client closed the connection: no request to Docker is left outstanding.
+    await ended;
   });
 
   it('does not take a late first report as 10 seconds of running', async () => {
@@ -294,21 +318,6 @@ describe('Prober.running (services without a port)', () => {
 });
 
 describe('fetchGet', () => {
-  const servers: ReturnType<typeof createServer>[] = [];
-  afterEach(async () => {
-    for (const server of servers.splice(0)) {
-      server.closeAllConnections();
-      await new Promise((resolve) => server.close(resolve));
-    }
-  });
-
-  async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {
-    const server = createServer(handler);
-    servers.push(server);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  }
-
   it('reports the status and the gateway marker, without following redirects', async () => {
     const base = await serve((request, response) => {
       if (request.url === '/moved') response.writeHead(302, { location: '/elsewhere' }).end();

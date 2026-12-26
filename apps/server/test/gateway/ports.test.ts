@@ -25,19 +25,6 @@ describe('PortAllocator', () => {
     expect(ports.assign('blog')).toBe(first);
   });
 
-  it('frees a port only when its app is deleted, and then reuses it', () => {
-    const ports = allocator(20000, 20001);
-    ports.assign('blog');
-    ports.assign('shop');
-    store.routing.setRoutes('blog', [{ path: '/', upstream: { host: 'web', port: 80 } }]);
-
-    expect(ports.release('blog')).toBe(true);
-
-    expect(store.routing.listRoutedApps()).toEqual([]);
-    expect(ports.assign('wiki')).toBe(20000);
-    expect(ports.portOf('shop')).toBe(20001);
-  });
-
   it('fails with no_free_port when the range is used up, leaving other apps as they were', () => {
     const ports = allocator(20000, 20001);
     ports.assign('blog');

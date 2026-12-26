@@ -6,6 +6,7 @@ import {
   type ContainerState,
   type ContainerSummary,
   type ImageSummary,
+  type InspectOptions,
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
@@ -225,7 +226,11 @@ export class FakeContainerEngine implements ContainerEngine {
     return toContainerSummary(container);
   }
 
-  async inspectContainer(idOrName: string): Promise<ContainerDetails> {
+  async inspectContainer(
+    idOrName: string,
+    options: InspectOptions = {},
+  ): Promise<ContainerDetails> {
+    options.signal?.throwIfAborted();
     const container = this.owned(this.host.containers, idOrName, 'Container');
     const host = container.definition?.HostConfig;
     return {

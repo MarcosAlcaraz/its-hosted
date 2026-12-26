@@ -25,7 +25,7 @@ exports[`buildCaddyConfig > gives several apps their own listeners, in a stable 
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_blog_b1_web:8080",
+                      "dial": "its-hosted-0123456789abcdef-a3b7ce1d60eb6c604c64f352ffd0e9d2:8080",
                     },
                   ],
                 },
@@ -48,7 +48,7 @@ exports[`buildCaddyConfig > gives several apps their own listeners, in a stable 
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_wiki_w1_web:80",
+                      "dial": "its-hosted-0123456789abcdef-d075cc64eb485e3649541d4613922426:80",
                     },
                   ],
                 },
@@ -116,7 +116,7 @@ exports[`buildCaddyConfig > gives several apps their own listeners, in a stable 
                   },
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_blog_b2_web:8080",
+                      "dial": "its-hosted-0123456789abcdef-c4b9f9890c1983966cfcd58911e22e4a:8080",
                     },
                   ],
                 },
@@ -147,7 +147,7 @@ exports[`buildCaddyConfig > gives several apps their own listeners, in a stable 
                   },
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_wiki_w2_web:80",
+                      "dial": "its-hosted-0123456789abcdef-6acc2a53984bda09bf47bd65ee6ce315:80",
                     },
                   ],
                 },
@@ -266,7 +266,7 @@ exports[`buildCaddyConfig > routes one service on its private port, bound to the
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_blog_r1_web:8080",
+                      "dial": "its-hosted-0123456789abcdef-4f30596b89189673be50f3c3110ef531:8080",
                     },
                   ],
                 },
@@ -347,7 +347,7 @@ exports[`buildCaddyConfig > tries the longest of two routes first and keeps the 
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_shop_r2_api:8000",
+                      "dial": "its-hosted-0123456789abcdef-16241b2767cc0bfe42f8755ffb98496c:8000",
                     },
                   ],
                 },
@@ -368,7 +368,7 @@ exports[`buildCaddyConfig > tries the longest of two routes first and keeps the 
                   "handler": "reverse_proxy",
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_shop_r2_web:3000",
+                      "dial": "its-hosted-0123456789abcdef-e62dbcdd0b52f25495515e58b3fa94b7:3000",
                     },
                   ],
                 },
@@ -419,7 +419,7 @@ exports[`buildCaddyConfig > tries the longest of two routes first and keeps the 
                   },
                   "upstreams": [
                     {
-                      "dial": "its-hosted-0123456789abcdef_shop_r3_api:8000",
+                      "dial": "its-hosted-0123456789abcdef-6b7ba7e5ec74a79758acbae33d736f7d:8000",
                     },
                   ],
                 },

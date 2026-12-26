@@ -6,6 +6,7 @@ import {
   type ContainerState,
   type ContainerSummary,
   type ImageSummary,
+  type InspectOptions,
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
@@ -46,7 +47,8 @@ import { checkStopTimeout, parseNetworkScope, type ServiceSpec } from './spec.js
 export interface DockerClient {
   createContainer(options: Docker.ContainerCreateOptions): Promise<{ id: string }>;
   getContainer(id: string): {
-    inspect(): Promise<Docker.ContainerInspectInfo>;
+    /** `abortSignal` cancels the HTTP request to Docker. */
+    inspect(options?: { abortSignal?: AbortSignal }): Promise<Docker.ContainerInspectInfo>;
     start(): Promise<unknown>;
     stop(options?: { t?: number }): Promise<unknown>;
     remove(options?: { force?: boolean }): Promise<unknown>;
@@ -193,8 +195,11 @@ export class DockerContainerEngine implements ContainerEngine {
     };
   }
 
-  async inspectContainer(idOrName: string): Promise<ContainerDetails> {
-    const info = await this.ownedContainer(idOrName);
+  async inspectContainer(
+    idOrName: string,
+    options: InspectOptions = {},
+  ): Promise<ContainerDetails> {
+    const info = await this.ownedContainer(idOrName, options.signal);
     const state = toState(info.State.Status);
     const host = info.HostConfig;
     return {
@@ -300,10 +305,20 @@ export class DockerContainerEngine implements ContainerEngine {
     );
   }
 
-  private async ownedContainer(idOrName: string): Promise<Docker.ContainerInspectInfo> {
+  private async ownedContainer(
+    idOrName: string,
+    signal?: AbortSignal,
+  ): Promise<Docker.ContainerInspectInfo> {
+    signal?.throwIfAborted();
     const info = await this.run(`inspect container ${idOrName}`, () =>
-      this.docker.getContainer(idOrName).inspect(),
-    );
+      this.docker
+        .getContainer(idOrName)
+        .inspect(signal === undefined ? undefined : { abortSignal: signal }),
+    ).catch((error: unknown) => {
+      // A cancelled request is not a Docker failure.
+      signal?.throwIfAborted();
+      throw error;
+    });
     this.assertOwned(info.Config?.Labels, 'Container', idOrName);
     return info;
   }

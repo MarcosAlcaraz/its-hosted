@@ -29,7 +29,8 @@ export interface GatewayOptions {
  * The Caddy gateway. Its whole configuration is built from the stored routes and the current probe targets and loaded
  * in one request, so switching versions is atomic and a restart rebuilds the same state. Loads and changes run one at
  * a time, in call order, and each one reads the state when it runs, so the last change always wins. A change is
- * committed only after Caddy has loaded it.
+ * committed only after Caddy has loaded it. When the answer to a change is lost, Caddy may run it anyway, so the
+ * committed configuration is loaded again before the change fails.
  */
 export class Gateway {
   readonly settings: Readonly<GatewaySettings>;
@@ -98,8 +99,8 @@ export class Gateway {
       const apps = this.#store.routing.listRoutedApps().filter((entry) => entry.app !== app);
       if (wanted.length > 0) apps.push({ app, port, routes: wanted });
       const candidate = buildCaddyConfig(this.settings, { apps, probes: this.#probeList() });
-      await this.#admin.load(candidate, signal);
-      await this.#commit(signal, () => {
+      await this.#apply(candidate, signal);
+      await this.#commit(() => {
         // The app may have been deleted, and its port given away, while Caddy loaded.
         if (this.#store.routing.portOf(app) !== port) {
           throw new GatewayError('GATEWAY_CONFLICT', 'The app changed while its routes loaded.');
@@ -127,8 +128,28 @@ export class Gateway {
         apps: this.#store.routing.listRoutedApps(),
         probes: [...probes.values()],
       });
-      await this.#admin.load(candidate, signal);
+      await this.#apply(candidate, signal);
       this.#probes = probes;
+    });
+  }
+
+  /**
+   * Stops an app's traffic and frees its private port and routes, for an app that is being deleted. The port stays
+   * with the app until Caddy has removed its listener, so the next app to get the port can never reach the deleted
+   * app's services. When Caddy refuses the change or cannot be reached, the app keeps its port and routes. Returns
+   * whether the app had a port.
+   */
+  releaseApp(app: string): Promise<boolean> {
+    return this.#serial(async (signal) => {
+      const port = this.#store.routing.portOf(app);
+      if (port === undefined) return false;
+      const apps = this.#store.routing.listRoutedApps().filter((entry) => entry.app !== app);
+      const candidate = buildCaddyConfig(this.settings, { apps, probes: this.#probeList() });
+      await this.#apply(candidate, signal);
+      await this.#commit(() => {
+        this.#store.routing.deleteApp(app);
+      });
+      return true;
     });
   }
 
@@ -144,7 +165,7 @@ export class Gateway {
         apps: this.#store.routing.listRoutedApps(),
         probes: [...probes.values()],
       });
-      await this.#admin.load(candidate, signal);
+      await this.#apply(candidate, signal);
       this.#probes = probes;
     });
   }
@@ -192,14 +213,32 @@ export class Gateway {
   }
 
   /**
-   * Stores a change that Caddy already runs. If storing fails, Caddy gets the stored state back, or the next check
-   * restores it.
+   * Loads a change that is not committed yet. Caddy applies a load completely or not at all, and a refusal means it
+   * kept the running configuration. Any other failure (a connection lost after the request was sent, a timeout, a
+   * stop) leaves it unknown whether Caddy runs the change, so the committed configuration is loaded again at once.
+   * That load does not use `signal`: a stopping server still puts back what it committed, and `stop` waits for it.
+   * If it fails too, the background check or the next start loads the committed configuration.
    */
-  async #commit(signal: AbortSignal, change: () => void): Promise<void> {
+  async #apply(candidate: CaddyConfig, signal: AbortSignal): Promise<void> {
+    try {
+      await this.#admin.load(candidate, signal);
+    } catch (error) {
+      if (!(error instanceof GatewayError && error.code === 'GATEWAY_REJECTED')) {
+        await this.#admin.load(this.configuration()).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Stores a change that Caddy already runs. If storing fails, Caddy gets the stored state back, also while the server
+   * stops, or the next check restores it.
+   */
+  async #commit(change: () => void): Promise<void> {
     try {
       this.#store.transaction(change);
     } catch (error) {
-      await this.#admin.load(this.configuration(), signal).catch(() => {});
+      await this.#admin.load(this.configuration()).catch(() => {});
       throw error;
     }
   }
