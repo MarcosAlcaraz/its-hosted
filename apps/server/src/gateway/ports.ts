@@ -84,6 +84,36 @@ export class PortAllocator {
     });
   }
 
+  /**
+   * Moves every app whose port is outside the range to a free port in it, in one transaction. The server runs it at
+   * start, before the gateway is rebuilt, because ports outside the range are no longer published. When there are not
+   * enough free ports it fails with `no_free_port` and changes nothing. Returns how many apps moved.
+   */
+  reconcile(): number {
+    return this.#store.transaction(() => {
+      const outside = this.#store.routing.listPorts().filter((entry) => !this.#inRange(entry.port));
+      if (outside.length === 0) return 0;
+      const used = this.#store.routing.usedPorts();
+      const free: number[] = [];
+      for (let port = this.range.first; port <= this.range.last; port++) {
+        if (!used.has(port)) free.push(port);
+      }
+      if (free.length < outside.length) {
+        throw new ApiError(
+          409,
+          'no_free_port',
+          `The private port range ${formatPortRange(this.range)} has fewer free ports than apps that need one.`,
+          'Widen ITS_HOSTED_PRIVATE_PORTS, or delete an app you no longer need, and restart.',
+        );
+      }
+      const time = this.#clock.now().toISOString();
+      outside.forEach((entry, index) => {
+        this.#store.routing.setPort(entry.app, free[index] as number, time);
+      });
+      return outside.length;
+    });
+  }
+
   /** Frees the port of a deleted app, together with its routes. */
   release(app: string): boolean {
     return this.#store.transaction(() => this.#store.routing.deleteApp(app));

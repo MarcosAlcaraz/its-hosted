@@ -26,6 +26,7 @@ export interface ComposeService {
 
 export interface ComposeNetwork {
   internal?: boolean;
+  ipam?: { config?: { subnet?: string }[] };
 }
 
 export const DOCKER_SOCKET = '/var/run/docker.sock';
@@ -125,6 +126,11 @@ export function checkCompose(model: ComposeModel): string[] {
   if (settings.edgeAddress !== edge?.ipv4_address) fail('the edge address must be the gateway one');
   if (settings.controlAddress !== control?.ipv4_address) {
     fail('the control address must be the gateway one');
+  }
+  // The gateway refuses connections from the edge subnet when the bind is not loopback.
+  if (!hosts.has(settings.privateBind)) fail('the private bind must be the published address');
+  if (settings.edgeSubnet !== networks['edge']?.ipam?.config?.[0]?.subnet) {
+    fail('the edge subnet must be the one of the edge network');
   }
   const published = (gateway.ports ?? []).map((port) => port.target).sort((a, b) => a - b);
   const expected: number[] = [];

@@ -21,13 +21,13 @@ Defínelos en el entorno o en un archivo de entorno junto a `compose.yaml`. Todo
 
 | Variable | Por defecto | Significado |
 |---|---|---|
-| `ITS_HOSTED_PRIVATE_BIND` | `127.0.0.1` | Dirección donde se publican los puertos privados. Suele ser una dirección LAN o de Tailscale del servidor. |
-| `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Rango de puertos privados, como mucho 1000. Cambiarlo obliga a reiniciar la pasarela. |
+| `ITS_HOSTED_PRIVATE_BIND` | `127.0.0.1` | Dirección donde se publican los puertos privados. Suele ser una dirección IPv4 LAN o de Tailscale del servidor. Se rechazan `0.0.0.0` y `::`. |
+| `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Rango de puertos privados, como mucho 1000. Cambiarlo obliga a reiniciar la pasarela y el servidor. Al arrancar, las apps fuera del nuevo rango pasan a puertos libres dentro de él; si no hay suficientes, el servidor no arranca y no mueve ninguna. |
 | `ITS_HOSTED_API_PORT` | `8470` | Puerto de la API en `127.0.0.1` del servidor. |
 | `ITS_HOSTED_EDGE_SUBNET` | `10.237.10.0/24` | Subred de la red `edge` (escuchas publicadas de la pasarela). |
 | `ITS_HOSTED_CONTROL_SUBNET` | `10.237.11.0/24` | Subred de la red `control` (servidor y escucha de sondeos). |
-| `ITS_HOSTED_GATEWAY_EDGE_ADDRESS` | `10.237.10.2` | Dirección de la pasarela en `edge`. Debe estar dentro de la subred edge. |
-| `ITS_HOSTED_GATEWAY_CONTROL_ADDRESS` | `10.237.11.2` | Dirección de la pasarela en `control`. Debe estar dentro de la subred control. |
+| `ITS_HOSTED_GATEWAY_EDGE_ADDRESS` | `10.237.10.2` | Dirección de la pasarela en `edge`. Debe estar dentro de la subred edge. Se rechazan `0.0.0.0` y `::`. |
+| `ITS_HOSTED_GATEWAY_CONTROL_ADDRESS` | `10.237.11.2` | Dirección de la pasarela en `control`. Debe estar dentro de la subred control. Se rechazan `0.0.0.0` y `::`. |
 | `ITS_HOSTED_SERVER_IMAGE` | `its-hosted/server:dev` | Imagen del servidor. |
 
 Cambia las subredes solo si chocan con una red que ya usas.
@@ -40,5 +40,8 @@ Cambia las subredes solo si chocan con una red que ya usas.
 - Su API de administración es un socket Unix en un volumen que solo montan el servidor y la pasarela.
 - El servidor carga la configuración completa de la pasarela al arrancar y la comprueba cada 10 segundos. Si la
   pasarela se reinicia vacía, el servidor vuelve a cargar las rutas de todas las apps en marcha.
-- Si `ITS_HOSTED_PRIVATE_BIND` es una dirección LAN, las apps pueden llegar a los puertos privados como cualquier otro
-  equipo de esa LAN. Limitar el tráfico saliente de las apps está previsto para el hito 3.
+- Cuando `ITS_HOSTED_PRIVATE_BIND` es una dirección LAN o de Tailscale, las apps también podrían llegar a ella. Docker
+  pasa su tráfico por su NAT, así que llega a la pasarela desde la dirección propia de la red `edge`. La pasarela
+  cierra sin respuesta toda conexión que venga de la subred edge, mientras que los equipos de la LAN o de la tailnet
+  conservan su dirección y reciben respuesta. Con una dirección IPv6, Docker reenvía a todos los clientes desde esa
+  dirección y no se sirve nada: usa una dirección IPv4.

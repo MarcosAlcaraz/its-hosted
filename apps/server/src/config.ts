@@ -1,6 +1,12 @@
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { isAdminSocketPath, type GatewaySettings } from './gateway/config.js';
+import {
+  inSubnet,
+  isAdminSocketPath,
+  isListenerAddress,
+  parseSubnet,
+  type GatewaySettings,
+} from './gateway/config.js';
 import { PORT_RANGE_MESSAGE, parsePortRange, type PortRange } from './gateway/ports.js';
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
@@ -8,6 +14,15 @@ const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'
 const PORT_MESSAGE = 'expected an integer between 1 and 65535';
 
 const ip = z.union([z.ipv4(), z.ipv6()], { error: 'expected an IPv4 or IPv6 address' });
+
+/** `0.0.0.0` and `::` mean every interface, including the app networks the gateway joins. */
+const listenerAddress = ip.refine(isListenerAddress, {
+  error: 'expected a specific IP address, not 0.0.0.0 or ::',
+});
+
+const subnet = z.string().refine((value) => parseSubnet(value) !== undefined, {
+  error: 'expected a subnet such as 10.237.10.0/24',
+});
 
 const port = z
   .string()
@@ -43,9 +58,12 @@ const ConfigSchema = z.object({
       error: 'expected an absolute path of letters, digits, dots, dashes and underscores',
     })
     .optional(),
-  ITS_HOSTED_GATEWAY_EDGE_ADDRESS: ip.default('10.237.10.2'),
-  ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: ip.default('10.237.11.2'),
+  ITS_HOSTED_GATEWAY_EDGE_ADDRESS: listenerAddress.default('10.237.10.2'),
+  ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: listenerAddress.default('10.237.11.2'),
   ITS_HOSTED_GATEWAY_PROBE_PORT: port.default(8480),
+  // Where the private ports are published, and the edge network. They decide which clients the gateway refuses.
+  ITS_HOSTED_PRIVATE_BIND: listenerAddress.default('127.0.0.1'),
+  ITS_HOSTED_EDGE_SUBNET: subnet.default('10.237.10.0/24'),
 });
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -94,6 +112,17 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
     );
   }
   const values = parsed.data;
+  if (
+    values.ITS_HOSTED_GATEWAY_SOCKET !== undefined &&
+    !inSubnet(values.ITS_HOSTED_GATEWAY_EDGE_ADDRESS, values.ITS_HOSTED_EDGE_SUBNET)
+  ) {
+    throw new ConfigError([
+      {
+        variable: 'ITS_HOSTED_GATEWAY_EDGE_ADDRESS',
+        message: 'expected an address inside ITS_HOSTED_EDGE_SUBNET',
+      },
+    ]);
+  }
   return {
     api: { host: values.ITS_HOSTED_API_HOST, port: values.ITS_HOSTED_API_PORT },
     dataDir: values.ITS_HOSTED_DATA_DIR,
@@ -107,6 +136,8 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
             edgeAddress: values.ITS_HOSTED_GATEWAY_EDGE_ADDRESS,
             controlAddress: values.ITS_HOSTED_GATEWAY_CONTROL_ADDRESS,
             probePort: values.ITS_HOSTED_GATEWAY_PROBE_PORT,
+            privateBind: values.ITS_HOSTED_PRIVATE_BIND,
+            edgeSubnet: values.ITS_HOSTED_EDGE_SUBNET,
           },
   };
 }

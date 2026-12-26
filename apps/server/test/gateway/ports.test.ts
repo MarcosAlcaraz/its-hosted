@@ -64,6 +64,31 @@ describe('PortAllocator', () => {
   });
 });
 
+describe('PortAllocator.reconcile', () => {
+  it('moves every app outside the range, and none when the range has too few free ports', () => {
+    const before = allocator(20000, 20099);
+    before.assign('blog');
+    before.assign('shop');
+    before.assign('wiki');
+
+    expect(() => allocator(20001, 20002).reconcile()).toThrow(
+      expect.objectContaining({ code: 'no_free_port' }),
+    );
+    expect(store.routing.listPorts()).toEqual([
+      { app: 'blog', port: 20000 },
+      { app: 'shop', port: 20001 },
+      { app: 'wiki', port: 20002 },
+    ]);
+
+    expect(allocator(20001, 20003).reconcile()).toBe(1);
+    expect(store.routing.listPorts()).toEqual([
+      { app: 'blog', port: 20003 },
+      { app: 'shop', port: 20001 },
+      { app: 'wiki', port: 20002 },
+    ]);
+  });
+});
+
 describe('parsePortRange', () => {
   it('accepts a range within the limits', () => {
     expect(parsePortRange('20000-20099')).toEqual({ first: 20000, last: 20099 });

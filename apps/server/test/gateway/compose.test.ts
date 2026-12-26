@@ -42,6 +42,14 @@ describe('deploy/compose.yaml', () => {
       'private ports must be published on one address, never on all of them',
     ],
     [
+      'a server that does not know the published address',
+      (model) =>
+        Object.assign(model.services['server']?.environment ?? {}, {
+          ITS_HOSTED_PRIVATE_BIND: '192.0.2.10',
+        }),
+      'the private bind must be the published address',
+    ],
+    [
       'a control network with outside access',
       (model) => delete model.networks?.['control']?.internal,
       'control must be internal',

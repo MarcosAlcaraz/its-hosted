@@ -5,7 +5,9 @@ import { buildApp, type RouteModule } from './app.js';
 import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
 import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
+import { ApiError } from './errors.js';
 import { Gateway } from './gateway/gateway.js';
+import { PortAllocator } from './gateway/ports.js';
 import { ServerLock, ServerLockedError } from './lock.js';
 import { describeError, unexpectedFailure, type LogStream } from './logging.js';
 import { Store } from './store/store.js';
@@ -61,6 +63,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   try {
     store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
+    const moved = reconcilePorts(store, clock, config);
     const gateway =
       config.gateway === null
         ? null
@@ -90,6 +93,9 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       privatePorts: config.privatePorts,
       gateway,
     });
+    if (moved > 0) {
+      app.log.warn({ apps: moved }, 'apps moved to a private port inside ITS_HOSTED_PRIVATE_PORTS');
+    }
     const opened = store;
     return {
       app,
@@ -107,6 +113,26 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   } catch (error) {
     store?.close();
     lock.release();
+    throw error;
+  }
+}
+
+/**
+ * Ports outside `ITS_HOSTED_PRIVATE_PORTS` are not published, so their apps move before the gateway is rebuilt. When
+ * the range has too few free ports nothing moves and the server refuses to start, as for any invalid setting.
+ */
+function reconcilePorts(store: Store, clock: Clock, config: Config): number {
+  try {
+    return new PortAllocator(store, clock, config.privatePorts).reconcile();
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'no_free_port') {
+      throw new ConfigError([
+        {
+          variable: 'ITS_HOSTED_PRIVATE_PORTS',
+          message: 'the range has fewer free ports than apps that need one; widen it',
+        },
+      ]);
+    }
     throw error;
   }
 }

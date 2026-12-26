@@ -92,7 +92,7 @@ describe('buildCaddyConfig', () => {
 
   it('brackets an IPv6 listener address', () => {
     const config = buildCaddyConfig(
-      { ...SETTINGS, edgeAddress: 'fd00::2', controlAddress: 'fd00:1::2' },
+      { ...SETTINGS, edgeAddress: 'fd00::2', edgeSubnet: 'fd00::/64', controlAddress: 'fd00:1::2' },
       {
         apps: [
           {
@@ -127,7 +127,7 @@ describe('buildCaddyConfig', () => {
       probes: [],
     });
 
-    expect(error.message).toBe('A route path of app shop is not valid.');
+    expect(error.message).toBe('A route path is not valid.');
   });
 
   it.each([
@@ -158,5 +158,91 @@ describe('buildCaddyConfig', () => {
 
   it('refuses an admin socket that is not a plain absolute path', () => {
     expectInvalid({ apps: [], probes: [] }, { ...SETTINGS, adminSocket: '/run/admin.sock|0777' });
+  });
+
+  it.each<[keyof GatewaySettings, string, string]>([
+    ['edgeAddress', '0.0.0.0', 'The edge address must be a specific IP address.'],
+    ['edgeAddress', '::', 'The edge address must be a specific IP address.'],
+    ['edgeAddress', '0:0:0:0:0:0:0:0', 'The edge address must be a specific IP address.'],
+    ['controlAddress', '0.0.0.0', 'The control address must be a specific IP address.'],
+    ['controlAddress', '::', 'The control address must be a specific IP address.'],
+    ['controlAddress', '::ffff:0.0.0.0', 'The control address must be a specific IP address.'],
+    ['privateBind', '0.0.0.0', 'The private bind address must be a specific IP address.'],
+    ['privateBind', '::', 'The private bind address must be a specific IP address.'],
+  ])(
+    'refuses the unspecified %s %s, which would listen on every interface',
+    (field, value, text) => {
+      const error = expectInvalid({ apps: [], probes: [] }, { ...SETTINGS, [field]: value });
+
+      expect(error.message).toBe(text);
+    },
+  );
+
+  it('refuses an edge address outside the edge subnet', () => {
+    expectInvalid({ apps: [], probes: [] }, { ...SETTINGS, edgeSubnet: '10.9.0.0/24' });
+  });
+
+  it('closes connections from the edge subnet first when the private bind is not loopback', () => {
+    const state = {
+      apps: [
+        {
+          app: 'blog',
+          port: 20000,
+          routes: [{ path: '/', upstream: upstream('blog', 'r1', 'web', 80) }],
+        },
+      ],
+      probes: [],
+    };
+
+    const lan = buildCaddyConfig({ ...SETTINGS, privateBind: '192.168.1.20' }, state);
+    const loopback = buildCaddyConfig(SETTINGS, state);
+
+    expect(lan.apps.http.servers['app-blog']?.routes[0]).toEqual({
+      match: [{ remote_ip: { ranges: ['10.237.10.0/24'] } }],
+      handle: [{ handler: 'static_response', abort: true }],
+      terminal: true,
+    });
+    expect(lan.apps.http.servers['app-blog']?.routes.slice(1)).toEqual(
+      loopback.apps.http.servers['app-blog']?.routes,
+    );
+    expect(JSON.stringify(loopback)).not.toContain('remote_ip');
+  });
+
+  it('never names apps, releases or services in its errors', () => {
+    // Valid names can still carry something the client should not see repeated.
+    const app = 'token-sk-live-4242';
+    const release = 'password-hunter2';
+    const service = 'apikey-abcdef';
+    const route = { path: '/', upstream: upstream(app, release, service, 80) };
+    const probe = { release, service, upstream: upstream(app, release, service, 80) };
+    const errors = [
+      expectInvalid({ apps: [{ app, port: 20000, routes: [route, route] }], probes: [] }),
+      expectInvalid({
+        apps: [
+          { app, port: 20000, routes: [route] },
+          { app, port: 20001, routes: [route] },
+        ],
+        probes: [],
+      }),
+      expectInvalid({
+        apps: [
+          { app, port: 20000, routes: [route] },
+          { app: `${app}-2`, port: 20000, routes: [route] },
+        ],
+        probes: [],
+      }),
+      expectInvalid({ apps: [{ app, port: 0, routes: [route] }], probes: [] }),
+      expectInvalid({
+        apps: [{ app, port: 20000, routes: [{ ...route, path: '/{x}' }] }],
+        probes: [],
+      }),
+      expectInvalid({ apps: [], probes: [probe, probe] }),
+      expectInvalid({ apps: [], probes: [{ ...probe, upstream: { host: 'server', port: 80 } }] }),
+      expectInvalid({ apps: [], probes: [{ ...probe, upstream: { ...probe.upstream, port: 0 } }] }),
+    ];
+
+    for (const error of errors) {
+      for (const name of [app, release, service]) expect(error.message).not.toContain(name);
+    }
   });
 });

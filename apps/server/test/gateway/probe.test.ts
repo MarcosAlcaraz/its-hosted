@@ -6,6 +6,7 @@ import {
   fetchGet,
   type HttpGet,
   type ProbeAnswer,
+  type ProbeResult,
   type RunState,
 } from '../../src/gateway/probe.js';
 import { fakeTimer, type FakeTimer } from '../helpers.js';
@@ -78,7 +79,7 @@ describe('Prober.http', () => {
       healthy: false,
       elapsedMs: 30_000,
       last: { kind: 'status', status: 500 },
-      message: 'Service api did not become healthy within 30 seconds. Last answer: HTTP 500.',
+      message: 'The service did not become healthy within 30 seconds. Last answer: HTTP 500.',
     });
     expect(http.times.at(-1)).toBeLessThan(30_000);
   });
@@ -97,7 +98,7 @@ describe('Prober.http', () => {
 
     expect(result).toMatchObject({ healthy: false, last: { kind: 'connection' } });
     expect(result.healthy === false && result.message).toBe(
-      `Service web did not become healthy within 30 seconds. Last attempt: ${text}.`,
+      `The service did not become healthy within 30 seconds. Last attempt: ${text}.`,
     );
   });
 
@@ -132,60 +133,163 @@ describe('Prober.http', () => {
     expect(http.urls[0]).toBe('http://10.237.11.2:8480/probe/r7/web/');
   });
 
-  it('refuses a health path that is not a plain path', async () => {
+  it('refuses a health path that is not a plain path, without naming the service', async () => {
     const timer = fakeTimer({ auto: true });
 
-    await expect(
-      prober(timer, scripted(timer, [status(200)]).get).http({
-        release: 'r7',
-        service: 'web',
-        health: '/../x',
-      }),
-    ).rejects.toMatchObject({ code: 'GATEWAY_INVALID_CONFIG' });
+    const error = await prober(timer, scripted(timer, [status(200)]).get)
+      .http({ release: 'r7', service: 'password-hunter2', health: '/../x' })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: 'GATEWAY_INVALID_CONFIG' });
+    expect((error as Error).message).not.toContain('hunter2');
+  });
+
+  it('does not count an answer that arrives after the limit', async () => {
+    const timer = fakeTimer({ auto: true });
+    // Ignores its time limit and answers late.
+    const get: HttpGet = async () => {
+      await timer.sleep(31_000);
+      return status(200);
+    };
+
+    const result = await prober(timer, get).http({ release: 'r7', service: 'api' });
+
+    expect(result).toMatchObject({
+      healthy: false,
+      last: { kind: 'connection', error: 'timeout' },
+    });
   });
 });
 
 describe('Prober.running (services without a port)', () => {
-  function states(sequence: RunState[]): () => Promise<RunState> {
-    return async () => {
-      const next = sequence.length > 1 ? sequence.shift() : sequence[0];
-      if (next === undefined) throw new Error('No state scripted.');
-      return next;
-    };
-  }
   const running: RunState = { state: 'running', exitCode: null, restartCount: 0 };
 
-  it('passes once the service has run for 10 seconds', async () => {
-    const timer = fakeTimer({ auto: true });
+  interface Inspector {
+    inspect: (signal: AbortSignal) => Promise<RunState>;
+    /** Time of each inspection, in milliseconds since the start. */
+    times: number[];
+    signals: AbortSignal[];
+  }
 
-    const result = await prober(timer, fetchGet).running({
-      service: 'worker',
-      inspect: states([running]),
-    });
+  /** Reports the states in order; the last one repeats. A number delays that report by so many milliseconds. */
+  function inspector(timer: FakeTimer, sequence: (RunState | number)[]): Inspector {
+    const start = timer.now().getTime();
+    const times: number[] = [];
+    const signals: AbortSignal[] = [];
+    const inspect = async (signal: AbortSignal): Promise<RunState> => {
+      times.push(timer.now().getTime() - start);
+      signals.push(signal);
+      let next = sequence.length > 1 ? sequence.shift() : sequence[0];
+      if (typeof next === 'number') {
+        // Docker answers late, and ignores the signal.
+        await timer.sleep(next);
+        next = sequence.length > 1 ? sequence.shift() : sequence[0];
+      }
+      if (next === undefined || typeof next === 'number') throw new Error('No state scripted.');
+      return next;
+    };
+    return { inspect, times, signals };
+  }
+
+  /** Lets the probe run, moving the fake time forward whenever it waits. */
+  async function drive<T>(timer: FakeTimer, promise: Promise<T>, stepMs = 500): Promise<T> {
+    let settled = false;
+    void promise.finally(() => (settled = true)).catch(() => {});
+    for (let guard = 0; guard < 10_000; guard++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (settled) return promise;
+      timer.advance(stepMs);
+    }
+    throw new Error('The probe never ended.');
+  }
+
+  function probe(timer: FakeTimer, inspect: Inspector['inspect']): Promise<ProbeResult> {
+    return prober(timer, fetchGet).running({ service: 'worker', inspect });
+  }
+
+  it('passes once the service has run for 10 seconds', async () => {
+    const timer = fakeTimer();
+    const docker = inspector(timer, [running]);
+
+    const result = await drive(timer, probe(timer, docker.inspect));
 
     expect(result).toEqual({ healthy: true, service: 'worker', elapsedMs: 10_000 });
   });
 
-  it('fails when the service stops before 10 seconds', async () => {
-    const timer = fakeTimer({ auto: true });
-    const inspect = states([running, running, { state: 'exited', exitCode: 1, restartCount: 0 }]);
+  it('fails when the service stops before 10 seconds, without naming it', async () => {
+    const timer = fakeTimer();
+    const docker = inspector(timer, [
+      running,
+      running,
+      { state: 'exited', exitCode: 1, restartCount: 0 },
+    ]);
 
-    const result = await prober(timer, fetchGet).running({ service: 'worker', inspect });
+    const result = await drive(
+      timer,
+      prober(timer, fetchGet).running({ service: 'password-hunter2', inspect: docker.inspect }),
+    );
 
     expect(result).toMatchObject({
       healthy: false,
+      service: 'password-hunter2',
       elapsedMs: 2_000,
-      message: 'Service worker stopped (exited, exit code 1) before it had run for 10 seconds.',
+      message: 'The service stopped (exited, exit code 1) before it had run for 10 seconds.',
     });
   });
 
   it('fails when Docker restarted the service in between', async () => {
-    const timer = fakeTimer({ auto: true });
-    const inspect = states([running, { ...running, restartCount: 1 }]);
+    const timer = fakeTimer();
+    const docker = inspector(timer, [running, { ...running, restartCount: 1 }]);
 
-    const result = await prober(timer, fetchGet).running({ service: 'worker', inspect });
+    const result = await drive(timer, probe(timer, docker.inspect));
 
     expect(result).toMatchObject({ healthy: false, last: { kind: 'restarted' } });
+  });
+
+  it('gives up on an inspection that never answers at the total limit, and cancels it', async () => {
+    const timer = fakeTimer();
+    const inspect = (signal: AbortSignal): Promise<RunState> => {
+      signals.push(signal);
+      return new Promise(() => {});
+    };
+    const signals: AbortSignal[] = [];
+
+    const result = await drive(timer, probe(timer, inspect));
+
+    expect(result).toMatchObject({
+      healthy: false,
+      elapsedMs: 30_000,
+      last: { kind: 'no_state' },
+      message: 'Docker did not report the state of the service within 30 seconds.',
+    });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it('does not take a late first report as 10 seconds of running', async () => {
+    const timer = fakeTimer();
+    // The first report takes 11 seconds: the service may have started just before it.
+    const docker = inspector(timer, [11_000, running]);
+
+    const result = await drive(timer, probe(timer, docker.inspect));
+
+    expect(result).toEqual({ healthy: true, service: 'worker', elapsedMs: 21_000 });
+    expect(docker.times.at(-1)).toBe(21_000);
+  });
+
+  it('does not count a report that arrives after the limit', async () => {
+    const timer = fakeTimer();
+    const start = timer.now().getTime();
+    const inspect = async (): Promise<RunState> => {
+      // The report that would complete 25 seconds of running arrives after the 30-second limit.
+      if (timer.now().getTime() - start >= 25_000) timer.advance(6_000);
+      return running;
+    };
+    const slow = new Prober({ settings: SETTINGS, timer, limitMs: 30_000, runningMs: 25_000 });
+
+    const result = await drive(timer, slow.running({ service: 'worker', inspect }));
+
+    expect(result).toMatchObject({ healthy: false, last: { kind: 'no_state' } });
   });
 });
 

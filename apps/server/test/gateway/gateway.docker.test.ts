@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -34,12 +35,29 @@ const HELPER_LABEL = 'its-hosted.test';
 const docker = new Docker();
 const run = promisify(execFile);
 
+/** An address of the host other than loopback, as a LAN or Tailscale address would be. */
+function hostAddress(): string {
+  for (const [name, entries] of Object.entries(networkInterfaces())) {
+    if (/^(lo|docker|br-|veth)/.test(name)) continue;
+    const entry = entries?.find((address) => address.family === 'IPv4' && !address.internal);
+    if (entry !== undefined) return entry.address;
+  }
+  throw new Error('The Docker tests need a host address other than loopback.');
+}
+
+// Private ports are published on a host address that apps can reach, unlike loopback.
+const PRIVATE_BIND = hostAddress();
+
 function compose(...args: string[]): Promise<{ stdout: string }> {
   return run(
     'docker',
     ['compose', '--env-file', '/dev/null', '-p', PROJECT, '-f', COMPOSE, ...args],
     {
-      env: { ...process.env, ITS_HOSTED_PRIVATE_PORTS: PRIVATE_PORTS },
+      env: {
+        ...process.env,
+        ITS_HOSTED_PRIVATE_PORTS: PRIVATE_PORTS,
+        ITS_HOSTED_PRIVATE_BIND: PRIVATE_BIND,
+      },
       maxBuffer: 16 * 1024 * 1024,
     },
   );
@@ -129,10 +147,10 @@ const check = (target) => new Promise((resolve) => {
 Promise.all(process.argv.slice(1).map(check)).then((lines) => console.log(lines.join('\\n')));
 `;
 
-/** Prints `{ status, gateway, body }` for a GET request. */
+/** Prints `{ status, gateway, body }` for a GET request, or `{ error }` when it gets no answer within 5 seconds. */
 const GET_SCRIPT = `
 const http = require('node:http');
-http.get(process.argv[1], (response) => {
+const request = http.get(process.argv[1], (response) => {
   let body = '';
   response.setEncoding('utf8');
   response.on('data', (chunk) => (body += chunk));
@@ -141,7 +159,9 @@ http.get(process.argv[1], (response) => {
     gateway: response.headers['${GATEWAY_HEADER.toLowerCase()}'] ?? null,
     body: body.trim(),
   })));
-}).on('error', (error) => process.stdout.write(JSON.stringify({ error: String(error.code) })));
+});
+request.setTimeout(5000, () => request.destroy(Object.assign(new Error('timeout'), { code: 'TIMEOUT' })));
+request.on('error', (error) => process.stdout.write(JSON.stringify({ error: String(error.code) })));
 `;
 
 function connectResults(output: string): Record<string, string> {
@@ -259,11 +279,42 @@ describe('gateway from deploy/compose.yaml', () => {
     expect(JSON.parse(running.body)).toEqual(config);
   });
 
-  it('serves the private port on 127.0.0.1 and sends /api/users to the /api service with its path', async () => {
-    const base = `http://127.0.0.1:${APP_PORT}`;
+  it('serves the private port on the private bind only and sends /api/users to the /api service with its path', async () => {
+    const base = `http://${PRIVATE_BIND}:${APP_PORT}`;
 
+    expect(settings.privateBind).toBe(PRIVATE_BIND);
     expect(await (await fetch(`${base}/api/users`)).text()).toBe('api-users\n');
     expect(await (await fetch(`${base}/`)).text()).toBe('web\n');
+    await expect(fetch(`http://127.0.0.1:${APP_PORT}/`)).rejects.toThrow();
+  });
+
+  it('gives an app no answer on the published private address, while a client of the host gets one', async () => {
+    const target = `http://${PRIVATE_BIND}:${APP_PORT}/`;
+    // An app of another release network, created by the engine with the app policy, as any app would be.
+    const other = await engine.createNetwork({ app: 'blog', release: 'b1' });
+    let intruder: ContainerSummary | undefined;
+    try {
+      intruder = await engine.createService({
+        app: 'blog',
+        release: 'b1',
+        service: 'intruder',
+        image: NODE,
+        command: ['node', '-e', GET_SCRIPT, target],
+      });
+      await engine.startContainer(intruder.id);
+      await docker.getContainer(intruder.id).wait();
+      const fromApp = demux(
+        await docker.getContainer(intruder.id).logs({ stdout: true, stderr: true }),
+      );
+
+      // The authorized client: a process on the host, like a device on the LAN or the tailnet.
+      expect(await (await fetch(target)).text()).toBe('web\n');
+      // Closed by the gateway, or dropped by Docker: either way the app gets no answer.
+      expect(JSON.parse(fromApp)).toEqual({ error: expect.any(String) });
+    } finally {
+      if (intruder !== undefined) await docker.getContainer(intruder.id).remove({ force: true });
+      await engine.removeNetwork(other.id);
+    }
   });
 
   it('probes a release through the control listener', async () => {

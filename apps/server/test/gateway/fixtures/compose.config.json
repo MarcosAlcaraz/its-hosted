@@ -1,5 +1,5 @@
 {
-  "source": "5418a01c39c9dca12f249f86fd2c87b0fbdcdb13b97c2ab1344a06e3499b94e5",
+  "source": "13701291a081f58547e501957a69fc70d1bcd7e5a089ba050bf1dd47ee2fe299",
   "config": {
     "name": "its-hosted",
     "networks": {
@@ -783,10 +783,12 @@
           "ITS_HOSTED_API_HOST": "0.0.0.0",
           "ITS_HOSTED_API_PORT": "8470",
           "ITS_HOSTED_DATA_DIR": "/var/lib/its-hosted",
+          "ITS_HOSTED_EDGE_SUBNET": "10.237.10.0/24",
           "ITS_HOSTED_GATEWAY_CONTROL_ADDRESS": "10.237.11.2",
           "ITS_HOSTED_GATEWAY_EDGE_ADDRESS": "10.237.10.2",
           "ITS_HOSTED_GATEWAY_PROBE_PORT": "8480",
           "ITS_HOSTED_GATEWAY_SOCKET": "/run/its-hosted-gateway/admin.sock",
+          "ITS_HOSTED_PRIVATE_BIND": "127.0.0.1",
           "ITS_HOSTED_PRIVATE_PORTS": "20000-20099"
         },
         "image": "its-hosted/server:dev",

@@ -1,4 +1,4 @@
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { CONTAINER_NAME_PATTERN } from '../engine/policy.js';
 import { NAME_PATTERN } from '../engine/spec.js';
 import { invalidConfig } from './errors.js';
@@ -26,6 +26,13 @@ export interface GatewaySettings {
   /** Caddy's address on the `control` network. The probe listener binds to it. */
   controlAddress: string;
   probePort: number;
+  /**
+   * The host address where Docker publishes the private ports (`ITS_HOSTED_PRIVATE_BIND`). Apps cannot reach the
+   * host's loopback, but they can reach any other host address.
+   */
+  privateBind: string;
+  /** Subnet of the `edge` network, in CIDR notation. It contains `edgeAddress`. */
+  edgeSubnet: string;
 }
 
 /** A service container. `host` is its container name, which is unique across release networks. */
@@ -72,8 +79,13 @@ export interface CaddyServer {
   errors?: { routes: CaddyRoute[] };
 }
 
+export interface CaddyMatcher {
+  path?: string[];
+  remote_ip?: { ranges: string[] };
+}
+
 export interface CaddyRoute {
-  match?: { path: string[] }[];
+  match?: CaddyMatcher[];
   handle: CaddyHandler[];
   terminal?: true;
 }
@@ -102,6 +114,57 @@ export function isAdminSocketPath(path: string): boolean {
   return SOCKET_PATTERN.test(path) && !path.split('/').some((part) => part === '..');
 }
 
+const UNSPECIFIED = new BlockList();
+UNSPECIFIED.addAddress('0.0.0.0', 'ipv4');
+UNSPECIFIED.addAddress('::', 'ipv6');
+UNSPECIFIED.addAddress('::ffff:0.0.0.0', 'ipv6');
+
+const LOOPBACK = new BlockList();
+LOOPBACK.addSubnet('127.0.0.0', 8, 'ipv4');
+LOOPBACK.addAddress('::1', 'ipv6');
+LOOPBACK.addSubnet('::ffff:127.0.0.0', 104, 'ipv6');
+
+function family(address: string): 'ipv4' | 'ipv6' | undefined {
+  const version = isIP(address);
+  return version === 4 ? 'ipv4' : version === 6 ? 'ipv6' : undefined;
+}
+
+/**
+ * An address a listener can bind to: a valid IP address that is not unspecified. `0.0.0.0` and `::` mean every
+ * interface, which would include the app networks the gateway joins.
+ */
+export function isListenerAddress(address: string): boolean {
+  const type = family(address);
+  return type !== undefined && !UNSPECIFIED.check(address, type);
+}
+
+export function isLoopback(address: string): boolean {
+  const type = family(address);
+  return type !== undefined && LOOPBACK.check(address, type);
+}
+
+/** Reads `address/prefix`. Returns undefined for anything else. */
+export function parseSubnet(
+  text: string,
+): { address: string; prefix: number; type: 'ipv4' | 'ipv6' } | undefined {
+  const match = /^([0-9A-Fa-f.:]+)\/(\d{1,3})$/.exec(text);
+  if (match === null) return undefined;
+  const address = match[1] ?? '';
+  const prefix = Number(match[2]);
+  const type = family(address);
+  if (type === undefined || prefix > (type === 'ipv4' ? 32 : 128)) return undefined;
+  return { address, prefix, type };
+}
+
+export function inSubnet(address: string, subnet: string): boolean {
+  const parsed = parseSubnet(subnet);
+  const type = family(address);
+  if (parsed === undefined || type !== parsed.type) return false;
+  const list = new BlockList();
+  list.addSubnet(parsed.address, parsed.prefix, parsed.type);
+  return list.check(address, type);
+}
+
 function isPort(value: number): boolean {
   return Number.isInteger(value) && value >= 1 && value <= 65_535;
 }
@@ -116,6 +179,9 @@ function hostPort(address: string, port: number): string {
  *
  * - Each app with routes gets a listener on its private port, bound to the edge address only. Routes are tried from
  *   the longest path to the shortest, and the path is forwarded unchanged. Without a `/` route, other paths get 404.
+ * - When the private ports are published on an address other than loopback, apps can reach that address. Docker
+ *   masquerades their traffic behind the edge network's own address, so connections from the edge subnet are closed
+ *   without an answer. Clients on the LAN or the tailnet keep their own address and are served.
  * - The probe listener binds to the control address only. Its own answers carry `GATEWAY_HEADER`.
  * - The admin API stays on its Unix socket: a configuration without `admin` would move it to a TCP port.
  *
@@ -128,12 +194,10 @@ export function buildCaddyConfig(settings: GatewaySettings, state: GatewayState)
   const ports = new Set<number>();
   for (const app of [...state.apps].sort((a, b) => compare(a.app, b.app))) {
     if (!NAME_PATTERN.test(app.app)) throw invalidConfig('An app name is not valid.');
-    if (apps.has(app.app)) throw invalidConfig(`App ${app.app} appears twice.`);
+    if (apps.has(app.app)) throw invalidConfig('An app appears twice.');
     apps.add(app.app);
-    if (!isPort(app.port)) throw invalidConfig(`The private port of app ${app.app} is not valid.`);
-    if (ports.has(app.port)) {
-      throw invalidConfig(`The private port of app ${app.app} is used by another app.`);
-    }
+    if (!isPort(app.port)) throw invalidConfig('The private port of an app is not valid.');
+    if (ports.has(app.port)) throw invalidConfig('Two apps have the same private port.');
     ports.add(app.port);
     if (app.routes.length === 0) continue;
     servers[APP_SERVER_PREFIX + app.app] = appServer(settings, app);
@@ -149,19 +213,29 @@ function checkSettings(settings: GatewaySettings): void {
   if (!isAdminSocketPath(settings.adminSocket)) {
     throw invalidConfig('The admin socket must be an absolute path of plain characters.');
   }
-  if (isIP(settings.edgeAddress) === 0) throw invalidConfig('The edge address is not valid.');
-  if (isIP(settings.controlAddress) === 0) throw invalidConfig('The control address is not valid.');
+  // An unspecified address would make Caddy listen on every interface, the app networks included.
+  if (!isListenerAddress(settings.edgeAddress)) {
+    throw invalidConfig('The edge address must be a specific IP address.');
+  }
+  if (!isListenerAddress(settings.controlAddress)) {
+    throw invalidConfig('The control address must be a specific IP address.');
+  }
   if (!isPort(settings.probePort)) throw invalidConfig('The probe port is not valid.');
+  if (!isListenerAddress(settings.privateBind)) {
+    throw invalidConfig('The private bind address must be a specific IP address.');
+  }
+  if (!inSubnet(settings.edgeAddress, settings.edgeSubnet)) {
+    throw invalidConfig('The edge address must be inside the edge subnet.');
+  }
 }
 
 function appServer(settings: GatewaySettings, app: AppRoutes): CaddyServer {
   const paths = new Set<string>();
   for (const route of app.routes) {
-    if (!isRoutePath(route.path))
-      throw invalidConfig(`A route path of app ${app.app} is not valid.`);
-    if (paths.has(route.path)) throw invalidConfig(`App ${app.app} has a route path twice.`);
+    if (!isRoutePath(route.path)) throw invalidConfig('A route path is not valid.');
+    if (paths.has(route.path)) throw invalidConfig('An app has the same route path twice.');
     paths.add(route.path);
-    checkUpstream(route.upstream, `a route of app ${app.app}`);
+    checkUpstream(route.upstream, 'a route');
   }
   // Longest prefix first: `/api/users` reaches `/api` before `/`.
   const sorted = [...app.routes].sort(
@@ -174,6 +248,14 @@ function appServer(settings: GatewaySettings, app: AppRoutes): CaddyServer {
   }));
   if (!paths.has('/')) {
     routes.push({ handle: [{ handler: 'static_response', status_code: 404 }], terminal: true });
+  }
+  if (!isLoopback(settings.privateBind)) {
+    // Apps reach the published address through Docker's NAT, which gives them the edge network's address.
+    routes.unshift({
+      match: [{ remote_ip: { ranges: [settings.edgeSubnet] } }],
+      handle: [{ handler: 'static_response', abort: true }],
+      terminal: true,
+    });
   }
   return {
     listen: [hostPort(settings.edgeAddress, app.port)],
@@ -189,9 +271,9 @@ function probeServer(settings: GatewaySettings, probes: readonly ProbeTarget[]):
       throw invalidConfig('A probe target names a release or service that is not valid.');
     }
     const key = `${probe.release}/${probe.service}`;
-    if (keys.has(key)) throw invalidConfig(`Probe target ${key} appears twice.`);
+    if (keys.has(key)) throw invalidConfig('Two probe targets have the same release and service.');
     keys.add(key);
-    checkUpstream(probe.upstream, `probe target ${key}`);
+    checkUpstream(probe.upstream, 'a probe target');
   }
   const sorted = [...probes].sort(
     (a, b) => compare(a.release, b.release) || compare(a.service, b.service),

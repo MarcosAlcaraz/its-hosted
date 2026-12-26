@@ -21,13 +21,13 @@ Set them in the environment or in an env file next to `compose.yaml`. Every sett
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ITS_HOSTED_PRIVATE_BIND` | `127.0.0.1` | Address where private ports are published. Usually a LAN or Tailscale address of the server. |
-| `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Range of private ports, at most 1000. Changing it means restarting the gateway. |
+| `ITS_HOSTED_PRIVATE_BIND` | `127.0.0.1` | Address where private ports are published. Usually a LAN or Tailscale IPv4 address of the server. `0.0.0.0` and `::` are refused. |
+| `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Range of private ports, at most 1000. Changing it means restarting the gateway and the server. At start, apps outside the new range move to free ports in it; if there are not enough, the server refuses to start and moves none. |
 | `ITS_HOSTED_API_PORT` | `8470` | Port of the API on the server's `127.0.0.1`. |
 | `ITS_HOSTED_EDGE_SUBNET` | `10.237.10.0/24` | Subnet of the `edge` network (published gateway listeners). |
 | `ITS_HOSTED_CONTROL_SUBNET` | `10.237.11.0/24` | Subnet of the `control` network (server and probe listener). |
-| `ITS_HOSTED_GATEWAY_EDGE_ADDRESS` | `10.237.10.2` | Gateway address on `edge`. It must be inside the edge subnet. |
-| `ITS_HOSTED_GATEWAY_CONTROL_ADDRESS` | `10.237.11.2` | Gateway address on `control`. It must be inside the control subnet. |
+| `ITS_HOSTED_GATEWAY_EDGE_ADDRESS` | `10.237.10.2` | Gateway address on `edge`. It must be inside the edge subnet. `0.0.0.0` and `::` are refused. |
+| `ITS_HOSTED_GATEWAY_CONTROL_ADDRESS` | `10.237.11.2` | Gateway address on `control`. It must be inside the control subnet. `0.0.0.0` and `::` are refused. |
 | `ITS_HOSTED_SERVER_IMAGE` | `its-hosted/server:dev` | Server image. |
 
 Change the subnets only if they clash with a network you already use.
@@ -40,5 +40,8 @@ Change the subnets only if they clash with a network you already use.
 - Its admin API is a Unix socket in a volume that only the server and the gateway mount.
 - The server loads the whole gateway configuration at start and checks it every 10 seconds. If the gateway restarts
   empty, the server loads the routes of every running app again.
-- If `ITS_HOSTED_PRIVATE_BIND` is a LAN address, apps can reach private ports like any other device on that LAN.
-  Restricting the outgoing traffic of apps is planned for milestone 3.
+- When `ITS_HOSTED_PRIVATE_BIND` is a LAN or Tailscale address, apps could reach it too. Docker sends their traffic
+  through its NAT, so it reaches the gateway from the `edge` network's own address. The gateway closes every
+  connection from the edge subnet without an answer, while devices on the LAN or the tailnet keep their own address
+  and are served. With an IPv6 bind, Docker forwards every client from that address, so nothing is served: use an
+  IPv4 address.

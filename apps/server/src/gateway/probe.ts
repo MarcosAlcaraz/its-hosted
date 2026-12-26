@@ -9,7 +9,7 @@ import {
   isRoutePath,
   type GatewaySettings,
 } from './config.js';
-import { invalidConfig } from './errors.js';
+import { GatewayError, invalidConfig } from './errors.js';
 
 /** What one HTTP request through the probe listener gave. */
 export type ProbeAnswer =
@@ -65,7 +65,8 @@ export interface HttpCheck {
 /** A service without a port: it must keep running. */
 export interface RunningCheck {
   service: string;
-  inspect: () => Promise<RunState>;
+  /** Reads the container's state. It should stop when `signal` aborts; the probe stops waiting for it anyway. */
+  inspect: (signal: AbortSignal) => Promise<RunState>;
 }
 
 /** The last thing a failed probe saw. */
@@ -77,6 +78,8 @@ export type LastResult =
     }
   | { kind: 'stopped'; state: ContainerState; exitCode: number | null }
   | { kind: 'restarted' }
+  /** Docker did not report the container's state before the time limit. */
+  | { kind: 'no_state' }
   | { kind: 'none' };
 
 export type ProbeResult =
@@ -139,7 +142,7 @@ export class Prober {
       throw invalidConfig('A probe names a release or service that is not valid.');
     }
     if (check.health !== undefined && !isRoutePath(check.health)) {
-      throw invalidConfig(`The health path of service ${check.service} is not valid.`);
+      throw invalidConfig('The health path is not valid.');
     }
     const url = `${this.#base}/${check.release}/${check.service}${check.health ?? '/'}`;
     const started = this.#now();
@@ -153,6 +156,12 @@ export class Prober {
         signal,
         timeoutMs: Math.min(this.#attemptTimeoutMs, remaining),
       });
+      signal.throwIfAborted();
+      if (this.#now() > deadline) {
+        // An answer after the limit does not count.
+        last = { kind: 'connection', error: 'timeout' };
+        break;
+      }
       if (answer.kind === 'failed') {
         last = {
           kind: 'connection',
@@ -175,7 +184,11 @@ export class Prober {
     return this.#unhealthy(check.service, started, last);
   }
 
-  /** Probes a service without a port: it passes once it has kept running, without restarts, for `runningMs`. */
+  /**
+   * Probes a service without a port: it passes once it has kept running, without restarts, for `runningMs`. The time
+   * counts from when the first report of a running container arrived, up to when the last report was asked for, so a
+   * slow answer from Docker never shortens it. Every report must arrive within the total time limit.
+   */
   async running(
     check: RunningCheck,
     signal: AbortSignal = new AbortController().signal,
@@ -185,10 +198,13 @@ export class Prober {
     }
     const started = this.#now();
     const deadline = started + this.#limitMs;
-    let restarts: number | undefined;
+    let first: { at: number; restarts: number } | undefined;
     for (;;) {
       signal.throwIfAborted();
-      const current = await check.inspect();
+      const asked = this.#now();
+      const current = await this.#inspect(check, deadline, signal);
+      if (current === undefined)
+        return this.#unhealthy(check.service, started, { kind: 'no_state' });
       if (current.state !== 'running') {
         const last: LastResult = {
           kind: 'stopped',
@@ -197,17 +213,59 @@ export class Prober {
         };
         return this.#unhealthy(check.service, started, last);
       }
-      restarts ??= current.restartCount;
-      if (current.restartCount !== restarts) {
+      if (first === undefined) {
+        first = { at: this.#now(), restarts: current.restartCount };
+      } else if (current.restartCount !== first.restarts) {
         return this.#unhealthy(check.service, started, { kind: 'restarted' });
       }
-      const elapsed = this.#now() - started;
-      if (elapsed >= this.#runningMs) {
-        return { healthy: true, service: check.service, elapsedMs: elapsed };
+      if (asked - first.at >= this.#runningMs) {
+        return { healthy: true, service: check.service, elapsedMs: this.#now() - started };
       }
-      const wait = Math.min(this.#intervalMs, this.#runningMs - elapsed, deadline - this.#now());
-      if (wait <= 0) return this.#unhealthy(check.service, started, { kind: 'none' });
-      await this.#timer.sleep(wait, signal);
+      // The next report is asked for after the pause, or as soon as the service has run long enough.
+      const wait = Math.max(
+        0,
+        Math.min(this.#intervalMs, first.at + this.#runningMs - this.#now()),
+      );
+      if (this.#now() + wait >= deadline) {
+        return this.#unhealthy(check.service, started, { kind: 'none' });
+      }
+      if (wait > 0) await this.#timer.sleep(wait, signal);
+    }
+  }
+
+  /**
+   * One inspection, limited to the time left before `deadline`. Returns undefined when it does not answer in time;
+   * the inspection is then cancelled through its signal.
+   */
+  async #inspect(
+    check: RunningCheck,
+    deadline: number,
+    signal: AbortSignal,
+  ): Promise<RunState | undefined> {
+    const remaining = deadline - this.#now();
+    if (remaining <= 0) return undefined;
+    const attempt = new AbortController();
+    const forward = (): void => attempt.abort(signal.reason);
+    signal.addEventListener('abort', forward, { once: true });
+    try {
+      const timedOut = this.#timer.sleep(remaining, attempt.signal).then(
+        () => undefined,
+        () => undefined,
+      );
+      const result = await Promise.race([check.inspect(attempt.signal), timedOut]).catch(
+        (error: unknown) => {
+          signal.throwIfAborted();
+          throw error;
+        },
+      );
+      signal.throwIfAborted();
+      // A report that arrives after the limit does not count.
+      if (result === undefined || this.#now() > deadline) return undefined;
+      return result;
+    } finally {
+      signal.removeEventListener('abort', forward);
+      // Ends the inspection or the timeout, whichever is still waiting.
+      attempt.abort(new GatewayError('GATEWAY_STOPPED', 'The probe ended.'));
     }
   }
 
@@ -217,7 +275,7 @@ export class Prober {
       service,
       elapsedMs: this.#now() - started,
       last,
-      message: describeFailure(service, last, this.#limitMs, this.#runningMs),
+      message: describeFailure(last, this.#limitMs, this.#runningMs),
     };
   }
 
@@ -238,26 +296,26 @@ function seconds(ms: number): string {
   return `${value} second${value === 1 ? '' : 's'}`;
 }
 
-/** Fixed text with the declared service name, the state Docker reports and numbers. */
-export function describeFailure(
-  service: string,
-  last: LastResult,
-  limitMs: number,
-  runningMs: number,
-): string {
+/**
+ * Fixed text with the state Docker reports and numbers. The service is named by the result's `service` field, never in
+ * the text.
+ */
+export function describeFailure(last: LastResult, limitMs: number, runningMs: number): string {
   const running = seconds(runningMs);
   switch (last.kind) {
     case 'stopped': {
       const code = last.exitCode === null ? '' : `, exit code ${last.exitCode}`;
-      return `Service ${service} stopped (${last.state}${code}) before it had run for ${running}.`;
+      return `The service stopped (${last.state}${code}) before it had run for ${running}.`;
     }
     case 'restarted':
-      return `Service ${service} restarted before it had run for ${running}.`;
+      return `The service restarted before it had run for ${running}.`;
+    case 'no_state':
+      return `Docker did not report the state of the service within ${seconds(limitMs)}.`;
     case 'status':
-      return `Service ${service} did not become healthy within ${seconds(limitMs)}. Last answer: HTTP ${last.status}.`;
+      return `The service did not become healthy within ${seconds(limitMs)}. Last answer: HTTP ${last.status}.`;
     case 'connection':
-      return `Service ${service} did not become healthy within ${seconds(limitMs)}. Last attempt: ${CONNECTION_TEXT[last.error]}.`;
+      return `The service did not become healthy within ${seconds(limitMs)}. Last attempt: ${CONNECTION_TEXT[last.error]}.`;
     case 'none':
-      return `Service ${service} could not be checked within ${seconds(limitMs)}.`;
+      return `The service could not be checked within ${seconds(limitMs)}.`;
   }
 }

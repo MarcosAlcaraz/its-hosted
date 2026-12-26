@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Timer } from '../clock.js';
-import { NAME_PATTERN } from '../engine/spec.js';
 import type { Store } from '../store/store.js';
 import type { GatewayAdmin } from './admin.js';
 import {
@@ -11,7 +10,7 @@ import {
   type ProbeTarget,
   type Route,
 } from './config.js';
-import { GatewayError } from './errors.js';
+import { GatewayError, invalidConfig } from './errors.js';
 
 /** How often the server checks that Caddy still runs its configuration, for example after Caddy restarted. */
 export const DEFAULT_CHECK_INTERVAL_MS = 10_000;
@@ -28,8 +27,9 @@ export interface GatewayOptions {
 
 /**
  * The Caddy gateway. Its whole configuration is built from the stored routes and the current probe targets and loaded
- * in one request, so switching versions is atomic and a restart rebuilds the same state. Loads run one at a time, in
- * call order, and each one reads the state when it runs, so the last change always wins.
+ * in one request, so switching versions is atomic and a restart rebuilds the same state. Loads and changes run one at
+ * a time, in call order, and each one reads the state when it runs, so the last change always wins. A change is
+ * committed only after Caddy has loaded it.
  */
 export class Gateway {
   readonly settings: Readonly<GatewaySettings>;
@@ -56,7 +56,7 @@ export class Gateway {
 
   /** The stored routes of every app that serves traffic, and the probe targets. */
   state(): GatewayState {
-    return { apps: this.#store.routing.listRoutedApps(), probes: [...this.#probes.values()] };
+    return { apps: this.#store.routing.listRoutedApps(), probes: this.#probeList() };
   }
 
   configuration(): CaddyConfig {
@@ -85,38 +85,68 @@ export class Gateway {
   }
 
   /**
-   * Stores the routes an app serves from now on and loads them. The app must have a private port. An empty list stops
-   * its traffic. Invalid routes are refused before anything is stored.
+   * Loads the routes an app serves from now on and stores them once Caddy runs them. The app must have a private port.
+   * An empty list stops its traffic. Invalid routes are refused before anything is loaded. When Caddy refuses the
+   * configuration or cannot be reached, the stored routes stay as they were, so neither the background check nor a
+   * restart can activate the failed change.
    */
-  async setRoutes(app: string, routes: readonly Route[]): Promise<void> {
-    this.#store.transaction(() => {
+  setRoutes(app: string, routes: readonly Route[]): Promise<void> {
+    const wanted = routes.map((route) => ({ path: route.path, upstream: { ...route.upstream } }));
+    return this.#serial(async (signal) => {
       const port = this.#store.routing.portOf(app);
-      if (port === undefined) {
-        const name = NAME_PATTERN.test(app) ? `App ${app}` : 'The app';
-        throw new GatewayError('GATEWAY_INVALID_CONFIG', `${name} has no private port.`);
-      }
+      if (port === undefined) throw invalidConfig('The app has no private port.');
       const apps = this.#store.routing.listRoutedApps().filter((entry) => entry.app !== app);
-      if (routes.length > 0) apps.push({ app, port, routes: [...routes] });
-      buildCaddyConfig(this.settings, { apps, probes: [...this.#probes.values()] });
-      this.#store.routing.setRoutes(app, routes);
+      if (wanted.length > 0) apps.push({ app, port, routes: wanted });
+      const candidate = buildCaddyConfig(this.settings, { apps, probes: this.#probeList() });
+      await this.#admin.load(candidate, signal);
+      await this.#commit(signal, () => {
+        // The app may have been deleted, and its port given away, while Caddy loaded.
+        if (this.#store.routing.portOf(app) !== port) {
+          throw new GatewayError('GATEWAY_CONFLICT', 'The app changed while its routes loaded.');
+        }
+        this.#store.routing.setRoutes(app, wanted);
+      });
     });
-    await this.load();
   }
 
-  /** Makes a service of a release reachable on the probe listener before it receives traffic. */
-  async addProbeTarget(target: ProbeTarget): Promise<void> {
-    const probes = new Map(this.#probes).set(probeKey(target), { ...target });
-    buildCaddyConfig(this.settings, {
-      apps: this.#store.routing.listRoutedApps(),
-      probes: [...probes.values()],
+  /**
+   * Makes a service of a release reachable on the probe listener before it receives traffic. A release and service
+   * that another target already uses are refused, so no probe can reach the wrong container.
+   */
+  addProbeTarget(target: ProbeTarget): Promise<void> {
+    const wanted: ProbeTarget = { ...target, upstream: { ...target.upstream } };
+    return this.#serial(async (signal) => {
+      const key = probeKey(wanted);
+      const existing = this.#probes.get(key);
+      if (existing !== undefined) {
+        if (sameTarget(existing, wanted)) return;
+        throw invalidConfig('Another probe target already uses this release and service.');
+      }
+      const probes = new Map(this.#probes).set(key, wanted);
+      const candidate = buildCaddyConfig(this.settings, {
+        apps: this.#store.routing.listRoutedApps(),
+        probes: [...probes.values()],
+      });
+      await this.#admin.load(candidate, signal);
+      this.#probes = probes;
     });
-    this.#probes = probes;
-    await this.load();
   }
 
-  async removeProbeTarget(release: string, service: string): Promise<void> {
-    if (!this.#probes.delete(probeKey({ release, service }))) return;
-    await this.load();
+  /** Removes a probe target. A target with the same release and service but another upstream is left alone. */
+  removeProbeTarget(target: ProbeTarget): Promise<void> {
+    return this.#serial(async (signal) => {
+      const key = probeKey(target);
+      const existing = this.#probes.get(key);
+      if (existing === undefined || !sameTarget(existing, target)) return;
+      const probes = new Map(this.#probes);
+      probes.delete(key);
+      const candidate = buildCaddyConfig(this.settings, {
+        apps: this.#store.routing.listRoutedApps(),
+        probes: [...probes.values()],
+      });
+      await this.#admin.load(candidate, signal);
+      this.#probes = probes;
+    });
   }
 
   /**
@@ -157,6 +187,23 @@ export class Gateway {
     }
   }
 
+  #probeList(): ProbeTarget[] {
+    return [...this.#probes.values()];
+  }
+
+  /**
+   * Stores a change that Caddy already runs. If storing fails, Caddy gets the stored state back, or the next check
+   * restores it.
+   */
+  async #commit(signal: AbortSignal, change: () => void): Promise<void> {
+    try {
+      this.#store.transaction(change);
+    } catch (error) {
+      await this.#admin.load(this.configuration(), signal).catch(() => {});
+      throw error;
+    }
+  }
+
   #serial<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const signal = this.#stopping.signal;
     const run = this.#queue.then(() => {
@@ -170,4 +217,13 @@ export class Gateway {
 
 function probeKey(target: { release: string; service: string }): string {
   return `${target.release}/${target.service}`;
+}
+
+function sameTarget(a: ProbeTarget, b: ProbeTarget): boolean {
+  return (
+    a.release === b.release &&
+    a.service === b.service &&
+    a.upstream.host === b.upstream.host &&
+    a.upstream.port === b.upstream.port
+  );
 }

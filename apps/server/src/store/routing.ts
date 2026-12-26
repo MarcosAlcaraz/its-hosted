@@ -35,6 +35,14 @@ export class RoutingRepository {
     return row?.port;
   }
 
+  /** Every app that holds a port, ordered by app. */
+  listPorts(): { app: string; port: number }[] {
+    return this.#db.prepare('SELECT app, port FROM app_ports ORDER BY app').all() as unknown as {
+      app: string;
+      port: number;
+    }[];
+  }
+
   /** Ports held by any app, also outside the current range. */
   usedPorts(): Set<number> {
     const rows = this.#db.prepare('SELECT port FROM app_ports').all() as unknown as {

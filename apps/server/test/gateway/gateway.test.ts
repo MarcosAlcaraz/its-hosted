@@ -172,6 +172,48 @@ describe('Gateway', () => {
     expect(caddy.config).toEqual(gateway.configuration());
   });
 
+  it('keeps the stored routes and the running release when Caddy refuses a change, until a change succeeds', async () => {
+    const { caddy, store, timer, gateway } = await setup();
+    new PortAllocator(store, timer).assign('shop');
+    const r1 = [{ path: '/', upstream: route('/', 'shop', 'web').upstream }];
+    const r2 = [
+      {
+        path: '/',
+        upstream: { host: containerName(INSTANCE, 'shop', 'r2', 'web'), port: 8080 },
+      },
+    ];
+    await gateway.setRoutes('shop', r1);
+    const active = caddy.config;
+
+    caddy.rejection = { status: 400, body: '{"error":"invalid"}' };
+    await expectGatewayError(gateway.setRoutes('shop', r2), 'GATEWAY_REJECTED');
+
+    expect(store.routing.listRoutedApps()).toEqual([{ app: 'shop', port: 20000, routes: r1 }]);
+    expect(caddy.config).toEqual(active);
+    // The background check, and a restart, build from the stored routes: they keep r1 running.
+    caddy.rejection = null;
+    expect(await gateway.ensureLoaded()).toBe(false);
+    expect(caddy.config).toEqual(active);
+
+    await gateway.setRoutes('shop', r2);
+
+    expect(store.routing.listRoutedApps()).toEqual([{ app: 'shop', port: 20000, routes: r2 }]);
+    expect(caddy.config).toEqual(gateway.configuration());
+    expect(JSON.stringify(caddy.config)).toContain(r2[0]?.upstream.host);
+  });
+
+  it('refuses an app without a port without naming it', async () => {
+    const { gateway } = await setup();
+    const app = 'token-sk-live-4242';
+
+    const error = await expectGatewayError(
+      gateway.setRoutes(app, [route('/', app, 'web')]),
+      'GATEWAY_INVALID_CONFIG',
+    );
+
+    expect(error.message).not.toContain(app);
+  });
+
   it('adds and removes probe targets', async () => {
     const { caddy, gateway } = await setup();
     const target = { release: 'r1', service: 'api', upstream: route('/', 'shop', 'api').upstream };
@@ -179,8 +221,35 @@ describe('Gateway', () => {
     await gateway.addProbeTarget(target);
     expect(JSON.stringify(caddy.config)).toContain('/probe/r1/api/*');
 
-    await gateway.removeProbeTarget('r1', 'api');
+    await gateway.removeProbeTarget(target);
     expect(JSON.stringify(caddy.config)).not.toContain('/probe/r1/api/*');
+  });
+
+  it('refuses a probe target whose release and service another app already uses', async () => {
+    const { caddy, gateway } = await setup();
+    const shop = { release: 'r1', service: 'api', upstream: route('/', 'shop', 'api').upstream };
+    const blog = { release: 'r1', service: 'api', upstream: route('/', 'blog', 'api').upstream };
+    await gateway.addProbeTarget(shop);
+    const loads = caddy.loads.length;
+
+    const error = await expectGatewayError(gateway.addProbeTarget(blog), 'GATEWAY_INVALID_CONFIG');
+    await gateway.removeProbeTarget(blog);
+
+    expect(error.message).not.toContain('r1');
+    expect(caddy.loads).toHaveLength(loads);
+    expect(gateway.state().probes).toEqual([shop]);
+    expect(JSON.stringify(caddy.config)).toContain(shop.upstream.host);
+    expect(JSON.stringify(caddy.config)).not.toContain(blog.upstream.host);
+  });
+
+  it('keeps a probe target out until Caddy has loaded it', async () => {
+    const { caddy, gateway } = await setup();
+    const target = { release: 'r1', service: 'api', upstream: route('/', 'shop', 'api').upstream };
+    caddy.rejection = { status: 400, body: '{"error":"invalid"}' };
+
+    await expectGatewayError(gateway.addProbeTarget(target), 'GATEWAY_REJECTED');
+
+    expect(gateway.state().probes).toEqual([]);
   });
 
   it('stops checking and refuses new loads once stopped', async () => {
@@ -229,6 +298,56 @@ describe('server start', () => {
     cleanups.push(() => result.server.close());
 
     expect(JSON.stringify(await loaded)).toContain('app-blog');
+  });
+
+  it('moves apps into a changed private port range before it rebuilds the gateway', async () => {
+    const dataDir = tempDir();
+    const caddy = await FakeCaddy.start();
+    cleanups.push(() => caddy.close());
+    const env = {
+      ITS_HOSTED_DATA_DIR: dataDir,
+      ITS_HOSTED_GATEWAY_SOCKET: SETTINGS.adminSocket,
+      ITS_HOSTED_API_PORT: String(await freePort()),
+    };
+    const previous = prepareServer(loadConfig(env), { system: fakeSystem });
+    runningApp(previous.store, fakeTimer(), 'blog');
+    await previous.close();
+
+    const loaded = caddy.nextLoad();
+    const result = await startServer({
+      env: { ...env, ITS_HOSTED_PRIVATE_PORTS: '21000-21009' },
+      stderr: () => {},
+      system: fakeSystem,
+      timer: fakeTimer(),
+      gatewayAdmin: caddy.client(),
+    });
+    if (!result.ok) throw new Error('The server did not start.');
+    cleanups.push(() => result.server.close());
+
+    expect(result.server.store.routing.portOf('blog')).toBe(21000);
+    expect(JSON.stringify(await loaded)).toContain(`${SETTINGS.edgeAddress}:21000`);
+  });
+
+  it('refuses to start, and moves no app, when the changed range has too few free ports', async () => {
+    const dataDir = tempDir();
+    const env = { ITS_HOSTED_DATA_DIR: dataDir, ITS_HOSTED_GATEWAY_SOCKET: SETTINGS.adminSocket };
+    const previous = prepareServer(loadConfig(env), { system: fakeSystem });
+    runningApp(previous.store, fakeTimer(), 'blog');
+    runningApp(previous.store, fakeTimer(), 'shop');
+    await previous.close();
+    let stderr = '';
+
+    const result = await startServer({
+      env: { ...env, ITS_HOSTED_PRIVATE_PORTS: '21000-21000' },
+      stderr: (text) => (stderr += text),
+      system: fakeSystem,
+    });
+
+    expect(result).toEqual({ ok: false, exitCode: 2 });
+    expect(stderr).toContain('ITS_HOSTED_PRIVATE_PORTS');
+    const store = Store.open(join(dataDir, 'its-hosted.db'));
+    cleanups.push(() => store.close());
+    expect([store.routing.portOf('blog'), store.routing.portOf('shop')]).toEqual([20000, 20001]);
   });
 
   it('logs a failed gateway check by type and code only', async () => {

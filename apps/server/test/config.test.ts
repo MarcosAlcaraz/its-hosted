@@ -35,6 +35,7 @@ describe('loadConfig', () => {
       ITS_HOSTED_PRIVATE_PORTS: '21000-21009',
       ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock',
       ITS_HOSTED_GATEWAY_EDGE_ADDRESS: '10.1.0.2',
+      ITS_HOSTED_EDGE_SUBNET: '10.1.0.0/24',
     });
 
     expect(config.privatePorts).toEqual({ first: 21000, last: 21009 });
@@ -43,6 +44,8 @@ describe('loadConfig', () => {
       edgeAddress: '10.1.0.2',
       controlAddress: '10.237.11.2',
       probePort: 8480,
+      privateBind: '127.0.0.1',
+      edgeSubnet: '10.1.0.0/24',
     });
   });
 
@@ -63,6 +66,38 @@ describe('loadConfig', () => {
     expect(message).toContain('ITS_HOSTED_GATEWAY_SOCKET');
     expect(message).not.toContain('80-90');
     expect(message).not.toContain('|0777');
+  });
+});
+
+describe('loadConfig gateway addresses', () => {
+  function issues(env: Record<string, string>): string[] {
+    try {
+      loadConfig({ ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock', ...env });
+    } catch (error) {
+      if (error instanceof ConfigError) return error.issues.map((issue) => issue.variable);
+      throw error;
+    }
+    return [];
+  }
+
+  it.each(['0.0.0.0', '::'])('refuses the unspecified address %s for every listener', (value) => {
+    expect(
+      issues({
+        ITS_HOSTED_GATEWAY_EDGE_ADDRESS: value,
+        ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: value,
+        ITS_HOSTED_PRIVATE_BIND: value,
+      }),
+    ).toEqual([
+      'ITS_HOSTED_GATEWAY_EDGE_ADDRESS',
+      'ITS_HOSTED_GATEWAY_CONTROL_ADDRESS',
+      'ITS_HOSTED_PRIVATE_BIND',
+    ]);
+  });
+
+  it('refuses an edge address outside the edge subnet', () => {
+    expect(issues({ ITS_HOSTED_EDGE_SUBNET: '10.9.0.0/24' })).toEqual([
+      'ITS_HOSTED_GATEWAY_EDGE_ADDRESS',
+    ]);
   });
 });
 
