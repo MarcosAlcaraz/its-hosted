@@ -62,10 +62,11 @@ export interface DockerClient {
 
   createNetwork(options: Docker.NetworkCreateOptions): Promise<{ id: string }>;
   getNetwork(id: string): {
-    inspect(): Promise<Docker.NetworkInspectInfo>;
+    /** dockerode ignores `abortSignal` here, so the engine also stops waiting when it aborts. */
+    inspect(options?: { abortSignal?: AbortSignal }): Promise<Docker.NetworkInspectInfo>;
     remove(): Promise<unknown>;
-    /** Only to join the gateway container to a release network. */
-    connect(options: { Container: string }): Promise<unknown>;
+    /** Only to join the gateway container to a release network. `abortSignal` cancels the HTTP request to Docker. */
+    connect(options: { Container: string; abortSignal?: AbortSignal }): Promise<unknown>;
   };
   listNetworks(options?: Docker.NetworkListOptions): Promise<Docker.NetworkInspectInfo[]>;
 
@@ -176,6 +177,8 @@ export class DockerContainerEngine implements ContainerEngine {
    * The gateway container is found by name and proves it is the gateway by holding its fixed addresses. Each network
    * is inspected by id and must be a release network of this installation; Docker then gets the inspected ids, so a
    * container or network that is replaced in between is never joined: the call fails, and the next one tries again.
+   * Every request gets `signal`, and the call rejects with its reason as soon as it aborts, also while Docker has not
+   * answered, so a stalled request cannot hold up the server's shutdown. No network is joined once it has aborted.
    */
   async attachGateway(
     gateway: GatewayContainer,
@@ -185,15 +188,11 @@ export class DockerContainerEngine implements ContainerEngine {
     const { signal } = options;
     const wanted = releaseNetworkIds(networkIds);
     if (wanted.length === 0) return;
-    signal?.throwIfAborted();
-    const info = await this.run('inspect the gateway container', () =>
-      this.docker
-        .getContainer(gateway.container)
-        .inspect(signal === undefined ? undefined : { abortSignal: signal }),
-    ).catch((error: unknown) => {
-      signal?.throwIfAborted();
-      throw error;
-    });
+    // A new object for each call: dockerode deletes `abortSignal` from the options it is given.
+    const request = () => (signal === undefined ? undefined : { abortSignal: signal });
+    const info = await this.cancellable('inspect the gateway container', signal, () =>
+      this.docker.getContainer(gateway.container).inspect(request()),
+    );
     const endpoints = Object.values(info.NetworkSettings?.Networks ?? {});
     const addresses = new Set(endpoints.map((endpoint) => endpoint.IPAddress));
     if (!gateway.addresses.every((address) => addresses.has(address))) throw notGateway();
@@ -201,22 +200,21 @@ export class DockerContainerEngine implements ContainerEngine {
     const failures: unknown[] = [];
     for (const id of wanted) {
       if (joined.has(id)) continue;
-      signal?.throwIfAborted();
       try {
-        const network = await this.run('inspect a release network', () =>
-          this.docker.getNetwork(id).inspect(),
+        const network = await this.cancellable('inspect a release network', signal, () =>
+          this.docker.getNetwork(id).inspect(request()),
         );
         if (network.Id !== id || !isReleaseNetwork(this.instanceId, network.Name, network.Labels)) {
           throw notOwned('Network', id);
         }
-        await this.run('join the gateway to a release network', () =>
-          this.docker.getNetwork(id).connect({ Container: info.Id }),
+        await this.cancellable('join the gateway to a release network', signal, () =>
+          this.docker.getNetwork(id).connect({ Container: info.Id, ...request() }),
         );
       } catch (error) {
+        signal?.throwIfAborted();
         failures.push(error);
       }
     }
-    signal?.throwIfAborted();
     const failure = joinFailure(failures);
     if (failure !== undefined) throw failure;
   }
@@ -439,6 +437,25 @@ export class DockerContainerEngine implements ContainerEngine {
     if (!isOwned(labels, this.instanceId)) throw notOwned(kind, idOrName);
   }
 
+  /**
+   * Runs a Docker call that `signal` cancels: it is not sent once the signal has aborted, and the call rejects with the
+   * signal's reason as soon as it aborts, even when the client keeps waiting for Docker.
+   */
+  private async cancellable<T>(
+    action: string,
+    signal: AbortSignal | undefined,
+    call: () => Promise<T>,
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    try {
+      return await this.run(action, () => untilAborted(call(), signal));
+    } catch (error) {
+      // A cancelled request is not a Docker failure.
+      signal?.throwIfAborted();
+      throw error;
+    }
+  }
+
   /** Runs a Docker call and turns its failures into engine errors without passing Docker's text through. */
   private async run<T>(
     action: string,
@@ -453,6 +470,17 @@ export class DockerContainerEngine implements ContainerEngine {
       throw translate(error, status, action, on);
     }
   }
+}
+
+/** Settles as `call` does, or rejects with the signal's reason as soon as the signal aborts. */
+function untilAborted<T>(call: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return call;
+  return new Promise<T>((resolve, reject) => {
+    const abort = (): void => reject(signal.reason);
+    if (signal.aborted) abort();
+    signal.addEventListener('abort', abort, { once: true });
+    call.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
 function runningConflict(idOrName: string): EngineError {

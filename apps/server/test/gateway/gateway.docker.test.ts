@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
-import { dirname } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { networkInterfaces, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import Docker from 'dockerode';
@@ -11,7 +13,6 @@ import { loadConfig } from '../../src/config.js';
 import {
   DockerContainerEngine,
   LABELS,
-  generateInstanceId,
   serviceAlias,
   type ContainerSummary,
   type NetworkSummary,
@@ -24,9 +25,8 @@ import {
   type CaddyConfig,
   type GatewaySettings,
 } from '../../src/gateway/config.js';
-import { Gateway, engineNetworks } from '../../src/gateway/gateway.js';
 import { PortAllocator } from '../../src/gateway/ports.js';
-import { Store } from '../../src/store/store.js';
+import { openDataStore, startServer } from '../../src/start.js';
 import { checkCompose, type ComposeModel } from './compose-model.js';
 
 // Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts). It starts the gateway from
@@ -191,6 +191,25 @@ function serve(files: string): string[] {
   return ['sh', '-c', `mkdir -p /www/api && ${files} && exec httpd -f -p 8080 -h /www`];
 }
 
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+/** The data directory of the server, with the instance id it stored at its first start. */
+function serverData(): { dataDir: string; instanceId: string } {
+  const dataDir = mkdtempSync(join(tmpdir(), 'its-hosted-gateway-'));
+  const store = openDataStore(dataDir);
+  try {
+    return { dataDir, instanceId: store.installation.instanceId() };
+  } finally {
+    store.close();
+  }
+}
+
 function connectResults(output: string): Record<string, string> {
   return Object.fromEntries(
     output
@@ -204,7 +223,9 @@ function connectResults(output: string): Record<string, string> {
 }
 
 describe('gateway from deploy/compose.yaml', () => {
-  const engine = new DockerContainerEngine({ instanceId: generateInstanceId() });
+  // The objects a deploy creates carry the instance id the server stored, which the server finds again at its start.
+  const { dataDir, instanceId } = serverData();
+  const engine = new DockerContainerEngine({ instanceId });
   let model: ComposeModel;
   let settings: GatewaySettings;
   let adminVolume: string;
@@ -323,6 +344,7 @@ describe('gateway from deploy/compose.yaml', () => {
     for (const container of owned) await docker.getContainer(container.Id).remove({ force: true });
     await compose(['down', '--volumes', '--timeout', '1']);
     if (network !== undefined) await engine.removeNetwork(network.id);
+    rmSync(dataDir, { recursive: true, force: true });
   });
 
   it('accepts the generated configuration and reports it back unchanged', async () => {
@@ -521,33 +543,48 @@ describe('gateway from deploy/compose.yaml', () => {
   });
 
   // Last: it recreates the gateway container.
-  it('joins a recreated gateway to the release networks again and serves the moved app', async () => {
-    const store = Store.open(':memory:');
-    const gateway = new Gateway({
-      settings,
-      admin: helperAdmin,
-      networks: engineNetworks(engine, gatewayTarget()),
-      store,
-      timer: systemTimer,
-    });
+  it('joins a recreated gateway to the release networks again at server start and serves the moved app', async () => {
+    const changedPorts = `${CHANGED_PORTS.first}-${CHANGED_PORTS.last}`;
+    const store = openDataStore(dataDir);
     try {
       new PortAllocator(store, systemTimer, { first: APP_PORT, last: APP_PORT + 4 }).assign('shop');
       store.routing.setRoutes('shop', shopApp().routes);
+    } finally {
+      store.close();
+    }
 
-      // A changed port range changes the published ports, so compose recreates the gateway container.
-      await compose(['up', '--detach', 'gateway'], {
-        privatePorts: `${CHANGED_PORTS.first}-${CHANGED_PORTS.last}`,
-      });
-      const previous = caddyId;
-      caddyId = await gatewayContainerId();
-      expect(caddyId).not.toBe(previous);
-      const recreated = await docker.getContainer(caddyId).inspect();
-      expect(Object.keys(recreated.NetworkSettings.Networks)).not.toContain(network.name);
-      expect(settings.container).toBe(recreated.Name.replace(/^\//, ''));
+    // A changed port range changes the published ports, so compose recreates the gateway container.
+    await compose(['up', '--detach', 'gateway'], { privatePorts: changedPorts });
+    const previous = caddyId;
+    caddyId = await gatewayContainerId();
+    expect(caddyId).not.toBe(previous);
+    const recreated = await docker.getContainer(caddyId).inspect();
+    expect(Object.keys(recreated.NetworkSettings.Networks)).not.toContain(network.name);
+    expect(settings.container).toBe(recreated.Name.replace(/^\//, ''));
 
-      // What the server does at start: move the app into the new range, then rebuild the gateway.
-      expect(new PortAllocator(store, systemTimer, CHANGED_PORTS).reconcile()).toBe(1);
-      expect(await gateway.ensureLoaded()).toBe(true);
+    // The server as compose starts it, with no engine given: it builds its own from the stored instance id. Only the
+    // admin API is reached through a helper container, because the test runs outside the gateway's socket volume.
+    const loaded = Promise.withResolvers<void>();
+    const result = await startServer({
+      env: {
+        ...(model.services['server']?.environment as Record<string, string>),
+        ITS_HOSTED_API_HOST: '127.0.0.1',
+        ITS_HOSTED_API_PORT: String(await freePort()),
+        ITS_HOSTED_DATA_DIR: dataDir,
+        ITS_HOSTED_PRIVATE_PORTS: changedPorts,
+      },
+      stderr: (text) => process.stderr.write(text),
+      gatewayAdmin: {
+        config: helperAdmin.config,
+        load: async (config) => {
+          await helperAdmin.load(config);
+          loaded.resolve();
+        },
+      },
+    });
+    if (!result.ok) throw new Error('The server did not start.');
+    try {
+      await loaded.promise;
 
       const base = `http://${PRIVATE_BIND}:${CHANGED_PORTS.first}`;
       expect(await (await fetch(`${base}/api/users`)).text()).toBe('api-users\n');
@@ -555,8 +592,7 @@ describe('gateway from deploy/compose.yaml', () => {
       const joined = await docker.getContainer(caddyId).inspect();
       expect(joined.NetworkSettings.Networks[network.name]?.NetworkID).toBe(network.id);
     } finally {
-      await gateway.stop();
-      store.close();
+      await result.server.close();
     }
   });
 });

@@ -15,6 +15,10 @@ Gateway listeners and the admin API MUST NOT be reachable from an app network.
 - **WHEN** the edge, control or private bind address is `0.0.0.0` or `::`
 - **THEN** the configuration is refused
 
+#### Scenario: Private bind that cannot serve clients
+- **WHEN** the private bind address is an IPv6 address other than loopback, where Docker hides every client behind the edge address
+- **THEN** the configuration is refused, while IPv4 addresses and IPv6 loopback are accepted
+
 ### Requirement: No request data in gateway logs
 The gateway's log MUST NOT contain the URI or headers of a request it served or failed to serve.
 

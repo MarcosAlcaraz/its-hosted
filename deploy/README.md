@@ -46,5 +46,5 @@ Change the subnets only if they clash with a network you already use.
 - When `ITS_HOSTED_PRIVATE_BIND` is a LAN or Tailscale address, apps could reach it too. Docker sends their traffic
   through its NAT, so it reaches the gateway from the `edge` network's own address. The gateway closes every
   connection from the edge subnet without an answer, while devices on the LAN or the tailnet keep their own address
-  and are served. With an IPv6 bind, Docker forwards every client from that address, so nothing is served: use an
-  IPv4 address.
+  and are served. Docker would forward every client of an IPv6 bind from that address, so nothing would be served:
+  the server refuses to start with an IPv6 address other than `::1`. Use an IPv4 address.

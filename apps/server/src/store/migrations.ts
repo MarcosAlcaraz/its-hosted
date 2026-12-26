@@ -76,4 +76,15 @@ export const MIGRATIONS: readonly Migration[] = [
       ) STRICT;
     `,
   },
+  {
+    version: 3,
+    name: 'installation',
+    sql: `
+      -- One row: the id in the labels of every Docker object of this installation. Set at the first start, never changed.
+      CREATE TABLE installation (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        instance_id TEXT NOT NULL
+      ) STRICT;
+    `,
+  },
 ];

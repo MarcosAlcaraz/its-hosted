@@ -209,6 +209,14 @@ describe('buildCaddyConfig', () => {
     },
   );
 
+  it('refuses an IPv6 private bind other than loopback, where it could serve no client', () => {
+    const error = expectInvalid({ apps: [], probes: [] }, { ...SETTINGS, privateBind: 'fd00::20' });
+
+    expect(error.message).toBe(
+      'The private bind address must be an IPv4 address or IPv6 loopback.',
+    );
+  });
+
   it('refuses an edge address outside the edge subnet', () => {
     expectInvalid({ apps: [], probes: [] }, { ...SETTINGS, edgeSubnet: '10.9.0.0/24' });
   });

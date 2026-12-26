@@ -35,7 +35,15 @@ The gateway configuration SHALL be rebuilt from stored state when the server sta
 
 #### Scenario: Gateway recreated
 - **WHEN** Caddy's container is recreated, for example after the private port range changed
-- **THEN** the server joins it to the release networks of the stored routes again before it loads them, and the apps are served on their ports in the new range
+- **THEN** the server, started with only its environment, uses Docker with the instance id it stored at its first start, joins Caddy to the release networks of the stored routes again before it loads them, and the apps are served on their ports in the new range
+
+#### Scenario: Change before the next check
+- **WHEN** Caddy's container was recreated and one app's routes or probe targets change before the next check
+- **THEN** the server joins Caddy to the release networks of every app the loaded configuration keeps, and the other apps stay reachable
+
+#### Scenario: Docker stalls while the server stops
+- **WHEN** Docker does not answer a request to join Caddy to a release network and the server stops
+- **THEN** the gateway stops without waiting for Docker's answer and joins no further network
 
 #### Scenario: Refused change
 - **WHEN** Caddy refuses or cannot receive a change of an app's routes
@@ -46,8 +54,12 @@ The gateway configuration SHALL be rebuilt from stored state when the server sta
 - **THEN** the server loads the stored routes again before it reports the failure
 
 ### Requirement: Resolvable upstreams
-The gateway SHALL reach every service by a name that fits in one DNS label.
+The gateway SHALL reach every service by a name that fits in one DNS label and that no other container answers to.
 
 #### Scenario: Longest names
 - **WHEN** an app, release and service each have the longest valid name
 - **THEN** the gateway routes and probes the service
+
+#### Scenario: Copied labels with another service's alias
+- **WHEN** a container carries this installation's labels but its stored name or network aliases are not those of its own service
+- **THEN** the engine refuses to start it

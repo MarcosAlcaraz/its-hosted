@@ -47,5 +47,6 @@ Cambia las subredes solo si chocan con una red que ya usas.
 - Cuando `ITS_HOSTED_PRIVATE_BIND` es una dirección LAN o de Tailscale, las apps también podrían llegar a ella. Docker
   pasa su tráfico por su NAT, así que llega a la pasarela desde la dirección propia de la red `edge`. La pasarela
   cierra sin respuesta toda conexión que venga de la subred edge, mientras que los equipos de la LAN o de la tailnet
-  conservan su dirección y reciben respuesta. Con una dirección IPv6, Docker reenvía a todos los clientes desde esa
-  dirección y no se sirve nada: usa una dirección IPv4.
+  conservan su dirección y reciben respuesta. Con una dirección IPv6, Docker reenviaría a todos los clientes desde esa
+  dirección y no se serviría nada: el servidor no arranca con una dirección IPv6 distinta de `::1`. Usa una dirección
+  IPv4.

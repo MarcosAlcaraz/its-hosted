@@ -94,6 +94,31 @@ describe('loadConfig gateway addresses', () => {
     ]);
   });
 
+  it.each(['127.0.0.1', '192.168.1.20', '100.64.0.7', '::1'])(
+    'accepts the private bind %s, where the gateway can serve clients',
+    (value) => {
+      expect(issues({ ITS_HOSTED_PRIVATE_BIND: value })).toEqual([]);
+    },
+  );
+
+  it.each(['fd00::20', '2001:db8::20', 'fe80::1', '::ffff:192.168.1.20'])(
+    'refuses the IPv6 private bind %s, where Docker would hide every client behind the edge address',
+    (value) => {
+      let message = '';
+      try {
+        loadConfig({
+          ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock',
+          ITS_HOSTED_PRIVATE_BIND: value,
+        });
+      } catch (error) {
+        if (error instanceof ConfigError) message = error.message;
+      }
+
+      expect(message).toContain('ITS_HOSTED_PRIVATE_BIND: expected an IPv4 address or ::1');
+      expect(message).not.toContain(value);
+    },
+  );
+
   it('refuses an edge address outside the edge subnet', () => {
     expect(issues({ ITS_HOSTED_EDGE_SUBNET: '10.9.0.0/24' })).toEqual([
       'ITS_HOSTED_GATEWAY_EDGE_ADDRESS',

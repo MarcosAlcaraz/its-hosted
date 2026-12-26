@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { AuditRepository } from './audit.js';
+import { InstallationRepository } from './installation.js';
 import { MIGRATIONS, type Migration } from './migrations.js';
 import { OperationRepository } from './operations.js';
 import { RoutingRepository } from './routing.js';
@@ -29,6 +30,7 @@ export class Store {
   readonly audit: AuditRepository;
   readonly operations: OperationRepository;
   readonly routing: RoutingRepository;
+  readonly installation: InstallationRepository;
   readonly #db: DatabaseSync;
 
   private constructor(db: DatabaseSync) {
@@ -37,6 +39,7 @@ export class Store {
     this.audit = new AuditRepository(db);
     this.operations = new OperationRepository(db);
     this.routing = new RoutingRepository(db);
+    this.installation = new InstallationRepository(db);
   }
 
   /** Opens or creates the database at `path` (or `:memory:`) and applies pending migrations. */

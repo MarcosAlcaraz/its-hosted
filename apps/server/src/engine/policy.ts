@@ -257,6 +257,7 @@ export class ContainerPolicy {
    */
   assertStartable(info: unknown, idOrName: string): void {
     assertSafeContainer(info, idOrName, this.maximums);
+    assertServiceIdentity(info, this.instanceId, idOrName);
   }
 }
 
@@ -555,6 +556,57 @@ export function assertSafeContainer(
     }
   }
   checkHostConfig(host, maximums, refuse);
+}
+
+/** Docker's short container id: the first 12 characters of the id. */
+const SHORT_ID_LENGTH = 12;
+
+/**
+ * Checks the name and network aliases of a stored container before it starts. The gateway dials a service by its
+ * alias, and anyone with Docker access can copy this installation's labels, so a container could otherwise answer for
+ * another service. The container must have the name the engine gives its service, and each endpoint must carry the
+ * service name and its alias. The only other alias accepted is the container's short id, which Docker adds itself to
+ * the stored aliases before API 1.45; it names this container only.
+ */
+export function assertServiceIdentity(info: unknown, instanceId: string, idOrName: string): void {
+  const refuse: Refuse = (reason) => {
+    throw new EngineError(
+      'unsafe_definition',
+      `Refused to start container ${idOrName}: ${reason}.`,
+      'Remove the container and create the service again.',
+    );
+  };
+  if (!isRecord(info)) refuse('Docker did not describe it');
+  const config = info['Config'];
+  const labels = isRecord(config) ? config['Labels'] : undefined;
+  const app = isRecord(labels) ? labels[LABELS.app] : undefined;
+  const release = isRecord(labels) ? labels[LABELS.release] : undefined;
+  const service = isRecord(labels) ? labels[LABELS.service] : undefined;
+  if (typeof app !== 'string' || typeof release !== 'string' || typeof service !== 'string') {
+    refuse('app, release and service labels are required');
+  }
+  if (info['Name'] !== `/${containerName(instanceId, app, release, service)}`) {
+    refuse('it does not have the name of its service');
+  }
+  const id = info['Id'];
+  const expected = [service, serviceAlias(instanceId, app, release, service)];
+  const allowed = new Set([
+    ...expected,
+    typeof id === 'string' ? id.slice(0, SHORT_ID_LENGTH) : '',
+  ]);
+  const settings = info['NetworkSettings'];
+  const endpoints = isRecord(settings) ? settings['Networks'] : undefined;
+  // How many endpoints there are, and on which network, is checked by `assertBoundToNetwork`.
+  for (const endpoint of Object.values(isRecord(endpoints) ? endpoints : {})) {
+    const aliases = isRecord(endpoint) ? endpoint['Aliases'] : undefined;
+    if (
+      !Array.isArray(aliases) ||
+      !expected.every((alias) => aliases.includes(alias)) ||
+      !aliases.every((alias) => typeof alias === 'string' && alias !== '' && allowed.has(alias))
+    ) {
+      refuse('the network aliases must be the service name and its alias');
+    }
+  }
 }
 
 /**

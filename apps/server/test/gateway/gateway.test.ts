@@ -2,8 +2,9 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
-import { FakeContainerEngine } from '../../src/engine/fake.js';
-import { serviceAlias } from '../../src/engine/policy.js';
+import type { DockerClient } from '../../src/engine/docker.js';
+import { ownLabels } from '../../src/engine/labels.js';
+import { networkName, serviceAlias } from '../../src/engine/policy.js';
 import { CaddyAdminClient } from '../../src/gateway/admin.js';
 import type { Route } from '../../src/gateway/config.js';
 import { GatewayError } from '../../src/gateway/errors.js';
@@ -37,6 +38,8 @@ class FakeNetworks implements GatewayNetworks {
   /** How many loads Caddy had received at each call. */
   readonly loadsBefore: number[] = [];
   failure: unknown = null;
+  /** Networks that cannot be joined, as after they were removed. The others are still joined. */
+  readonly missing = new Set<string>();
 
   constructor(private readonly loads: () => number) {}
 
@@ -44,7 +47,10 @@ class FakeNetworks implements GatewayNetworks {
     this.calls.push([...networkIds]);
     this.loadsBefore.push(this.loads());
     if (this.failure !== null) throw this.failure;
-    for (const id of networkIds) this.joined.add(id);
+    for (const id of networkIds) if (!this.missing.has(id)) this.joined.add(id);
+    if (networkIds.some((id) => this.missing.has(id))) {
+      throw new GatewayError('GATEWAY_NO_NETWORKS', 'A network is missing.');
+    }
   }
 
   recreate(): void {
@@ -207,6 +213,64 @@ describe('Gateway', () => {
     await expectGatewayError(gateway.ensureLoaded(), 'GATEWAY_NO_NETWORKS');
 
     expect(caddy.config).toEqual(gateway.configuration());
+  });
+
+  describe('after Caddy was recreated, before the next check', () => {
+    const r2Target = {
+      release: 'r2',
+      service: 'api',
+      upstream: route('/', 'shop', 'api', 'r2').upstream,
+    };
+    const changes: Record<string, (gateway: Gateway) => Promise<unknown>> = {
+      'routes of another app': (gateway) =>
+        gateway.setRoutes('shop', [route('/', 'shop', 'web', 'r2')]),
+      'a new probe target': (gateway) =>
+        gateway.addProbeTarget({
+          release: 'r2',
+          service: 'worker',
+          upstream: route('/', 'shop', 'worker', 'r2').upstream,
+        }),
+      'a removed probe target': (gateway) => gateway.removeProbeTarget(r2Target),
+      'a deleted app': (gateway) => gateway.releaseApp('shop'),
+      'a load': (gateway) => gateway.load(),
+    };
+
+    for (const [name, change] of Object.entries(changes)) {
+      it(`keeps a running app reachable through ${name}`, async () => {
+        const { networks, caddy, store, timer, gateway } = await setup();
+        runningApp(store, timer, 'blog');
+        runningApp(store, timer, 'shop');
+        await gateway.setRoutes('shop', [route('/', 'shop', 'web', 'r2')]);
+        await gateway.addProbeTarget(r2Target);
+        await gateway.start();
+
+        // A new Caddy container: empty, and only on edge and control. The next check is 10 seconds away.
+        networks.recreate();
+        caddy.config = null;
+        await change(gateway);
+
+        // blog's release network was joined before Caddy received the configuration that routes to it.
+        expect(JSON.stringify(caddy.config)).toContain('app-blog');
+        expect(networks.joined.has(NETWORK)).toBe(true);
+        const joinedBlog = networks.calls.findLastIndex((ids) => ids.includes(NETWORK));
+        expect(networks.loadsBefore[joinedBlog]).toBe(caddy.loads.length - 1);
+        expect(caddy.config).toEqual(gateway.configuration());
+      });
+    }
+  });
+
+  it("makes a change even when another app's network cannot be joined, and reports that failure", async () => {
+    const { networks, caddy, store, timer, gateway, errors } = await setup();
+    runningApp(store, timer, 'blog');
+    new PortAllocator(store, timer).assign('shop');
+    networks.missing.add(NETWORK);
+
+    await gateway.setRoutes('shop', [route('/', 'shop', 'web', 'r2')]);
+
+    expect(store.routing.listRoutedApps().map((app) => app.app)).toEqual(['blog', 'shop']);
+    expect(caddy.config).toEqual(gateway.configuration());
+    expect(networks.joined.has(NETWORK_R2)).toBe(true);
+    expect(errors).toEqual([expect.objectContaining({ code: 'GATEWAY_NO_NETWORKS' })]);
   });
 
   it('stores no route whose release network cannot be joined, and loads nothing', async () => {
@@ -461,37 +525,74 @@ describe('server start', () => {
     expect(JSON.stringify(await loaded)).toContain('app-blog');
   });
 
-  it('joins the gateway container named in the settings to the networks of the stored routes', async () => {
-    const engine = new FakeContainerEngine({ instanceId: INSTANCE });
-    const gatewayId = engine.host.addContainer({
-      name: 'its-hosted-gateway-1',
-      addresses: [SETTINGS.edgeAddress, SETTINGS.controlAddress],
-    });
-    const network = await engine.createNetwork({ app: 'blog', release: 'r1' });
+  it('joins the gateway container to the networks of the stored routes through Docker with the stored instance id', async () => {
+    const dataDir = tempDir();
     const caddy = await FakeCaddy.start();
     cleanups.push(() => caddy.close());
-    const config = loadConfig({
-      ITS_HOSTED_DATA_DIR: tempDir(),
+    const env = {
+      ITS_HOSTED_DATA_DIR: dataDir,
       ITS_HOSTED_GATEWAY_SOCKET: SETTINGS.adminSocket,
       ITS_HOSTED_GATEWAY_CONTAINER: 'its-hosted-gateway-1',
-    });
-    const server = prepareServer(config, {
+      ITS_HOSTED_API_PORT: String(await freePort()),
+    };
+    // A previous run created the release network with the instance id it stored, and routed blog to it.
+    const previous = prepareServer(loadConfig(env), { system: fakeSystem });
+    const instanceId = previous.store.installation.instanceId();
+    new PortAllocator(previous.store, fakeTimer()).assign('blog');
+    const upstream = {
+      host: serviceAlias(instanceId, 'blog', 'r1', 'web'),
+      port: 8080,
+      network: NETWORK,
+    };
+    previous.store.routing.setRoutes('blog', [{ path: '/', upstream }]);
+    await previous.close();
+
+    // Docker after Caddy was recreated: Caddy holds its fixed addresses and has joined no release network.
+    const requests: string[] = [];
+    const docker = {
+      getContainer: (name: string) => ({
+        inspect: async () => {
+          requests.push(`inspect ${name}`);
+          return {
+            Id: 'caddy-id',
+            NetworkSettings: {
+              Networks: {
+                edge: { NetworkID: 'e'.repeat(64), IPAddress: SETTINGS.edgeAddress },
+                control: { NetworkID: 'f'.repeat(64), IPAddress: SETTINGS.controlAddress },
+              },
+            },
+          };
+        },
+      }),
+      getNetwork: (id: string) => ({
+        inspect: async () => ({
+          Id: id,
+          Name: networkName(instanceId, 'blog', 'r1'),
+          Labels: ownLabels(instanceId, { app: 'blog', release: 'r1' }),
+        }),
+        connect: async (options: { Container: string }) => {
+          requests.push(`connect ${options.Container} to ${id} after ${caddy.loads.length} loads`);
+        },
+      }),
+    } as unknown as DockerClient;
+
+    const loaded = caddy.nextLoad();
+    const result = await startServer({
+      env,
+      stderr: () => {},
       system: fakeSystem,
       timer: fakeTimer(),
       gatewayAdmin: caddy.client(),
-      engine,
+      docker,
     });
-    cleanups.push(() => server.close());
-    new PortAllocator(server.store, fakeTimer()).assign('blog');
-    const web = route('/', 'blog', 'web');
-    server.store.routing.setRoutes('blog', [
-      { ...web, upstream: { ...web.upstream, network: network.id } },
+    if (!result.ok) throw new Error('The server did not start.');
+    cleanups.push(() => result.server.close());
+
+    expect(JSON.stringify(await loaded)).toContain(upstream.host);
+    expect(requests).toEqual([
+      'inspect its-hosted-gateway-1',
+      `connect caddy-id to ${NETWORK} after 0 loads`,
     ]);
-
-    await server.gateway?.start();
-
-    expect(engine.host.joinedNetworks(gatewayId)).toEqual([network.id]);
-    expect(JSON.stringify(caddy.config)).toContain('app-blog');
   });
 
   it('moves apps into a changed private port range before it rebuilds the gateway', async () => {

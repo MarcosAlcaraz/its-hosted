@@ -6,6 +6,7 @@ import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
 import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
 import { ApiError } from './errors.js';
+import { DockerContainerEngine, type DockerClient } from './engine/docker.js';
 import type { ContainerEngine } from './engine/engine.js';
 import type { GatewaySettings } from './gateway/config.js';
 import { Gateway, NO_NETWORKS, engineNetworks, type GatewayNetworks } from './gateway/gateway.js';
@@ -36,10 +37,12 @@ export interface PrepareOptions {
   /** Talks to Caddy. Defaults to its admin socket from the configuration. */
   gatewayAdmin?: GatewayAdmin;
   /**
-   * Joins Caddy to release networks, with `ITS_HOSTED_GATEWAY_CONTAINER`. Without it the gateway can serve no
-   * upstream.
+   * Replaces the Docker engine, which joins Caddy to release networks when `ITS_HOSTED_GATEWAY_CONTAINER` is set.
+   * Defaults to Docker, with the instance id stored for this installation.
    */
   engine?: ContainerEngine;
+  /** The client of the default Docker engine. Defaults to dockerode with its usual settings (`DOCKER_HOST` or the socket). */
+  docker?: DockerClient;
   system?: SystemInfo;
   routes?: readonly RouteModule[];
   /** Enables logging. Off in tests. */
@@ -70,6 +73,14 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   try {
     store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
+    // Created at the first start and kept, so the labels of the objects created before a restart still match.
+    const instanceId = store.installation.instanceId();
+    const engine = (): ContainerEngine =>
+      options.engine ??
+      new DockerContainerEngine({
+        instanceId,
+        ...(options.docker === undefined ? {} : { client: options.docker }),
+      });
     const moved = reconcilePorts(store, clock, config);
     const gateway =
       config.gateway === null
@@ -77,7 +88,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
         : new Gateway({
             settings: config.gateway,
             admin: options.gatewayAdmin ?? CaddyAdminClient.overSocket(config.gateway.adminSocket),
-            networks: gatewayNetworks(config.gateway, options.engine),
+            networks: gatewayNetworks(config.gateway, engine),
             store,
             timer,
             // Called only once the gateway is started, after the app exists.
@@ -125,12 +136,13 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   }
 }
 
+/** Without `ITS_HOSTED_GATEWAY_CONTAINER` the server cannot find Caddy, and the gateway can serve no upstream. */
 function gatewayNetworks(
   settings: GatewaySettings,
-  engine: ContainerEngine | undefined,
+  engine: () => ContainerEngine,
 ): GatewayNetworks {
-  if (engine === undefined || settings.container === undefined) return NO_NETWORKS;
-  return engineNetworks(engine, {
+  if (settings.container === undefined) return NO_NETWORKS;
+  return engineNetworks(engine(), {
     container: settings.container,
     addresses: [settings.edgeAddress, settings.controlAddress],
   });

@@ -4,6 +4,7 @@ import {
   inSubnet,
   isAdminSocketPath,
   isListenerAddress,
+  isPrivateBindAddress,
   parseSubnet,
   type GatewaySettings,
 } from './gateway/config.js';
@@ -21,6 +22,25 @@ const ip = z.union([z.ipv4(), z.ipv6()], { error: 'expected an IPv4 or IPv6 addr
 /** `0.0.0.0` and `::` mean every interface, including the app networks the gateway joins. */
 const listenerAddress = ip.refine(isListenerAddress, {
   error: 'expected a specific IP address, not 0.0.0.0 or ::',
+});
+
+/**
+ * Docker publishes an IPv6 address other than loopback through its proxy, which connects from the edge address, so
+ * the gateway would close every client's connection. Refused until IPv6 publishing keeps clients' addresses.
+ */
+const privateBindAddress = ip.superRefine((value, context) => {
+  if (!isListenerAddress(value)) {
+    context.addIssue({
+      code: 'custom',
+      message: 'expected a specific IP address, not 0.0.0.0 or ::',
+    });
+  } else if (!isPrivateBindAddress(value)) {
+    context.addIssue({
+      code: 'custom',
+      message:
+        'expected an IPv4 address or ::1; the gateway cannot serve clients on other IPv6 addresses',
+    });
+  }
 });
 
 const subnet = z.string().refine((value) => parseSubnet(value) !== undefined, {
@@ -70,7 +90,7 @@ const ConfigSchema = z.object({
     .regex(CONTAINER_NAME, { error: 'expected a container name' })
     .optional(),
   // Where the private ports are published, and the edge network. They decide which clients the gateway refuses.
-  ITS_HOSTED_PRIVATE_BIND: listenerAddress.default('127.0.0.1'),
+  ITS_HOSTED_PRIVATE_BIND: privateBindAddress.default('127.0.0.1'),
   ITS_HOSTED_EDGE_SUBNET: subnet.default('10.237.10.0/24'),
 });
 

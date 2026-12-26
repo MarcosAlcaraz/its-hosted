@@ -103,10 +103,17 @@ export class Gateway {
     return buildCaddyConfig(this.settings, this.state());
   }
 
-  /** Loads the configuration for the current state. */
+  /**
+   * Joins Caddy to the release networks of the current state and loads its configuration. A network that cannot be
+   * joined does not hold back the others' traffic: the configuration is still loaded, and the call then rejects with
+   * the join failure.
+   */
   load(): Promise<void> {
     return this.#serial(async (signal) => {
-      await this.#admin.load(this.configuration(), signal);
+      const state = this.state();
+      const joined = await this.#joinAll(networksOf(state), signal);
+      await this.#admin.load(buildCaddyConfig(this.settings, state), signal);
+      if (joined !== undefined) throw joined.error;
     });
   }
 
@@ -120,13 +127,7 @@ export class Gateway {
     return this.#serial(async (signal) => {
       const state = this.state();
       const desired = buildCaddyConfig(this.settings, state);
-      const joined = await this.#networks.attach(networksOf(state), signal).then(
-        () => undefined,
-        (error: unknown) => {
-          signal.throwIfAborted();
-          return { error };
-        },
-      );
+      const joined = await this.#joinAll(networksOf(state), signal);
       const running = await this.#admin.config(signal);
       const loaded = !isDeepStrictEqual(running, desired);
       if (loaded) await this.#admin.load(desired, signal);
@@ -150,11 +151,14 @@ export class Gateway {
     return this.#serial(async (signal) => {
       const port = this.#store.routing.portOf(app);
       if (port === undefined) throw invalidConfig('The app has no private port.');
-      const apps = this.#store.routing.listRoutedApps().filter((entry) => entry.app !== app);
+      const committed = this.state();
+      const apps = committed.apps.filter((entry) => entry.app !== app);
       if (wanted.length > 0) apps.push({ app, port, routes: wanted });
-      const candidate = buildCaddyConfig(this.settings, { apps, probes: this.#probeList() });
-      await this.#networks.attach(
+      const next = { apps, probes: committed.probes };
+      const candidate = buildCaddyConfig(this.settings, next);
+      await this.#prepare(
         wanted.map((route) => route.upstream.network),
+        [next, committed],
         signal,
       );
       await this.#apply(candidate, signal);
@@ -183,11 +187,10 @@ export class Gateway {
         throw invalidConfig('Another probe target already uses this release and service.');
       }
       const probes = new Map(this.#probes).set(key, wanted);
-      const candidate = buildCaddyConfig(this.settings, {
-        apps: this.#store.routing.listRoutedApps(),
-        probes: [...probes.values()],
-      });
-      await this.#networks.attach([wanted.upstream.network], signal);
+      const committed = this.state();
+      const next = { apps: committed.apps, probes: [...probes.values()] };
+      const candidate = buildCaddyConfig(this.settings, next);
+      await this.#prepare([wanted.upstream.network], [next, committed], signal);
       await this.#apply(candidate, signal);
       this.#probes = probes;
     });
@@ -203,8 +206,13 @@ export class Gateway {
     return this.#serial(async (signal) => {
       const port = this.#store.routing.portOf(app);
       if (port === undefined) return false;
-      const apps = this.#store.routing.listRoutedApps().filter((entry) => entry.app !== app);
-      const candidate = buildCaddyConfig(this.settings, { apps, probes: this.#probeList() });
+      const committed = this.state();
+      const next = {
+        apps: committed.apps.filter((entry) => entry.app !== app),
+        probes: committed.probes,
+      };
+      const candidate = buildCaddyConfig(this.settings, next);
+      await this.#prepare([], [next, committed], signal);
       await this.#apply(candidate, signal);
       await this.#commit(() => {
         this.#store.routing.deleteApp(app);
@@ -221,10 +229,10 @@ export class Gateway {
       if (existing === undefined || !sameTarget(existing, target)) return;
       const probes = new Map(this.#probes);
       probes.delete(key);
-      const candidate = buildCaddyConfig(this.settings, {
-        apps: this.#store.routing.listRoutedApps(),
-        probes: [...probes.values()],
-      });
+      const committed = this.state();
+      const next = { apps: committed.apps, probes: [...probes.values()] };
+      const candidate = buildCaddyConfig(this.settings, next);
+      await this.#prepare([], [next, committed], signal);
       await this.#apply(candidate, signal);
       this.#probes = probes;
     });
@@ -266,6 +274,39 @@ export class Gateway {
       }
       await this.#check();
     }
+  }
+
+  /**
+   * Joins Caddy to every release network a change can load: those of the candidate state, and those of the committed
+   * state, which `#apply` and `#commit` load again when the change fails. Caddy may have been recreated since the last
+   * check, with none of them joined, and a load must not leave the apps it keeps unreachable. Only the change's own
+   * networks must be joined; a failure to join the others is reported to `onError`, as the background check would,
+   * and does not hold back the change.
+   */
+  async #prepare(
+    required: readonly string[],
+    states: readonly GatewayState[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const wanted = [...new Set(required)];
+    await this.#networks.attach(wanted, signal);
+    const others = networksOf(...states).filter((id) => !wanted.includes(id));
+    const joined = await this.#joinAll(others, signal);
+    if (joined !== undefined) this.#onError(joined.error);
+  }
+
+  /** Joins Caddy to the networks. Returns the failure instead of throwing it, unless the gateway is stopping. */
+  #joinAll(
+    networkIds: readonly string[],
+    signal: AbortSignal,
+  ): Promise<{ error: unknown } | undefined> {
+    return this.#networks.attach(networkIds, signal).then(
+      () => undefined,
+      (error: unknown) => {
+        signal.throwIfAborted();
+        return { error };
+      },
+    );
   }
 
   /** Copies: the committed targets change only through `addProbeTarget` and `removeProbeTarget`. */
@@ -327,12 +368,12 @@ function copyTarget(target: ProbeTarget): ProbeTarget {
   };
 }
 
-/** The release networks the state's upstreams resolve in, each once. */
-function networksOf(state: GatewayState): string[] {
-  const upstreams = [
+/** The release networks the states' upstreams resolve in, each once. */
+function networksOf(...states: readonly GatewayState[]): string[] {
+  const upstreams = states.flatMap((state) => [
     ...state.apps.flatMap((app) => app.routes.map((route) => route.upstream)),
     ...state.probes.map((probe) => probe.upstream),
-  ];
+  ]);
   return [...new Set(upstreams.map((upstream) => upstream.network))];
 }
 

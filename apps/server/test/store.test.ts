@@ -28,6 +28,7 @@ describe('Store', () => {
       'app_ports',
       'audit_log',
       'gateway_routes',
+      'installation',
       'operations',
       'tokens',
     ]);

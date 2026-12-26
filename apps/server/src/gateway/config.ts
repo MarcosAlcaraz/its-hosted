@@ -162,6 +162,15 @@ export function isLoopback(address: string): boolean {
   return type !== undefined && LOOPBACK.check(address, type);
 }
 
+/**
+ * A private bind the gateway can serve clients on: a specific IPv4 address, or IPv6 loopback. Docker publishes other
+ * IPv6 addresses through its proxy, which connects from the edge address, so the rule that closes connections from
+ * apps would close every client's too.
+ */
+export function isPrivateBindAddress(address: string): boolean {
+  return isListenerAddress(address) && (family(address) === 'ipv4' || isLoopback(address));
+}
+
 /** Reads `address/prefix`. Returns undefined for anything else. */
 export function parseSubnet(
   text: string,
@@ -244,6 +253,9 @@ function checkSettings(settings: GatewaySettings): void {
   if (!isPort(settings.probePort)) throw invalidConfig('The probe port is not valid.');
   if (!isListenerAddress(settings.privateBind)) {
     throw invalidConfig('The private bind address must be a specific IP address.');
+  }
+  if (!isPrivateBindAddress(settings.privateBind)) {
+    throw invalidConfig('The private bind address must be an IPv4 address or IPv6 loopback.');
   }
   if (!inSubnet(settings.edgeAddress, settings.edgeSubnet)) {
     throw invalidConfig('The edge address must be inside the edge subnet.');

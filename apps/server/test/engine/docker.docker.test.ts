@@ -8,6 +8,7 @@ import {
   generateInstanceId,
   networkName,
   ownLabels,
+  serviceAlias,
   type DockerClient,
 } from '../../src/engine/index.js';
 import { describeEngineContract, expectEngineError, type EngineFixtures } from './contract.js';
@@ -215,6 +216,31 @@ describe('DockerContainerEngine against changes on the host', () => {
     expect(joined).not.toContain(replacement);
     const network = (await docker.getNetwork(replacement).inspect()) as { Containers?: object };
     expect(Object.keys(network.Containers ?? {})).toEqual([]);
+  });
+
+  it("never starts a container with copied labels that answers to another service's alias", async () => {
+    const engine = new DockerContainerEngine({ instanceId });
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const spec = { app: 'shop', release: 'r1', service: 'web', image: IMAGE, command: COMMAND };
+    const definition = engine.policy.bindNetwork(engine.policy.build(spec), network.id);
+    // Anyone with Docker access: the policy's own options and labels, plus the alias the gateway dials for `api`.
+    const intruding = structuredClone(definition);
+    const apiAlias = serviceAlias(instanceId, 'shop', 'r1', 'api');
+    intruding.NetworkingConfig.EndpointsConfig[network.id]?.Aliases.push(apiAlias);
+    const intruder = await docker.createContainer(intruding as Docker.ContainerCreateOptions);
+    host.containers.add(intruder.id);
+    const stored = await docker.getContainer(intruder.id).inspect();
+    expect(Object.values(stored.NetworkSettings.Networks)[0]?.Aliases).toContain(apiAlias);
+
+    await expectEngineError(engine.startContainer(intruder.id), 'unsafe_definition');
+    expect((await docker.getContainer(intruder.id).inspect()).State.Running).toBe(false);
+
+    // The same container with its own aliases starts: whatever Docker adds to the stored aliases is accepted.
+    await docker.getContainer(intruder.id).remove({ force: true });
+    const own = await docker.createContainer(definition as Docker.ContainerCreateOptions);
+    host.containers.add(own.id);
+    await engine.startContainer(own.id);
+    expect((await docker.getContainer(own.id).inspect()).State.Running).toBe(true);
   });
 
   it('starts a service whose image declares a volume', async () => {

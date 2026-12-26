@@ -328,7 +328,7 @@ export class FakeContainerEngine implements ContainerEngine {
         'Remove the container and create the service again.',
       );
     }
-    const stored = inspectView(container.definition);
+    const stored = inspectView(container.id, container.definition);
     this.policy.assertStartable(stored, idOrName);
     // Like Docker, a container stays bound to the network id it was created on, never to a later one of that name.
     const networkId = container.labels[LABELS.network];
@@ -394,18 +394,21 @@ export class FakeContainerEngine implements ContainerEngine {
 }
 
 /**
- * The stored container as Docker's inspection reports it: the host options as created, no mounts, and endpoints keyed
- * by network name with the network id Docker will resolve at start.
+ * The stored container as Docker's inspection reports it: its name and labels, the host options as created, no mounts,
+ * and endpoints keyed by network name with their aliases and the network id Docker will resolve at start.
  */
-function inspectView(definition: ContainerDefinition): unknown {
+function inspectView(id: string, definition: ContainerDefinition): unknown {
   return {
+    Id: id,
+    Name: `/${definition.name}`,
+    Config: { Labels: definition.Labels },
     HostConfig: definition.HostConfig,
     Mounts: [],
     NetworkSettings: {
       Networks: Object.fromEntries(
         Object.entries(definition.NetworkingConfig.EndpointsConfig).map(([key, endpoint]) => [
           key,
-          { NetworkID: endpoint.NetworkID ?? '' },
+          { NetworkID: endpoint.NetworkID ?? '', Aliases: [...endpoint.Aliases] },
         ]),
       ),
     },
