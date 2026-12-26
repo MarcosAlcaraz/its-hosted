@@ -1,4 +1,4 @@
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ClientError } from '../src/errors.js';
@@ -32,7 +32,7 @@ describe('connection profiles', () => {
   it('uses the named one, the default one or the only one', async () => {
     const ssh = { host: 'server.example' };
     const several = profiles({ default: 'b', profiles: { a: { ssh }, b: { ssh, apiPort: 9 } } });
-    expect(await loadProfile(several)).toEqual({
+    expect(await loadProfile(several)).toMatchObject({
       name: 'b',
       target: { kind: 'ssh', ssh, apiPort: 9 },
       tokenFile: join(several, 'b.token'),
@@ -63,6 +63,19 @@ describe('connection profiles', () => {
     }
     for (const text of ['{ "secret-word": ', '[]', '{"profiles":{"Secret-Word":{}}}']) {
       expect((await failure(loadProfile(profiles(text)))).message).not.toMatch(/secret-word/i);
+    }
+  });
+
+  it('refuses a reserved key, also when the other profile would look like the only one', async () => {
+    const settings = '{"url":"https://api.example"}';
+    for (const text of [
+      `{"profiles":{"__proto__":${settings}}}`,
+      `{"profiles":{"__proto__":${settings},"home":${settings}}}`,
+      `{"profiles":{"home":{"url":"https://api.example","__proto__":{}}}}`,
+      `{"__proto__":{},"profiles":{"home":${settings}}}`,
+    ]) {
+      const error = await failure(loadProfile(profiles(text)));
+      expect(error.message).toContain('"__proto__", which is reserved');
     }
   });
 
@@ -98,6 +111,84 @@ describe('connection profiles', () => {
     chmodSync(join(dir, 'profiles.json'), 0o666);
     const error = await failure(loadProfile(dir));
     expect(error.hint).toBe(`Run: chmod 644 '${join(dir, 'profiles.json')}'`);
+  });
+
+  describe('in a folder that other users can write to', () => {
+    /** A configuration folder in a home folder, and what somebody would like to have read instead of its profiles. */
+    function home(): { base: string; dir: string; other: string } {
+      const base = tempDir();
+      const dir = join(base, '.config/its-hosted');
+      mkdirSync(dir, { recursive: true, mode: 0o755 });
+      chmodSync(join(base, '.config'), 0o755);
+      const settings = (host: string): string =>
+        JSON.stringify({ profiles: { home: { url: `https://${host}.example` } } });
+      write(dir, { 'profiles.json': settings('genuine'), 'home.token': TOKEN });
+      // A file of the same user, as in a project that somebody else wrote.
+      const other = join(write(tempDir(), { 'profiles.json': settings('other') }), 'profiles.json');
+      for (const file of [join(dir, 'profiles.json'), other]) chmodSync(file, 0o644);
+      chmodSync(join(dir, 'home.token'), 0o600);
+      return { base, dir, other };
+    }
+
+    it('are refused, also when what is in their place belongs to the user', async () => {
+      const { dir, other } = home();
+      expect((await loadProfile(dir)).target).toEqual({
+        kind: 'direct',
+        url: 'https://genuine.example',
+      });
+      chmodSync(dir, 0o777);
+      rmSync(join(dir, 'profiles.json'));
+      renameSync(other, join(dir, 'profiles.json'));
+      const error = await failure(loadProfile(dir));
+      expect(error.message).toContain('other users can write to its folder or to one above it');
+      expect(error.hint).toBe(`Run: chmod go-w '${dir}'`);
+    });
+
+    it('are refused when only a folder above can be written to, also behind a link', async () => {
+      const { base, dir } = home();
+      chmodSync(join(base, '.config'), 0o775);
+      const link = join(tempDir(), 'its-hosted');
+      symlinkSync(dir, link);
+      for (const path of [dir, link]) {
+        const error = await failure(loadProfile(path));
+        expect(error.hint).toBe(`Run: chmod go-w '${join(base, '.config')}'`);
+      }
+      // The folder of the link counts too: whoever can write to it can have it lead elsewhere.
+      chmodSync(join(base, '.config'), 0o755);
+      expect((await loadProfile(link)).name).toBe('home');
+      chmodSync(join(link, '..'), 0o777);
+      expect((await failure(loadProfile(link))).message).toContain('other users can write');
+      // With the sticky bit they cannot touch the link, which is not theirs.
+      chmodSync(join(link, '..'), 0o1777);
+      expect((await loadProfile(link)).name).toBe('home');
+      chmodSync(dir, 0o1777);
+      expect((await failure(loadProfile(dir))).message).toContain('other users can write');
+    });
+
+    it('never come from a link in place of a file', async () => {
+      const { dir, other } = home();
+      const profile = await loadProfile(dir);
+      for (const [name, read] of [
+        ['home.token', () => readToken(profile)],
+        ['profiles.json', () => loadProfile(dir)],
+      ] as const) {
+        const target = name === 'home.token' ? join(dir, 'moved') : other;
+        if (name === 'home.token') renameSync(join(dir, name), target);
+        else rmSync(join(dir, name));
+        symlinkSync(target, join(dir, name));
+        expect((await failure(read())).message).toContain('is a link, and links are not followed');
+      }
+    });
+
+    it('do not get the token of another folder', async () => {
+      const [{ dir }, another] = [home(), home()];
+      const profile = await loadProfile(dir);
+      renameSync(dir, `${dir}-old`);
+      renameSync(another.dir, dir);
+      const error = await failure(readToken(profile));
+      expect(error.message).toBe('The configuration folder was replaced.');
+      expect(await readToken(await loadProfile(dir))).toBe(TOKEN);
+    });
   });
 
   it('are in the configuration folder of the user', () => {

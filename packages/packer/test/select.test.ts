@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { linkSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { linkSync, mkdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -15,10 +15,15 @@ const refusal = vi.hoisted(() => ({ call: '', target: '' }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
+  // The packer reaches a file through its open folder. The tests name it by where it is.
+  const nameOf = (path: string): string => {
+    const [, folder, name] = /^(\/proc\/self\/fd\/\d+)(.*)$/s.exec(path) ?? [];
+    return folder === undefined ? path : `${readlinkSync(folder)}${name}`;
+  };
   // Another process could replace the file at this point, between a check and a read.
   const wrap = <F extends (...args: never[]) => Promise<unknown>>(call: F, name: string): F =>
     (async (...args: Parameters<F>) => {
-      const path = String(args[0]);
+      const path = nameOf(String(args[0]));
       if (refusal.call === name && path === refusal.target) {
         // Node's own message quotes the full path.
         throw Object.assign(new Error(`EACCES: permission denied, ${name} '${path}'`), {
@@ -29,7 +34,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       const result = await call(...args);
       const replace = race.replace;
-      if (replace !== undefined && String(args[0]) === race.target) {
+      if (replace !== undefined && path === race.target) {
         race.replace = undefined;
         replace();
       }

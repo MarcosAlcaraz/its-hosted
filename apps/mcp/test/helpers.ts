@@ -79,6 +79,8 @@ export interface FakeSsh {
   command: string;
   behave(behaviour: Behaviour): void;
   runs(): { pid: number; args: string[] }[];
+  /** The process of the first run. Fails when there was none: a signal to process 0 would reach the tests themselves. */
+  firstPid(): number;
   /** What went into the tunnel. */
   sent(): string;
 }
@@ -102,15 +104,23 @@ export function fakeSsh(behaviour: Behaviour): FakeSsh {
         .split('\n')
         .filter(Boolean)
         .map((line) => JSON.parse(line) as { pid: number; args: string[] }),
+    firstPid: () => processId(fake.runs()[0]?.pid),
     sent: () => read('sent.txt'),
   };
   fake.behave(behaviour);
   return fake;
 }
 
+/** The id of one process. Zero and negative numbers stand for groups of processes, such as the one of the tests. */
+function processId(pid: unknown): number {
+  if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) return pid;
+  throw new Error('The program was not run, or did not record its process.');
+}
+
 export function isRunning(pid: number): boolean {
+  const id = processId(pid);
   try {
-    process.kill(pid, 0);
+    process.kill(id, 0);
     return true;
   } catch {
     return false;
@@ -210,13 +220,13 @@ export async function connectTools(options: {
   });
   const client = new Client(
     { name: 'test', version: '1' },
-    { capabilities: roots === undefined ? {} : { roots: {} } },
+    { capabilities: roots === undefined ? {} : { roots: { listChanged: true } } },
   );
   if (roots !== undefined) {
     client.setRequestHandler(ListRootsRequestSchema, () => ({ roots: roots() }));
   }
   const [near, far] = InMemoryTransport.createLinkedPair();
-  await Promise.all([mcp.server.connect(far), client.connect(near)]);
+  await Promise.all([mcp.connect(far), client.connect(near)]);
   onTestFinished(async () => {
     await client.close();
     await Promise.all([mcp.close(), connection.close()]);

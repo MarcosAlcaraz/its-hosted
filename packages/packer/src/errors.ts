@@ -34,6 +34,11 @@ export class PackError extends Error {
   }
 }
 
+/** What was selected or opened is no longer at its place. */
+export function changed(...paths: string[]): PackError {
+  return new PackError('changed', 'A file changed while it was packed. Pack again.', paths);
+}
+
 /** Error codes such as `EACCES`: fixed text set by the system, safe to show. */
 const SYSTEM_CODE = /^E[A-Z0-9]{1,15}$/;
 

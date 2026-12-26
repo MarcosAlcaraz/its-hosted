@@ -133,6 +133,10 @@ describe('its-hosted setup', () => {
         const { format, text: snippet } = setupSnippet(client);
         expect(text).toContain(`\`\`\`${format}\n${snippet}\`\`\``);
       }
+      // Without these the key of the guide could forward more than the connection to the API.
+      for (const limit of ['AllowTcpForwarding local', 'AllowStreamLocalForwarding no']) {
+        expect(text).toMatch(new RegExp(`^Match User \\S+\\n(?: {4}.+\\n)*? {4}${limit}$`, 'm'));
+      }
     }
   });
 

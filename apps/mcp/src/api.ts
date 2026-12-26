@@ -86,7 +86,16 @@ export class Api {
       body,
       signal,
     );
-    return parse(answer, OperationAcceptedSchema).operation;
+    try {
+      refuseErrors(answer, true);
+      return parse(answer, OperationAcceptedSchema).operation;
+    } catch (error) {
+      if (!(error instanceof ClientError) || error.code !== 'bad_answer') throw error;
+      // Something in between can also answer in place of the server, after that has accepted the request.
+      throw uncertain(
+        `The request was sent, but this client does not understand the answer (HTTP ${answer.status}).`,
+      );
+    }
   }
 
   /**
@@ -152,7 +161,9 @@ export class Api {
   }
 
   async #get<T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal): Promise<T> {
-    return parse(await this.#send('GET', path, undefined, signal), schema);
+    const answer = await this.#send('GET', path, undefined, signal);
+    refuseErrors(answer);
+    return parse(answer, schema);
   }
 
   #open(
@@ -188,11 +199,7 @@ export class Api {
       answer = await answered;
     } catch (error) {
       if (method === 'POST' && mayHaveArrived()) {
-        throw new ClientError(
-          'answer_lost',
-          'The request was sent, but its answer did not arrive. The server may have accepted it.',
-          'Before you try again, use app_status with the name of the app to see whether an operation is running.',
-        );
+        throw uncertain('The request was sent, but its answer did not arrive.');
       }
       if (error instanceof ClientError) throw error;
       if (signal?.aborted === true) throw new ClientError('stopped', 'The call was cancelled.');
@@ -206,16 +213,26 @@ export class Api {
     } finally {
       limit.end();
     }
-    refuseErrors(answer);
     return answer;
   }
 }
 
-function refuseErrors({ status, body }: Answer): void {
+/** A change that the server may have accepted. It is never sent again. */
+function uncertain(what: string): ClientError {
+  return new ClientError(
+    'answer_lost',
+    `${what} The server may have accepted it.`,
+    'Before you try again, use app_status with the name of the app to see whether it changed or an operation is running.',
+  );
+}
+
+/** With `isChange`, an internal error is no refusal: it says nothing about what was done before it. */
+function refuseErrors({ status, body }: Answer, isChange = false): void {
   if (status >= 200 && status < 300) return;
   const parsed = ErrorBodySchema.safeParse(parseJson(body));
   if (!parsed.success) throw unknownAnswer(status);
   const { code, message, hint } = parsed.data.error;
+  if (isChange && code === 'internal') throw unknownAnswer(status);
   if (code === 'unauthorized') {
     throw new ClientError(
       'refused',

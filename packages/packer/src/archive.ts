@@ -4,8 +4,8 @@ import { Readable, Transform, type Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { Header, Pax } from 'tar';
-import { onPath, PackError } from './errors.js';
-import { openNoFollow, regularStats, sameFile } from './open.js';
+import { changed, onPath } from './errors.js';
+import { openNoFollow, regularStats, sameFile, whenOpened } from './open.js';
 import type { Selection, SelectedFile } from './select.js';
 
 /** Every entry gets this time, so equal content gives an equal archive. */
@@ -44,14 +44,10 @@ function headerBlocks(file: SelectedFile): Uint8Array[] {
   return blocks;
 }
 
-function changed(file: SelectedFile): PackError {
-  return new PackError('changed', 'A file changed while it was packed. Pack again.', [file.path]);
-}
-
 /** Reads one file without following a link, and checks it is the file that was selected. */
 async function* fileBlocks(root: string, file: SelectedFile): AsyncGenerator<Uint8Array> {
-  const handle = await openNoFollow(join(root, file.path), file.path);
-  if (handle === undefined) throw changed(file);
+  const handle = await whenOpened(openNoFollow(join(root, file.path)), file.path);
+  if (handle === undefined) throw changed(file.path);
   try {
     const stats = await regularStats(handle, file.path);
     // Checked on the open file before anything of it is written: still a regular file with no
@@ -62,7 +58,7 @@ async function* fileBlocks(root: string, file: SelectedFile): AsyncGenerator<Uin
       !sameFile(file.identity, stats) ||
       stats.size !== BigInt(file.size)
     ) {
-      throw changed(file);
+      throw changed(file.path);
     }
     yield* headerBlocks(file);
     let remaining = file.size;
@@ -71,7 +67,7 @@ async function* fileBlocks(root: string, file: SelectedFile): AsyncGenerator<Uin
       const { bytesRead } = await onPath(file.path, () =>
         handle.read(buffer, 0, buffer.length, null),
       );
-      if (bytesRead === 0) throw changed(file);
+      if (bytesRead === 0) throw changed(file.path);
       remaining -= bytesRead;
       yield buffer.subarray(0, bytesRead);
     }

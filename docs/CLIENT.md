@@ -25,19 +25,56 @@ Create a key for this and nothing else:
 ssh-keygen -t ed25519 -f ~/.ssh/its_hosted
 ```
 
-On the server, add its public part to `~/.ssh/authorized_keys` of an account, on one line that starts with these limits:
+On the server, make an account that does nothing but this. Do not use your own: the limits below are for the whole
+account, and some of them cannot be set for one key.
+
+```sh
+sudo useradd --create-home --shell /usr/sbin/nologin its-hosted-tunnel
+sudo usermod --password '*' its-hosted-tunnel
+sudo install -d -m 755 /home/its-hosted-tunnel/.ssh
+sudo install -m 644 /dev/null /home/its-hosted-tunnel/.ssh/authorized_keys
+sudoedit /home/its-hosted-tunnel/.ssh/authorized_keys
+```
+
+Write the public part of the key in that file, on one line that starts with these limits:
 
 ```
 restrict,port-forwarding,permitopen="127.0.0.1:8470",command="/bin/false" ssh-ed25519 AAAA... its-hosted
 ```
 
-With them the key opens no terminal and runs no command. It only reaches port 8470 of the server itself, where the API
-listens (`ITS_HOSTED_API_PORT`).
+**They are not enough alone.** `port-forwarding` allows every kind of forwarding again, and `permitopen` only limits one
+of them: with the key, somebody could still open ports on the server and reach its Unix sockets. So the SSH server has to
+limit the account too. Create `/etc/ssh/sshd_config.d/its-hosted.conf`, or add this at the end of `/etc/ssh/sshd_config`
+if that does not include the folder:
+
+```
+Match User its-hosted-tunnel
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8470
+    PermitListen none
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /bin/false
+```
+
+Check the file, load it and look at what applies to the account. The service is called `sshd` on some systems.
+
+```sh
+sudo sshd -t && sudo systemctl reload ssh
+sudo sshd -T -C user=its-hosted-tunnel,host=laptop,addr=192.0.2.1 | grep -Ei 'forward|permit(open|listen|tunnel|tty)'
+```
+
+It must say `allowtcpforwarding local`, `allowstreamlocalforwarding no`, `permitopen 127.0.0.1:8470` and
+`permitlisten none`. With both parts in place the key opens no terminal, runs no command and only reaches port 8470 of
+the server itself, where the API listens (`ITS_HOSTED_API_PORT`). If you change that port, change it in both.
 
 Then connect once by hand, so your computer records the host key of the server:
 
 ```sh
-ssh -i ~/.ssh/its_hosted me@server.example
+ssh -i ~/.ssh/its_hosted its-hosted-tunnel@server.example
 ```
 
 Before you answer `yes`, run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the console of the server and check
@@ -64,6 +101,10 @@ nano ~/.config/its-hosted/home.token
 Never paste the token into a conversation with an agent. No tool asks for it. A token with the scope `read` can look but
 not deploy.
 
+Other users of your computer must not be able to write to this folder or to any folder above it: they could have the
+token sent somewhere else. The client refuses to connect if they can, and shows the `chmod` command that corrects it. The
+files in it cannot be links.
+
 ## 4. Describe the connection
 
 Create `~/.config/its-hosted/profiles.json`:
@@ -74,7 +115,7 @@ Create `~/.config/its-hosted/profiles.json`:
     "home": {
       "ssh": {
         "host": "server.example",
-        "user": "me",
+        "user": "its-hosted-tunnel",
         "identityFile": "~/.ssh/its_hosted"
       }
     }
@@ -170,7 +211,7 @@ which files would be uploaded.
 It cannot run commands on the server, make an app public, delete one or see secrets.
 
 - Only the folder that the agent has open can be deployed, or one inside it. The home folder and `/` never are, so an
-  agent opened there cannot deploy anything.
+  agent opened there cannot deploy anything. If you replace the folder by another one, restart the agent in it.
 - Environment files (`.env`), private keys, `.git` and `node_modules` always stay on your computer. `.gitignore` and
   `.dockerignore` leave out the rest.
 - A call returns after 50 seconds at most. A longer deploy goes on, and the agent follows it with `app_status`. Keep the

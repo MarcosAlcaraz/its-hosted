@@ -1,13 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { AppsServer } from '../../server/test/apps/harness.js';
 import { UPLOAD_IDLE_MS } from '../src/api.js';
-import { allowFolder, assertSameFolder } from '../src/folders.js';
+import { BoundFolder } from '@its-hosted/packer';
+import { allowFolder, assertSameFolder, ProjectRoots } from '../src/folders.js';
 import { CALL_LIMIT_MS } from '../src/server.js';
 import { MAX_UNTRUSTED_CHARS } from '../src/text.js';
 import {
@@ -216,6 +217,87 @@ describe('the folder of a deploy', () => {
     expect(answer).toMatchObject(REFUSED);
     expect(answer.message).not.toContain('secret-word');
   });
+
+  /** A project, and another one next to it that nobody opened. */
+  function neighbours(): { project: string; other: string; away: string } {
+    const base = write(tempDir(), { 'shop/web/file': '' });
+    write(join(base, 'shop'), PROJECT);
+    write(join(base, 'other'), { ...PROJECT, 'secret-word': '' });
+    return { project: join(base, 'shop'), other: join(base, 'other'), away: join(base, 'away') };
+  }
+
+  it('is not another one that took the place of a folder the client had opened', async () => {
+    for (const announced of ['never', 'at the start', 'later'] as const) {
+      const { project, other, away } = neighbours();
+      const add = vi.spyOn(ProjectRoots.prototype, 'addAnnounced');
+      onTestFinished(() => add.mockRestore());
+      let folder = announced === 'later' ? tempDir() : project;
+      const { call, client } = await offline(announced === 'never' ? project : tempDir(), {
+        ...(announced !== 'never' && { roots: () => [{ uri: pathToFileURL(folder).href }] }),
+      });
+      if (announced === 'later') {
+        folder = project;
+        await client.sendRootsListChanged();
+      }
+      if (announced !== 'never') {
+        // Recorded without any call.
+        const uris = [pathToFileURL(project).href];
+        await vi.waitFor(() => expect(add).toHaveBeenLastCalledWith(uris));
+        await add.mock.results.at(-1)?.value;
+      }
+      add.mockRestore();
+      const dryRun = (folder: string) => call('deploy', { folder, dry_run: true });
+
+      renameSync(project, away);
+      symlinkSync(other, project);
+      for (const folder of [project, other, join(project, 'web')]) {
+        const answer = await dryRun(folder);
+        expect(answer).toMatchObject(REFUSED);
+        expect(answer.message).toContain('not the one it was when the client opened it');
+        expect(answer.untrusted).toEqual([]);
+      }
+      // A folder in its place, instead of a link to one.
+      rmSync(project);
+      renameSync(other, project);
+      expect(await dryRun(project)).toMatchObject(REFUSED);
+      // Back in its place, it is the same as before.
+      renameSync(project, other);
+      renameSync(away, project);
+      expect(await dryRun(project)).toMatchObject({ isError: false });
+    }
+  });
+
+  it('is the only one that is read, also when another one is in its place for a moment', async () => {
+    for (const manifest of ['name: shop\nsecret: 1\n', PROJECT['its-hosted.yaml']]) {
+      for (const moment of ['open', 'enter', 'list'] as const) {
+        const { project, other, away } = neighbours();
+        write(other, { 'its-hosted.yaml': manifest });
+        const { call } = await offline(join(project, '..'));
+        const original = BoundFolder.prototype[moment] as (name?: string) => Promise<never>;
+        const during = vi.spyOn(BoundFolder.prototype, moment).mockImplementation(async function (
+          this: BoundFolder,
+          name?: string,
+        ) {
+          // The folder above the project is still being opened.
+          if (this.path !== project) return original.call(this, name);
+          renameSync(project, away);
+          symlinkSync(other, project);
+          try {
+            return await original.call(this, name);
+          } finally {
+            rmSync(project);
+            renameSync(away, project);
+          }
+        });
+        const answer = await call('deploy', { folder: project, dry_run: true });
+        expect(during).toHaveBeenCalled();
+        during.mockRestore();
+        expect(answer).toMatchObject({ isError: false });
+        expect(answer.untrusted.join()).toContain('"web/index.html"');
+        expect(answer.untrusted.join()).not.toContain('secret-word');
+      }
+    }
+  });
 });
 
 describe('a project that cannot be deployed', () => {
@@ -385,6 +467,51 @@ describe('a call that takes long', () => {
     }
   });
 
+  it('stops reading a project when the time is over or the call is cancelled, and waits for the end', async () => {
+    for (const how of ['time', 'cancel', 'close'] as const) {
+      const project = write(tempDir(), PROJECT);
+      const { call, timer, mcp } = await offline(project);
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const original = BoundFolder.prototype.list;
+      const list = vi.spyOn(BoundFolder.prototype, 'list').mockImplementation(async function (
+        this: BoundFolder,
+      ) {
+        started.resolve();
+        await gate.promise;
+        return original.call(this);
+      });
+      onTestFinished(() => list.mockRestore());
+      const controller = new AbortController();
+      const deploy = (signal?: AbortSignal) => call('deploy', { folder: project }, signal);
+      const answer = deploy(controller.signal).catch(() => undefined);
+      await started.promise;
+      if (how === 'cancel') controller.abort();
+      if (how === 'time') {
+        timer.advance(CALL_LIMIT_MS);
+        expect((await answer)?.message).toContain('took too long to read the project');
+        // What does not end counts, so more calls cannot pile up behind it.
+        const more = [deploy(), deploy(), deploy()];
+        await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(4));
+        expect((await deploy()).message).toContain('Other projects are still being read.');
+        timer.advance(CALL_LIMIT_MS);
+        await Promise.all(more);
+      }
+
+      const calls = list.mock.calls.length;
+      let closed = false;
+      const closing = mcp.close().then(() => (closed = true));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(closed).toBe(false);
+      gate.resolve();
+      await closing;
+      await answer;
+      // The folders below were never listed.
+      expect(list).toHaveBeenCalledTimes(calls);
+      list.mockRestore();
+    }
+  });
+
   it('keeps the operation when the connection is lost while it waits', async () => {
     const { server, tools, project } = await setup();
     server.builder.onBuild = async () => {
@@ -481,7 +608,10 @@ describe('untrusted text', () => {
 it('says so when the folder is replaced between the check and the upload', async () => {
   const base = write(tempDir(), { 'shop/file': '', 'other/file': '' });
   const rules = { roots: undefined, cwd: base, homes: [], configDir: join(base, 'none') };
-  const folder = await allowFolder(join(base, 'shop'), rules);
+  const roots = new ProjectRoots();
+  onTestFinished(() => roots.close());
+  const folder = await allowFolder(join(base, 'shop'), rules, roots);
+  onTestFinished(() => folder.close());
   await expect(assertSameFolder(folder)).resolves.toBeUndefined();
   renameSync(join(base, 'shop'), join(base, 'old'));
   mkdirSync(join(base, 'shop'));

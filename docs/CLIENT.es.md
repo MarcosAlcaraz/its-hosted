@@ -25,20 +25,56 @@ Crea una clave para esto y para nada más:
 ssh-keygen -t ed25519 -f ~/.ssh/its_hosted
 ```
 
-En el servidor, añade su parte pública al archivo `~/.ssh/authorized_keys` de una cuenta, en una sola línea que empiece
-con estos límites:
+En el servidor, crea una cuenta que solo sirva para esto. No uses la tuya: los límites de más abajo son para toda la
+cuenta, y algunos no se pueden poner a una sola clave.
+
+```sh
+sudo useradd --create-home --shell /usr/sbin/nologin its-hosted-tunnel
+sudo usermod --password '*' its-hosted-tunnel
+sudo install -d -m 755 /home/its-hosted-tunnel/.ssh
+sudo install -m 644 /dev/null /home/its-hosted-tunnel/.ssh/authorized_keys
+sudoedit /home/its-hosted-tunnel/.ssh/authorized_keys
+```
+
+Escribe la parte pública de la clave en ese archivo, en una sola línea que empiece con estos límites:
 
 ```
 restrict,port-forwarding,permitopen="127.0.0.1:8470",command="/bin/false" ssh-ed25519 AAAA... its-hosted
 ```
 
-Con ellos, la clave no abre ninguna terminal ni ejecuta órdenes. Solo llega al puerto 8470 del propio servidor, donde
-escucha la API (`ITS_HOSTED_API_PORT`).
+**Por sí solos no bastan.** `port-forwarding` vuelve a permitir todos los tipos de reenvío y `permitopen` solo limita uno:
+con la clave, alguien aún podría abrir puertos en el servidor y llegar a sus sockets Unix. Por eso el servidor SSH también
+tiene que limitar la cuenta. Crea `/etc/ssh/sshd_config.d/its-hosted.conf`, o añade esto al final de
+`/etc/ssh/sshd_config` si ese archivo no incluye la carpeta:
+
+```
+Match User its-hosted-tunnel
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8470
+    PermitListen none
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /bin/false
+```
+
+Comprueba el archivo, cárgalo y mira qué se aplica a la cuenta. En algunos sistemas el servicio se llama `sshd`.
+
+```sh
+sudo sshd -t && sudo systemctl reload ssh
+sudo sshd -T -C user=its-hosted-tunnel,host=laptop,addr=192.0.2.1 | grep -Ei 'forward|permit(open|listen|tunnel|tty)'
+```
+
+Tiene que decir `allowtcpforwarding local`, `allowstreamlocalforwarding no`, `permitopen 127.0.0.1:8470` y
+`permitlisten none`. Con las dos partes, la clave no abre ninguna terminal, no ejecuta órdenes y solo llega al puerto 8470
+del propio servidor, donde escucha la API (`ITS_HOSTED_API_PORT`). Si cambias ese puerto, cámbialo en las dos.
 
 Después conéctate una vez a mano, para que tu equipo guarde la clave de host del servidor:
 
 ```sh
-ssh -i ~/.ssh/its_hosted me@server.example
+ssh -i ~/.ssh/its_hosted its-hosted-tunnel@server.example
 ```
 
 Antes de responder `yes`, ejecuta `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` en la consola del servidor y
@@ -65,6 +101,10 @@ nano ~/.config/its-hosted/home.token
 Nunca pegues el token en una conversación con un agente. Ninguna herramienta lo pide. Un token con el alcance `read`
 puede mirar, pero no desplegar.
 
+Los demás usuarios de tu equipo no deben poder escribir en esta carpeta ni en ninguna de las que la contienen: podrían
+hacer que el token se envíe a otro sitio. Si pueden, el cliente se niega a conectar y muestra la orden `chmod` que lo
+corrige. Los archivos de la carpeta no pueden ser enlaces.
+
 ## 4. Describe la conexión
 
 Crea `~/.config/its-hosted/profiles.json`:
@@ -75,7 +115,7 @@ Crea `~/.config/its-hosted/profiles.json`:
     "home": {
       "ssh": {
         "host": "server.example",
-        "user": "me",
+        "user": "its-hosted-tunnel",
         "identityFile": "~/.ssh/its_hosted"
       }
     }
@@ -172,7 +212,7 @@ Abre el agente **en la carpeta del proyecto** y pídele: «publica esto en mi se
 No puede ejecutar órdenes en el servidor, hacer pública una app, eliminarla ni ver secretos.
 
 - Solo se puede desplegar la carpeta que el agente tiene abierta, o una dentro de ella. La carpeta personal y `/`, nunca:
-  un agente abierto ahí no puede desplegar nada.
+  un agente abierto ahí no puede desplegar nada. Si cambias la carpeta por otra, reinicia el agente en ella.
 - Los archivos de entorno (`.env`), las claves privadas, `.git` y `node_modules` se quedan siempre en tu equipo.
   `.gitignore` y `.dockerignore` dejan fuera lo demás.
 - Una llamada termina como mucho a los 50 segundos. Un despliegue más largo sigue, y el agente lo consulta con

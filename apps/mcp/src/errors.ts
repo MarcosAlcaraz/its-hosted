@@ -11,7 +11,7 @@ export type ClientErrorCode =
   | 'ssh'
   /** The API could not be reached. The request was not sent, or it only reads. */
   | 'unreachable'
-  /** A request that changes something was sent, and its answer never came. */
+  /** A request that changes something was sent, and no answer says what became of it. */
   | 'answer_lost'
   /** The API answered with an error. */
   | 'refused'

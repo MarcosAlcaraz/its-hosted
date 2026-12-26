@@ -82,7 +82,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       });
       const ended = untilEnded(io);
       try {
-        await mcp.server.connect(new StdioServerTransport(io.stdin, io.stdout));
+        await mcp.connect(new StdioServerTransport(io.stdin, io.stdout));
         await ended;
       } finally {
         // Together: an upload that waits for the tunnel ends when the tunnel does.

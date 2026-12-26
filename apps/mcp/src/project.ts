@@ -1,6 +1,4 @@
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { join, posix } from 'node:path';
+import { posix } from 'node:path';
 import {
   MANIFEST_FILE,
   ManifestError,
@@ -8,7 +6,7 @@ import {
   type Manifest,
   type Service,
 } from '@its-hosted/contracts';
-import { PackError, selectFiles, type Selection } from '@its-hosted/packer';
+import { PackError, selectFiles, type BoundFolder, type Selection } from '@its-hosted/packer';
 import { ClientError } from './errors.js';
 import { assertSameFolder, type AllowedFolder } from './folders.js';
 
@@ -52,9 +50,14 @@ export function listPaths(paths: readonly string[]): string {
 /**
  * Reads the manifest, chooses the files and checks that each service has its Dockerfile among them, so a deploy that
  * cannot work ends here with what is missing. The server checks everything again.
+ *
+ * Everything is read from the folder that was opened, also what an error shows. When `signal` aborts, the rest is not
+ * read.
  */
-export async function readProject(folder: AllowedFolder): Promise<Project> {
-  const text = await readManifest(folder.path);
+export async function readProject(allowed: AllowedFolder, signal: AbortSignal): Promise<Project> {
+  signal.throwIfAborted();
+  const text = await readManifest(allowed.folder, signal);
+  signal.throwIfAborted();
   if (text === undefined) {
     throw new ClientError(
       'project',
@@ -75,11 +78,11 @@ export async function readProject(folder: AllowedFolder): Promise<Project> {
   }
   let selection: Selection;
   try {
-    selection = await selectFiles(folder.path);
+    selection = await selectFiles(allowed.folder, { signal });
   } catch (error) {
     throw error instanceof PackError ? packingProblem(error) : error;
   }
-  await assertSameFolder(folder);
+  await assertSameFolder(allowed);
   const uploaded = new Set(selection.files.map((file) => file.path));
   if (!uploaded.has(MANIFEST_FILE)) {
     throw new ClientError(
@@ -124,24 +127,22 @@ export function packingProblem(error: PackError): ClientError {
 }
 
 /** The text of the manifest, or `undefined` when there is none. A link is not followed, as in the packer. */
-async function readManifest(root: string): Promise<string | undefined> {
+async function readManifest(folder: BoundFolder, signal: AbortSignal): Promise<string | undefined> {
   const unreadable = (reason: string): ClientError =>
     new ClientError('project', `${MANIFEST_FILE} ${reason}. Nothing was uploaded.`);
   try {
-    const handle = await open(
-      join(root, MANIFEST_FILE),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
+    const handle = await folder.open(MANIFEST_FILE);
     try {
       const stats = await handle.stat();
       if (!stats.isFile()) throw unreadable('is not a regular file');
       if (stats.size > MAX_MANIFEST_BYTES) throw unreadable('is larger than 256 KiB');
-      return await handle.readFile('utf8');
+      return await handle.readFile({ encoding: 'utf8', signal });
     } finally {
       await handle.close();
     }
   } catch (error) {
     if (error instanceof ClientError) throw error;
+    if (error instanceof PackError) throw packingProblem(error);
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return undefined;
     throw unreadable(code === 'ELOOP' ? 'is a link, and links are not followed' : 'cannot be read');

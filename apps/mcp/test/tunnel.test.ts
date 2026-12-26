@@ -90,10 +90,15 @@ describe('the tunnel', () => {
     const ssh = fakeSsh({ api: await api() });
     const { connection } = connectThrough(ssh);
     expect(await (await connection.api()).server()).toEqual(STATUS);
-    const requests = ssh.sent().split('\r\n\r\n');
-    expect(requests[0]).toContain('GET /healthz');
-    expect(requests[0]).not.toMatch(/ih_|authorization/i);
-    expect(requests[1]).toContain(`authorization: Bearer ${TOKEN}`);
+    const requests = ssh.sent().split('\r\n\r\n').filter(Boolean);
+    const last = requests.pop();
+    expect(last).toContain('GET /v1/server');
+    expect(last).toContain(`authorization: Bearer ${TOKEN}`);
+    expect(requests).not.toEqual([]);
+    for (const request of requests) {
+      expect(request).toContain('GET /healthz');
+      expect(request).not.toMatch(/ih_|authorization/i);
+    }
 
     await (await connection.api()).server();
     expect(ssh.runs()).toHaveLength(1);
@@ -104,7 +109,7 @@ describe('the tunnel', () => {
     const ssh = fakeSsh({ api: await api() });
     const { connection } = connectThrough(ssh);
     await (await connection.api()).server();
-    process.kill(ssh.runs()[0]?.pid ?? 0);
+    process.kill(ssh.firstPid());
     expect(await (await connection.api()).server()).toEqual(STATUS);
     expect(ssh.runs()).toHaveLength(2);
   });
@@ -115,7 +120,7 @@ describe('the tunnel', () => {
       const ssh = fakeSsh({ api: port, stubborn });
       const { connection, timer } = connectThrough(ssh);
       await connection.api();
-      const pid = ssh.runs()[0]?.pid ?? 0;
+      const pid = ssh.firstPid();
       expect(isRunning(pid)).toBe(true);
       const closed = connection.close();
       if (stubborn) timer.advance(KILL_AFTER_MS);
@@ -136,8 +141,62 @@ describe('the tunnel', () => {
       else void connection.close();
       expect((await opening).code).toBe(reason);
       await connection.close();
-      expect(isRunning(ssh.runs()[0]?.pid ?? 0)).toBe(false);
+      expect(isRunning(ssh.firstPid())).toBe(false);
     }
+  });
+
+  /**
+   * A server on which each connection may lead to another program. `isApi` says which ones lead to the API, by the order
+   * of their first request. The result tells on which ones a token arrived.
+   */
+  async function severalPrograms(options: {
+    isApi: (connection: number) => boolean;
+    /** Which answer about its health is the last one on its connection. */
+    closesAfter?: number;
+  }): Promise<{ port: number; tokens: () => { connection: number }[] }> {
+    const connections: unknown[] = [];
+    let checks = 0;
+    const tokens: { connection: number }[] = [];
+    const port = await api((request, response) => {
+      if (!connections.includes(request.socket)) connections.push(request.socket);
+      const connection = connections.indexOf(request.socket);
+      if (request.headers.authorization !== undefined) tokens.push({ connection });
+      const isHealth = request.url === '/healthz';
+      if (!options.isApi(connection)) return void response.end('hello');
+      if (isHealth && ++checks === options.closesAfter) response.setHeader('connection', 'close');
+      response.end(JSON.stringify(isHealth ? { status: 'ok' } : STATUS));
+    });
+    return { port, tokens: () => tokens };
+  }
+
+  it('sends no token on another connection than the one that was checked', async () => {
+    // An answer about the health ends its connection, and the next one leads to something else. The first answer is to
+    // the check of the new connection. The second is to the look at whether the idle one still works.
+    for (const closesAfter of [1, 2]) {
+      const isApi = (connection: number): boolean => connection === 0;
+      const { port, tokens } = await severalPrograms({ isApi, closesAfter });
+      const { connection } = connectThrough(fakeSsh({ api: port }));
+      const error = await failure(connection.api().then((client) => client.server()));
+      expect(error.code).toBe('unreachable');
+      expect(tokens()).toEqual([]);
+    }
+  });
+
+  it('checks each connection that calls at the same time need', async () => {
+    const { port, tokens } = await severalPrograms({ isApi: (connection) => connection === 0 });
+    const ssh = fakeSsh({ api: port });
+    const { connection } = connectThrough(ssh);
+    const client = await connection.api();
+    const answers = await Promise.allSettled([client.server(), client.server(), client.server()]);
+    expect(ssh.runs()).toHaveLength(3);
+    expect(answers.map(({ status }) => status)).toEqual(['fulfilled', 'rejected', 'rejected']);
+    expect(tokens()).toEqual([{ connection: 0 }]);
+
+    // Connections that lead to the API serve calls at the same time.
+    const good = await severalPrograms({ isApi: () => true });
+    const other = await connectThrough(fakeSsh({ api: good.port })).connection.api();
+    expect(await Promise.all([other.server(), other.server()])).toEqual([STATUS, STATUS]);
+    expect(new Set(good.tokens().map((sent) => sent.connection)).size).toBe(2);
   });
 
   it('sends no token when something else answers on the server', async () => {
@@ -256,7 +315,7 @@ describe('direct mode', () => {
       expect(change.code).toBe('answer_lost');
       expect(change.hint).toContain('app_status');
     }
-    // Also for a second change at the same time, on a connection that has not received anything yet.
+    // Also for a second change at the same time, on a connection of its own.
     const client = await reset.connection.api();
     const both = await Promise.all(
       ['shop', 'other'].map((app) => failure(client.change(app, 'stop'))),
@@ -272,5 +331,37 @@ describe('direct mode', () => {
     const nobody = connectThrough(fakeSsh({ api: 1 }), { url: `http://127.0.0.1:${port}` });
     const refused = await failure((await nobody.connection.api()).change('shop', 'stop'));
     expect(refused.code).toBe('unreachable');
+  });
+
+  it('says that a change may have happened when its answer makes no sense, and sends it once', async () => {
+    for (const { status, body } of [
+      { status: 202, body: '{"operation":' },
+      { status: 202, body: '{"operation":{"id":"secret-word"}}' },
+      { status: 200, body: '' },
+      { status: 502, body: '<h1>secret-word</h1>' },
+      { status: 500, body: '{"error":{"code":"internal","message":"Internal error."}}' },
+    ]) {
+      const changed: string[] = [];
+      const port = await api((request, response) => {
+        changed.push(request.url ?? '');
+        response.writeHead(status).end(body);
+      });
+      const { connection } = connectThrough(fakeSsh({ api: 1 }), {
+        url: `http://127.0.0.1:${port}`,
+      });
+      const error = await failure((await connection.api()).change('shop', 'stop'));
+      expect(error.code).toBe('answer_lost');
+      expect(error.message).toContain(`(HTTP ${status}). The server may have accepted it.`);
+      expect(error.message).not.toContain('secret-word');
+      expect(error.hint).toContain('use app_status with the name of the app');
+      expect(changed).toEqual(['/v1/apps/shop/stop']);
+    }
+    // A refusal of the server is one.
+    const port = await api((_request, response) =>
+      response.writeHead(409).end('{"error":{"code":"app_busy","message":"Busy."}}'),
+    );
+    const { connection } = connectThrough(fakeSsh({ api: 1 }), { url: `http://127.0.0.1:${port}` });
+    const busy = await failure((await connection.api()).change('shop', 'stop'));
+    expect(busy).toMatchObject({ code: 'refused', message: 'Busy. [app_busy]' });
   });
 });

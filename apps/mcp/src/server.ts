@@ -6,11 +6,13 @@ import {
   ReleaseNameSchema,
 } from '@its-hosted/contracts';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   CallToolRequestSchema,
   ErrorCode,
   ListToolsRequestSchema,
   McpError,
+  RootsListChangedNotificationSchema,
   type CallToolResult,
   type Tool,
   type ToolAnnotations,
@@ -19,7 +21,7 @@ import { z } from 'zod';
 import type { ServerConnection } from './connection.js';
 import { DEPLOY_ID_PATTERN, Deploys } from './deploys.js';
 import { ClientError } from './errors.js';
-import { allowFolder, type FolderRules } from './folders.js';
+import { allowFolder, ProjectRoots, type FolderRules } from './folders.js';
 import { readProject, type Project } from './project.js';
 import {
   appResult,
@@ -40,6 +42,8 @@ export const CALL_LIMIT_MS = 50_000;
 export const POLL_MS = 1_000;
 /** How long the client may take to say which folders it has open. */
 const ROOTS_TIMEOUT_MS = 5_000;
+/** Projects that are read at the same time. One that was given up counts until it has really ended. */
+const MAX_READING = 4;
 const DEFAULT_LINES = 100;
 
 const INSTRUCTIONS = `Deploys apps from a local project folder to the user's own server, where they get a private address.
@@ -166,20 +170,23 @@ export interface McpOptions {
 
 /** The MCP server with its eight tools. */
 export class ItsHostedMcp {
-  /** Connect it to a transport. */
-  readonly server: Server;
+  readonly #server: Server;
   readonly #options: McpOptions;
   readonly #deploys: Deploys;
+  readonly #roots = new ProjectRoots();
+  /** Projects that are being read. */
+  readonly #reading = new Set<Promise<unknown>>();
+  readonly #stopping = new AbortController();
 
   constructor(options: McpOptions) {
     this.#options = options;
     this.#deploys = new Deploys(options.connection);
-    this.server = new Server(
+    this.#server = new Server(
       { name: 'its-hosted', version: options.version },
       { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
     );
-    this.server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: listTools() }));
-    this.server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
+    this.#server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: listTools() }));
+    this.#server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
       // The name is the client's text, so it is not repeated.
       if (!Object.hasOwn(SCHEMAS, params.name)) {
         throw new McpError(ErrorCode.InvalidParams, 'There is no tool with this name.');
@@ -190,11 +197,30 @@ export class ItsHostedMcp {
         return errorResult(error);
       }
     });
+    // Which folders those are is recorded as soon as the client names them, and not when the first deploy comes.
+    const record = (): void => void this.#announced(this.#stopping.signal).catch(() => {});
+    this.#server.oninitialized = record;
+    this.#server.setNotificationHandler(RootsListChangedNotificationSchema, record);
   }
 
-  /** Ends the connection with the client and the uploads that are running. The tunnel is closed by its owner. */
+  /** Starts to serve a client. The working directory is recorded before it can ask for anything. */
+  async connect(transport: Transport): Promise<void> {
+    await this.#roots.add(this.#options.folders.cwd);
+    await this.#server.connect(transport);
+  }
+
+  /**
+   * Ends the connection with the client, the uploads and the reading of projects, and waits for them. The tunnel is
+   * closed by its owner.
+   */
   async close(): Promise<void> {
-    await Promise.all([this.server.close(), this.#deploys.close()]);
+    this.#stopping.abort();
+    await Promise.all([
+      this.#server.close(),
+      this.#deploys.close(),
+      Promise.allSettled(this.#reading),
+    ]);
+    await this.#roots.close();
   }
 
   async #call(name: ToolName, input: unknown, signal: AbortSignal): Promise<CallToolResult> {
@@ -249,14 +275,7 @@ export class ItsHostedMcp {
     signal: AbortSignal,
   ): Promise<CallToolResult> {
     return this.#limited(async (limit) => {
-      const project = await limit.race(this.#project(folder));
-      if (project === EXPIRED) {
-        throw new ClientError(
-          'too_slow',
-          'It took too long to read the project. Nothing was uploaded.',
-          'Leave out folders that the build does not need with .gitignore or .dockerignore.',
-        );
-      }
+      const project = await this.#project(folder, limit, signal);
       if (dryRun) return dryRunResult(project);
       if (signal.aborted) throw new ClientError('stopped', 'The deploy was cancelled.');
       const deploy = this.#deploys.start(project.manifest.name, project.selection);
@@ -273,17 +292,55 @@ export class ItsHostedMcp {
     });
   }
 
-  async #project(folder: string): Promise<Project> {
-    const roots = await this.#roots();
-    return readProject(await allowFolder(folder, { ...this.#options.folders, roots }));
+  /** Reads a project within the time of the call. When that is over, or the call is cancelled, the reading ends too. */
+  async #project(folder: string, limit: TimeLimit, signal: AbortSignal): Promise<Project> {
+    const cancelled = AbortSignal.any([signal, this.#stopping.signal]);
+    const ended = AbortSignal.any([cancelled, limit.signal]);
+    if (this.#reading.size >= MAX_READING) {
+      throw new ClientError(
+        'too_slow',
+        'Other projects are still being read. Nothing was uploaded.',
+        'Try again later.',
+      );
+    }
+    const reading = this.#read(folder, ended);
+    this.#reading.add(reading);
+    const forget = (): void => void this.#reading.delete(reading);
+    reading.then(forget, forget);
+    try {
+      const project = await limit.race(reading);
+      if (project !== EXPIRED) return project;
+    } catch (error) {
+      if (!ended.aborted) throw error;
+    }
+    if (cancelled.aborted) throw new ClientError('stopped', 'The deploy was cancelled.');
+    throw new ClientError(
+      'too_slow',
+      'It took too long to read the project. Nothing was uploaded.',
+      'Leave out folders that the build does not need with .gitignore or .dockerignore.',
+    );
   }
 
-  /** The folders the client has open, or `undefined` when it announces none. */
-  async #roots(): Promise<string[] | undefined> {
-    if (this.server.getClientCapabilities()?.roots === undefined) return undefined;
+  async #read(folder: string, signal: AbortSignal): Promise<Project> {
+    signal.throwIfAborted();
+    const roots = await this.#announced(signal);
+    signal.throwIfAborted();
+    const rules = { ...this.#options.folders, roots };
+    const allowed = await allowFolder(folder, rules, this.#roots);
     try {
-      const { roots } = await this.server.listRoots({}, { timeout: ROOTS_TIMEOUT_MS });
-      return roots.length === 0 ? undefined : roots.map(({ uri }) => uri);
+      return await readProject(allowed, signal);
+    } finally {
+      await allowed.close();
+    }
+  }
+
+  /** The folders the client has open, or `undefined` when it announces none. New ones are recorded. */
+  async #announced(signal: AbortSignal): Promise<string[] | undefined> {
+    if (this.#server.getClientCapabilities()?.roots === undefined) return undefined;
+    let uris: string[];
+    try {
+      const { roots } = await this.#server.listRoots({}, { timeout: ROOTS_TIMEOUT_MS, signal });
+      uris = roots.map(({ uri }) => uri);
     } catch {
       // Not replaced by the working directory, which the client may not have meant.
       throw new ClientError(
@@ -292,6 +349,8 @@ export class ItsHostedMcp {
         'Try again, or restart the coding agent in the folder of the project.',
       );
     }
+    await this.#roots.addAnnounced(uris);
+    return uris.length === 0 ? undefined : uris;
   }
 
   #change(
