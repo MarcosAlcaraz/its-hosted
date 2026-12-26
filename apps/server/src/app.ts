@@ -1,7 +1,7 @@
 import { scopeAllows, type Scope } from '@its-hosted/contracts';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { z } from 'zod';
-import { installAudit } from './audit.js';
+import { installAudit, isRead } from './audit.js';
 import type { Clock } from './clock.js';
 import { ApiError, installErrorHandlers, notFound } from './errors.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
@@ -129,7 +129,8 @@ function authenticate(v1: FastifyInstance, context: ServerContext): void {
         'Ask the server admin for a token with that scope.',
       );
     }
-    context.tokens.markUsed(auth);
+    // Other requests are marked together with their audit record.
+    if (isRead(request.method)) context.tokens.markUsed(auth);
   });
 }
 

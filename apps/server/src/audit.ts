@@ -20,6 +20,10 @@ declare module 'fastify' {
 
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+export function isRead(method: string): boolean {
+  return READ_METHODS.has(method);
+}
+
 /** Recorded instead of a path that matches no route. */
 const UNKNOWN_ROUTE = '(unknown route)';
 
@@ -58,6 +62,13 @@ function entryFor(context: ServerContext, request: FastifyRequest, status: numbe
   };
 }
 
+/** Writes the audit record. The token's last use is part of the change, so call it in a transaction. */
+function append(context: ServerContext, request: FastifyRequest, status: number): void {
+  const entry = entryFor(context, request, status);
+  if (request.auth !== null && entry.outcome !== 'denied') context.tokens.markUsed(request.auth);
+  context.store.audit.append(entry);
+}
+
 /**
  * Records every state-changing request, refused ones included.
  *
@@ -74,7 +85,7 @@ export function installAudit(v1: FastifyInstance, context: ServerContext): void 
     if (recorded.has(request)) throw new Error('This request already has an audit record.');
     const recordedWork = (): T => {
       const value = runSync(work);
-      context.store.audit.append(entryFor(context, request, this.statusCode));
+      append(context, request, this.statusCode);
       return value;
     };
     const result = context.store.transaction(recordedWork as SyncWork<T>);
@@ -83,9 +94,9 @@ export function installAudit(v1: FastifyInstance, context: ServerContext): void 
   });
 
   v1.addHook('onSend', async (request, reply, payload) => {
-    if (READ_METHODS.has(request.method) || recorded.has(request)) return payload;
+    if (isRead(request.method) || recorded.has(request)) return payload;
     try {
-      context.store.audit.append(entryFor(context, request, reply.statusCode));
+      context.store.transaction(() => append(context, request, reply.statusCode));
       recorded.add(request);
       return payload;
     } catch (error) {

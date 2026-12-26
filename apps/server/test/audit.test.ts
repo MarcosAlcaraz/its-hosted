@@ -319,7 +319,7 @@ describe('audit log', () => {
     });
     expect(refused.statusCode).toBe(500);
     expect(refused.json().error.code).toBe('internal');
-    expect(store.tokens.list().map((t) => t.name)).toEqual(['laptop']);
+    expect(store.tokens.list().map((t) => [t.name, t.lastUsedAt])).toEqual([['laptop', null]]);
 
     failing.mockRestore();
     const accepted = await app.inject({
@@ -328,7 +328,10 @@ describe('audit log', () => {
       headers: { authorization },
     });
     expect(accepted.statusCode).toBe(200);
-    expect(store.tokens.list().map((t) => t.name)).toEqual(['laptop', 'made-by-route']);
+    expect(store.tokens.list().map((t) => [t.name, t.lastUsedAt])).toEqual([
+      ['laptop', '2026-01-01T00:00:00.000Z'],
+      ['made-by-route', null],
+    ]);
     expect(store.audit.list().map((r) => [r.action, r.outcome, r.status])).toEqual([
       ['note.create', 'succeeded', 200],
     ]);
@@ -366,6 +369,7 @@ describe('audit log', () => {
     const denied = await app.inject({ method: 'POST', url: '/v1/apps/shop/deploy' });
 
     expect([allowed.statusCode, denied.statusCode]).toEqual([500, 500]);
+    expect(store.tokens.list().map((t) => t.lastUsedAt)).toEqual([null]);
     expect(denied.json()).toEqual({ error: { code: 'internal', message: 'Internal error.' } });
   });
 });
