@@ -23,6 +23,7 @@ Defínelos en el entorno o en un archivo de entorno junto a `compose.yaml`. Todo
 |---|---|---|
 | `ITS_HOSTED_PRIVATE_BIND` | `127.0.0.1` | Dirección donde se publican los puertos privados. Suele ser una dirección IPv4 LAN o de Tailscale del servidor. Se rechazan `0.0.0.0` y `::`. |
 | `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Rango de puertos privados, como mucho 1000. Cambiarlo obliga a reiniciar la pasarela y el servidor. Al arrancar, las apps fuera del nuevo rango pasan a puertos libres dentro de él; si no hay suficientes, el servidor no arranca y no mueve ninguna. |
+| `ITS_HOSTED_APPS_MEMORY_MIB` | tres cuartos de la memoria del equipo | Memoria, en MiB, que pueden usar juntos los contenedores de todas las apps. |
 | `ITS_HOSTED_API_PORT` | `8470` | Puerto de la API en `127.0.0.1` del servidor. |
 | `ITS_HOSTED_EDGE_SUBNET` | `10.237.10.0/24` | Subred de la red `edge` (escuchas publicadas de la pasarela). |
 | `ITS_HOSTED_CONTROL_SUBNET` | `10.237.11.0/24` | Subred de la red `control` (servidor y escucha de sondeos). |
@@ -31,6 +32,35 @@ Defínelos en el entorno o en un archivo de entorno junto a `compose.yaml`. Todo
 | `ITS_HOSTED_SERVER_IMAGE` | `its-hosted/server:dev` | Imagen del servidor. |
 
 Cambia las subredes solo si chocan con una red que ya usas.
+
+## Despliegues y vueltas atrás
+
+- Un despliegue construye una versión nueva y la arranca junto a la actual. La versión nueva solo recibe el tráfico
+  cuando todos sus servicios responden bien. Si algo falla, se elimina y la versión actual sigue sirviendo.
+- **Las dos versiones funcionan a la vez durante un rato corto**, y las dos necesitan memoria. Si no caben en
+  `ITS_HOSTED_APPS_MEMORY_MIB`, el despliegue se rechaza y no cambia nada.
+- Si tu app usa una base de datos externa, las dos versiones pueden usarla en el mismo momento. Haz que cada versión
+  funcione con los datos de la anterior. Por ejemplo, añade una columna en un despliegue y deja de usar la antigua en
+  otro posterior.
+- **Los datos escritos dentro de un contenedor se pierden en cada despliegue y vuelta atrás.** Guárdalos en un servicio
+  fuera de la app.
+- Un servicio con ruta, o con puerto y ruta de salud, debe responder por HTTP. Cualquier otro servicio debe seguir en
+  marcha.
+- Se conservan las últimas 5 versiones correctas. Una vuelta atrás arranca de nuevo una de ellas, con sus imágenes y su
+  configuración, y pasa las mismas comprobaciones. No deshace los cambios en una base de datos externa.
+- Una app parada sigue parada cuando el servidor se reinicia, y conserva su dirección.
+
+## Eliminar una app
+
+Los clientes no pueden eliminar apps. Usa la CLI de administración junto al servidor en marcha
+(`node apps/server/dist/bin/admin.js` hasta que exista el instalador) y repite el nombre de la app:
+
+```sh
+node apps/server/dist/bin/admin.js app delete blog --confirm blog
+```
+
+Esto elimina sus contenedores, redes, imágenes, versiones y dirección privada. No se puede deshacer. El registro de
+auditoría conserva la eliminación.
 
 ## Cómo se aísla la pasarela
 

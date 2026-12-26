@@ -8,6 +8,7 @@ import {
   type GatewayContainer,
   type ImageSummary,
   type InspectOptions,
+  type LogOptions,
   type NetworkScope,
   type NetworkSummary,
   type RemoveOptions,
@@ -16,6 +17,7 @@ import {
 import {
   EngineError,
   joinFailure,
+  leaveFailure,
   notGateway,
   notOwned,
   notUpstreamNetwork,
@@ -42,7 +44,7 @@ import {
   type ContainerDefinition,
   type PolicyOptions,
 } from './policy.js';
-import { checkStopTimeout, parseNetworkScope } from './spec.js';
+import { checkStopTimeout, parseNetworkScope, type ResourceLimits } from './spec.js';
 
 interface FakeObject {
   id: string;
@@ -59,6 +61,8 @@ interface FakeContainer extends FakeObject {
   /** Restarts by the restart policy. Tests may raise it to stand for a crash loop. */
   restartCount: number;
   definition: ContainerDefinition | null;
+  /** What the container has printed. */
+  output: string;
   /** Addresses on its networks, as the deploy file fixes them for the gateway. */
   addresses: string[];
   /** Ids of the networks joined after creation, as the gateway joins release networks. */
@@ -107,6 +111,7 @@ export class FakeDockerHost {
       exitCode: null,
       restartCount: 0,
       definition: null,
+      output: '',
       addresses: [...(input.addresses ?? [])],
       joined: new Set(),
     });
@@ -142,6 +147,13 @@ export class FakeDockerHost {
       labels: { ...input.labels },
     });
     return id;
+  }
+
+  /** Makes a container print text, as if its process had. */
+  print(idOrName: string, text: string): void {
+    const container = findIn(this.containers, idOrName);
+    if (container === undefined) throw new Error('There is no such container.');
+    container.output += text;
   }
 
   hasContainer(idOrName: string): boolean {
@@ -263,6 +275,36 @@ export class FakeContainerEngine implements ContainerEngine {
     if (failure !== undefined) throw failure;
   }
 
+  async detachGateway(
+    gateway: GatewayContainer,
+    networks: readonly ReleaseNetworkRef[],
+    options: InspectOptions = {},
+  ): Promise<void> {
+    const wanted = releaseNetworkRefs(networks);
+    options.signal?.throwIfAborted();
+    const container = findIn(this.host.containers, gateway.container);
+    if (container === undefined) return;
+    if (!gateway.addresses.every((address) => container.addresses.includes(address))) {
+      throw notGateway();
+    }
+    const failures: unknown[] = [];
+    for (const scope of wanted) {
+      const network = this.host.networks.get(scope.id);
+      if (network === undefined || !container.joined.has(scope.id)) continue;
+      if (isReleaseNetwork(this.instanceId, scope, network.name, network.labels)) {
+        container.joined.delete(scope.id);
+      } else {
+        failures.push(notUpstreamNetwork(scope.id));
+      }
+    }
+    const failure = leaveFailure(failures);
+    if (failure !== undefined) throw failure;
+  }
+
+  checkService(spec: Parameters<ContainerEngine['checkService']>[0]): ResourceLimits {
+    return this.policy.check(spec);
+  }
+
   async createService(input: Parameters<ContainerEngine['createService']>[0]) {
     const unbound = this.policy.build(input);
     const name = unbound.HostConfig.NetworkMode;
@@ -287,6 +329,7 @@ export class FakeContainerEngine implements ContainerEngine {
       exitCode: null,
       restartCount: 0,
       definition: structuredClone(definition),
+      output: '',
       addresses: [],
       joined: new Set(),
     };
@@ -351,6 +394,7 @@ export class FakeContainerEngine implements ContainerEngine {
 
   async stopContainer(idOrName: string, options: StopOptions = {}): Promise<void> {
     checkStopTimeout(options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS);
+    options.signal?.throwIfAborted();
     const container = this.owned(this.host.containers, idOrName, 'Container');
     if (container.state === 'running' || container.state === 'restarting') {
       container.state = 'exited';
@@ -368,6 +412,16 @@ export class FakeContainerEngine implements ContainerEngine {
       );
     }
     this.host.containers.delete(container.id);
+  }
+
+  async containerLogs(idOrName: string, options: LogOptions): Promise<string> {
+    options.signal?.throwIfAborted();
+    const { output } = this.owned(this.host.containers, idOrName, 'Container');
+    if (output === '') return '';
+    const lines = output.split('\n');
+    const ended = lines.at(-1) === '';
+    if (ended) lines.pop();
+    return lines.slice(-options.tail).join('\n') + (ended ? '\n' : '');
   }
 
   async listImages(filter?: LabelFilter): Promise<ImageSummary[]> {

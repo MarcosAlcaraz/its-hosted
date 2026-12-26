@@ -193,6 +193,13 @@ export class ContainerPolicy {
     return resolved;
   }
 
+  /** Checks an untrusted service description as `build` does, and returns the limits its container would have. */
+  check(input: unknown): ResourceLimits {
+    this.build(input);
+    const spec = parseServiceSpec(input);
+    return this.resolveResources(spec.service, spec.resources);
+  }
+
   /** Validates an untrusted service description and returns the container definition for it. */
   build(input: unknown): ContainerDefinition {
     const spec = parseServiceSpec(input);

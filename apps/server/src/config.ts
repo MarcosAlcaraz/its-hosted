@@ -66,14 +66,15 @@ const portRange = z.string().transform((value, context) => {
   return range;
 });
 
-const count = (fallback: number, max = Number.MAX_SAFE_INTEGER) =>
+const positiveInteger = (max = Number.MAX_SAFE_INTEGER) =>
   z
     .string()
     .regex(/^\d{1,15}$/, { error: 'expected a positive integer' })
     .transform(Number)
     .refine((value) => value >= 1, { error: 'expected a positive integer' })
-    .refine((value) => value <= max, { error: `expected a positive integer of at most ${max}` })
-    .default(fallback);
+    .refine((value) => value <= max, { error: `expected a positive integer of at most ${max}` });
+
+const count = (fallback: number, max?: number) => positiveInteger(max).default(fallback);
 
 /**
  * The longest build time limit. Node runs a timer set to more than 2^31 - 1 ms after about 1 ms,
@@ -108,6 +109,9 @@ export const DEFAULT_BUILD_SETTINGS = Object.freeze({
   cacheMaxMiB: 10 * 1024,
   minFreeDiskMiB: 5 * 1024,
 });
+
+/** The part of the server's memory that apps may use together, unless `ITS_HOSTED_APPS_MEMORY_MIB` is set. */
+export const DEFAULT_APPS_MEMORY_SHARE = 0.75;
 
 const ConfigSchema = z.object({
   ITS_HOSTED_API_HOST: ip.default('127.0.0.1'),
@@ -147,6 +151,8 @@ const ConfigSchema = z.object({
   ),
   ITS_HOSTED_BUILD_CACHE_MAX_MIB: count(DEFAULT_BUILD_SETTINGS.cacheMaxMiB),
   ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB: count(DEFAULT_BUILD_SETTINGS.minFreeDiskMiB),
+  // Without it, the budget is a share of the server's memory (`DEFAULT_APPS_MEMORY_SHARE`).
+  ITS_HOSTED_APPS_MEMORY_MIB: positiveInteger().optional(),
 });
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -160,6 +166,8 @@ export interface Config {
   gateway: GatewaySettings | null;
   sources: SourceLimits;
   builds: BuildConfig;
+  /** The most memory all apps may use together. `null` for the default share of the server's memory. */
+  appsMemoryMiB: number | null;
 }
 
 /** How images are built. */
@@ -265,5 +273,6 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
       cacheMaxMiB: values.ITS_HOSTED_BUILD_CACHE_MAX_MIB,
       minFreeDiskMiB: values.ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB,
     },
+    appsMemoryMiB: values.ITS_HOSTED_APPS_MEMORY_MIB ?? null,
   };
 }

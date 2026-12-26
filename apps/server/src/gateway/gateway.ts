@@ -102,8 +102,17 @@ export interface ReleaseActivation {
    * without one, any answer of the service is enough.
    */
   health?: Readonly<Record<string, string>>;
-  /** Services of the release without a port: each must keep running. */
+  /** Services of the release that are not probed over HTTP: each must keep running. */
   running?: readonly RunningCheck[];
+  /** Services without a route that must answer their health path. They are probed like routed ones and get no traffic. */
+  internal?: readonly Upstream[];
+  /** Called once every check passed, before the routes are loaded. Throwing cancels the activation. */
+  onPassed?: () => void;
+  /**
+   * Changes stored in the same transaction as the routes, so a crash never leaves one without the other. Throwing
+   * cancels the activation, and Caddy gets the committed routes back.
+   */
+  onCommit?: () => void;
 }
 
 /** Whether the release received the traffic, and the result of each check. */
@@ -221,6 +230,8 @@ export class Gateway {
     const wanted = activation.routes.map(copyRoute);
     const health = new Map(Object.entries(activation.health ?? {}));
     const running = [...(activation.running ?? [])];
+    const internal = (activation.internal ?? []).map(copyUpstream);
+    const { onPassed, onCommit } = activation;
     return this.#forApp(app, async () => {
       if (this.#store.routing.portOf(app) === undefined) {
         throw invalidConfig('The app has no private port.');
@@ -229,7 +240,7 @@ export class Gateway {
       for (const path of health.values()) {
         if (!isRoutePath(path)) throw invalidConfig('A health path is not valid.');
       }
-      const targets = probeTargets(app, wanted);
+      const targets = probeTargets(app, [...wanted.map((route) => route.upstream), ...internal]);
       const stop = this.#stopping.signal;
       return this.#activate(
         app,
@@ -238,6 +249,7 @@ export class Gateway {
         health,
         running,
         signal === undefined ? stop : AbortSignal.any([stop, signal]),
+        { onPassed, onCommit },
       );
     });
   }
@@ -248,12 +260,13 @@ export class Gateway {
    * stops its traffic. A route to any other service is refused (`GATEWAY_NOT_PROBED`): a new release receives traffic
    * only through `activate`. Invalid routes are refused before anything is loaded, and Caddy joins the routes' release
    * networks first. When a network cannot be joined, Caddy refuses the configuration or cannot be reached, the stored
-   * routes stay as they were, so neither the background check nor a restart can activate the failed change.
+   * routes stay as they were, so neither the background check nor a restart can activate the failed change. `onCommit`
+   * stores its changes in the same transaction as the routes.
    */
-  setRoutes(app: string, routes: readonly Route[]): Promise<void> {
+  setRoutes(app: string, routes: readonly Route[], onCommit?: () => void): Promise<void> {
     const wanted = routes.map(copyRoute);
     return this.#forApp(app, () =>
-      this.#serial((signal) => this.#switchRoutes(app, wanted, new Set(), signal)),
+      this.#serial((signal) => this.#switchRoutes(app, wanted, new Set(), signal, onCommit)),
     );
   }
 
@@ -261,13 +274,16 @@ export class Gateway {
    * Stops an app's traffic and frees its private port and routes, for an app that is being deleted. The port stays
    * with the app until Caddy has removed its listener, so the next app to get the port can never reach the deleted
    * app's services. When Caddy refuses the change or cannot be reached, the app keeps its port and routes. Returns
-   * whether the app had a port.
+   * whether the app had a port. `onCommit` stores its changes in the transaction that frees the port, and is not called
+   * when there was none.
    */
-  releaseApp(app: string): Promise<boolean> {
-    return this.#forApp(app, () => this.#serial((signal) => this.#releaseApp(app, signal)));
+  releaseApp(app: string, onCommit?: () => void): Promise<boolean> {
+    return this.#forApp(app, () =>
+      this.#serial((signal) => this.#releaseApp(app, signal, onCommit)),
+    );
   }
 
-  async #releaseApp(app: string, signal: AbortSignal): Promise<boolean> {
+  async #releaseApp(app: string, signal: AbortSignal, onCommit?: () => void): Promise<boolean> {
     const port = this.#store.routing.portOf(app);
     if (port === undefined) return false;
     const committed = this.state();
@@ -280,6 +296,7 @@ export class Gateway {
     await this.#apply(candidate, signal);
     await this.#commit(() => {
       this.#store.routing.deleteApp(app);
+      onCommit?.();
     }, signal);
     return true;
   }
@@ -341,13 +358,19 @@ export class Gateway {
     health: ReadonlyMap<string, string>,
     running: readonly RunningCheck[],
     signal: AbortSignal,
+    hooks: { onPassed: (() => void) | undefined; onCommit: (() => void) | undefined },
   ): Promise<ActivationResult> {
     await this.#serial((queued) => this.#addProbeTargets(targets, queued), signal);
     try {
       const results = await this.#runChecks(targets, health, running, signal);
       if (!results.every((result) => result.healthy)) return { activated: false, results };
+      signal.throwIfAborted();
+      hooks.onPassed?.();
       const passed = new Set(targets.map((target) => upstreamKey(target.upstream)));
-      await this.#serial((queued) => this.#switchRoutes(app, wanted, passed, queued), signal);
+      await this.#serial(
+        (queued) => this.#switchRoutes(app, wanted, passed, queued, hooks.onCommit),
+        signal,
+      );
       return { activated: true, results };
     } finally {
       // Without the caller's signal: a cancelled activation is cleaned up too.
@@ -401,6 +424,7 @@ export class Gateway {
     wanted: Route[],
     passed: ReadonlySet<string>,
     signal: AbortSignal,
+    onCommit?: () => void,
   ): Promise<void> {
     const port = this.#store.routing.portOf(app);
     if (port === undefined) throw invalidConfig('The app has no private port.');
@@ -433,6 +457,7 @@ export class Gateway {
         throw new GatewayError('GATEWAY_CONFLICT', 'The app changed while its routes loaded.');
       }
       this.#store.routing.setRoutes(app, wanted);
+      onCommit?.();
     }, signal);
   }
 
@@ -610,10 +635,10 @@ function copyTarget(target: ProbeTarget): ProbeTarget {
   return { app: target.app, upstream: copyUpstream(target.upstream) };
 }
 
-/** One probe target per routed service. Two routes to one service must use the same upstream. */
-function probeTargets(app: string, routes: readonly Route[]): ProbeTarget[] {
+/** One probe target per service. Two routes to one service must use the same upstream. */
+function probeTargets(app: string, upstreams: readonly Upstream[]): ProbeTarget[] {
   const targets = new Map<string, ProbeTarget>();
-  for (const { upstream } of routes) {
+  for (const upstream of upstreams) {
     const target = { app, upstream: copyUpstream(upstream) };
     const existing = targets.get(probeKey(target));
     if (existing === undefined) targets.set(probeKey(target), target);

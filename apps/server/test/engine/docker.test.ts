@@ -34,6 +34,8 @@ interface StubObject {
   mounts?: unknown[];
   /** For volumes: what `docker volume inspect` reports besides the name. */
   volume?: Record<string, unknown>;
+  /** For containers: the log as Docker sends it. */
+  log?: Buffer;
 }
 
 /** What Docker stores for a created container: the options sent, defaults for the rest, normalized capabilities. */
@@ -78,6 +80,7 @@ class StubDocker implements DockerClient {
   readonly listOptions: unknown[] = [];
   readonly created: Docker.ContainerCreateOptions[] = [];
   readonly imageRemoveOptions: unknown[] = [];
+  readonly logOptions: unknown[] = [];
   failWith: unknown = null;
   /** Runs after a network is inspected, to change the host between the engine's check and its next call. */
   afterNetworkInspect: (() => void) | null = null;
@@ -157,6 +160,10 @@ class StubDocker implements DockerClient {
       },
       stop: async () => void this.changes.push(`stop ${idOrName}`),
       remove: async () => void this.changes.push(`remove container ${idOrName}`),
+      logs: async (options: unknown) => {
+        this.logOptions.push(options);
+        return this.find(this.containers, idOrName).log ?? Buffer.alloc(0);
+      },
     };
   }
 
@@ -205,6 +212,11 @@ class StubDocker implements DockerClient {
         if (stalled) return stalled;
         this.find(this.networks, idOrName);
         this.changes.push(`connect ${options.Container} to ${idOrName}`);
+      },
+      disconnect: async (options: { Container: string; abortSignal?: AbortSignal }) => {
+        this.networkSignals.push(options.abortSignal);
+        this.find(this.networks, idOrName);
+        this.changes.push(`disconnect ${options.Container} from ${idOrName}`);
       },
     };
   }
@@ -799,6 +811,39 @@ describe('DockerContainerEngine gateway networks', () => {
     expect(client.changes).toEqual([`connect caddy-id to ${shop.id}`]);
   });
 
+  it('leaves only the release networks it has joined, by the inspected container id', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client);
+    const shop = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const never = await engine.createNetwork({ app: 'shop', release: 'r2' });
+    const blog = await engine.createNetwork({ app: 'blog', release: 'b1' });
+    const caddy = client.containers[0];
+    if (caddy?.endpoints === undefined) throw new Error('No gateway container.');
+    for (const { name, id } of [shop, blog]) caddy.endpoints[name] = { NetworkID: id };
+    client.changes.length = 0;
+
+    await engine.detachGateway(gateway, [ref(shop.id), ref(never.id, 'shop', 'r2')]);
+    expect(client.changes).toEqual([`disconnect caddy-id from ${shop.id}`]);
+
+    // Not the network of the app and release it comes with, or not one of a release at all.
+    client.changes.length = 0;
+    await expectEngineError(engine.detachGateway(gateway, [ref(blog.id)]), 'not_owned');
+    const edge = Object.values(caddy.endpoints)[0]?.NetworkID ?? '';
+    client.networks.push({ id: edge, name: 'edge', labels: {} });
+    await expectEngineError(engine.detachGateway(gateway, [ref(edge)]), 'not_owned');
+    expect(client.changes).toEqual([]);
+  });
+
+  it('refuses to take another container out of a network, and skips a gateway that is gone', async () => {
+    const { client, engine } = setup();
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    client.changes.length = 0;
+    await engine.detachGateway(gateway, [ref(network.id)]);
+    gatewayContainer(client, ['10.237.10.2']);
+    await expectEngineError(engine.detachGateway(gateway, [ref(network.id)]), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+
   for (const stall of ['inspect', 'connect'] as const) {
     it(`lets the gateway stop while Docker does not answer a network ${stall}, and joins nothing after`, async () => {
       const { client, engine, instanceId } = setup();
@@ -843,6 +888,37 @@ describe('DockerContainerEngine gateway networks', () => {
       expect(timer.sleeping()).toBe(0);
     });
   }
+});
+
+describe('DockerContainerEngine logs', () => {
+  /** One part of a log, as Docker frames it: 1 is standard output and 2 standard error. */
+  const frame = (stream: 1 | 2, bytes: Buffer): Buffer => {
+    const header = Buffer.alloc(8);
+    header[0] = stream;
+    header.writeUInt32BE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+
+  it('joins both streams, also when a character is split between two parts', async () => {
+    const { client, engine } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const { id } = await engine.createService(spec);
+    const text = Buffer.from('señal\n');
+    const stored = client.containers[0];
+    if (stored === undefined) throw new Error('No container.');
+    stored.log = Buffer.concat([
+      frame(1, text.subarray(0, 3)),
+      frame(1, text.subarray(3)),
+      frame(2, Buffer.from('failed\n')),
+    ]);
+
+    expect(await engine.containerLogs(id, { tail: 20 })).toBe('señal\nfailed\n');
+    expect(client.logOptions).toEqual([{ stdout: true, stderr: true, tail: 20, follow: false }]);
+
+    stored.log = Buffer.alloc(0);
+    expect(await engine.containerLogs(id, { tail: 20 })).toBe('');
+    await expectEngineError(engine.containerLogs(id, { tail: 0 }), 'invalid_spec');
+  });
 });
 
 describe('DockerContainerEngine errors', () => {

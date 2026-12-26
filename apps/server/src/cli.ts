@@ -1,6 +1,7 @@
-import { SCOPES, type Scope } from '@its-hosted/contracts';
+import { NameSchema, SCOPES, type Scope } from '@its-hosted/contracts';
 import { Command, CommanderError, Option } from 'commander';
-import { systemClock, type Clock } from './clock.js';
+import { awaitDeletion, DELETE_KIND, requestDeletion } from './apps/deletion.js';
+import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig } from './config.js';
 import { openDataStore } from './start.js';
 import type { AuditOutcome } from './store/audit.js';
@@ -13,6 +14,8 @@ export interface CliIo {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   clock?: Clock;
+  /** Waits for the server to do what a command asks. Defaults to real time. */
+  timer?: Timer;
 }
 
 /** Recorded and shown instead of a name that is not valid, which could be a token value. */
@@ -49,7 +52,8 @@ class CliFailure extends Error {
  * over HTTP. Returns the exit code.
  */
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
-  const clock = io.clock ?? systemClock;
+  const timer = io.timer ?? systemTimer;
+  const clock = io.clock ?? timer;
   let store: Store | undefined;
   const openStore = (): Store => {
     store ??= openDataStore(loadConfig(io.env).dataDir);
@@ -146,6 +150,55 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         throw new CliFailure(`There is no active token named "${name}".`);
       }
       io.stderr(`Revoked token "${name}".\n`);
+    });
+
+  const app = program.command('app').description('Manage apps.');
+
+  app
+    .command('delete')
+    .description(
+      'Delete an app with its containers, networks, images, releases and private address. It cannot be undone.',
+    )
+    .argument('<name>', 'name of the app')
+    .requiredOption('--confirm <name>', 'the name of the app again')
+    .action(async (argument: string, options: { confirm: string }) => {
+      const store = openStore();
+      const parsed = NameSchema.safeParse(argument, { reportInput: false });
+      const name = parsed.success ? parsed.data : INVALID_NAME;
+      const confirmed = argument === options.confirm;
+      const refuse = (message: string): never => {
+        record(DELETE_KIND, name, 'failed', { name, confirmed });
+        throw new CliFailure(`${message} Nothing was deleted.`);
+      };
+      if (!parsed.success) refuse('There is no app with this name.');
+      if (!confirmed) refuse('--confirm must repeat the name of the app.');
+      // The checks, the request and its audit record commit together, so no deploy can start in between.
+      const requested = store.transaction(() => {
+        if (store.apps.get(name) === undefined)
+          return { refused: `There is no app named ${name}.` };
+        const active = store.operations.activeForApp(name);
+        if (active !== undefined) {
+          return {
+            refused: `Operation ${active.id} is changing ${name}. Try again once it ended.`,
+          };
+        }
+        record(DELETE_KIND, name, 'accepted', { name, confirmed });
+        return { id: requestDeletion(store, timer, name) };
+      });
+      if (requested.id === undefined) return refuse(requested.refused);
+      const outcome = await awaitDeletion(store, timer, requested.id, () =>
+        record(DELETE_KIND, name, 'failed', { name, confirmed }),
+      );
+      if (outcome.kind === 'not_started') {
+        throw new CliFailure('The server is not running or not ready. Nothing was deleted.');
+      }
+      if (outcome.kind === 'still_running') {
+        throw new CliFailure(`The server is still deleting ${name} (operation ${requested.id}).`);
+      }
+      if (outcome.operation.status === 'failed') {
+        throw new CliFailure(outcome.operation.errorMessage ?? 'The deletion failed.');
+      }
+      io.stderr(`Deleted app ${name}.\n`);
     });
 
   try {

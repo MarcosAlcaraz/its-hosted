@@ -1,6 +1,8 @@
 import { scopeAllows, type Scope } from '@its-hosted/contracts';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { z } from 'zod';
+import { appRoutes } from './apps/routes.js';
+import { AppService, type AppServiceOptions } from './apps/service.js';
 import { installAudit, isRead } from './audit.js';
 import { buildRoutes } from './builds/routes.js';
 import { BuildService, type BuildServiceOptions } from './builds/service.js';
@@ -46,6 +48,8 @@ export interface ServerContext {
   sources: SourceService | undefined;
   /** The build queue. Absent when the app was built without sources or a builder. */
   builds: BuildService | undefined;
+  /** Apps and releases. Absent when the app was built without an engine. */
+  apps: AppService | undefined;
   version: string;
   /** When this process started, for the uptime. */
   startedAt: Date;
@@ -75,6 +79,11 @@ export interface AppOptions {
   sources?: Pick<SourceServiceOptions, 'dir' | 'limits' | 'rename'>;
   /** Enables the build queue and `GET /v1/builds/:id[/log]`. Needs `sources`. */
   builds?: Pick<BuildServiceOptions, 'builder' | 'instanceId' | 'settings'>;
+  /** Enables deploys and the routes under `/v1/apps`. Needs `builds` and `gateway`. */
+  apps?: Pick<
+    AppServiceOptions,
+    'engine' | 'gatewayContainer' | 'memoryBudgetMiB' | 'timer' | 'drainMs'
+  >;
 }
 
 const BUILT_IN_ROUTES: readonly RouteModule[] = [serverRoutes, operationRoutes];
@@ -104,6 +113,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
               app.log.error({ error: describeError(error) }, 'source cleanup failed'),
           }),
     builds: undefined,
+    apps: undefined,
     version: options.version,
     startedAt: options.clock.now(),
     ports: new PortAllocator(options.store, options.clock, options.privatePorts),
@@ -123,6 +133,22 @@ export function buildApp(options: AppOptions): FastifyInstance {
     });
   }
 
+  if (options.apps !== undefined) {
+    if (context.builds === undefined || context.gateway === null) {
+      throw new Error('Apps need builds and a gateway.');
+    }
+    context.apps = new AppService({
+      store: options.store,
+      gateway: context.gateway,
+      builds: context.builds,
+      operations: context.operations,
+      ports: context.ports,
+      ...options.apps,
+      onUnexpectedError: (error, name) =>
+        app.log.error({ app: name, error: describeError(error) }, 'app work failed'),
+    });
+  }
+
   // Closing the app waits for running work and gateway requests, so the store and the server lock outlive them.
   app.addHook('onClose', async () => {
     await Promise.all([context.operations.stop(), context.gateway?.stop()]);
@@ -132,6 +158,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
     app.addHook('onReady', () => sources.start());
     // Before the server waits for open requests, so a slow upload does not hold the shutdown.
     app.addHook('preClose', () => sources.stop());
+  }
+  const apps = context.apps;
+  if (apps !== undefined) {
+    // Before the build queue starts: builds of a release that was interrupted must not run.
+    app.addHook('onReady', async () => apps.start());
+    app.addHook('preClose', () => apps.stop());
   }
   const builds = context.builds;
   if (builds !== undefined) {
@@ -158,6 +190,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
         ...BUILT_IN_ROUTES,
         ...(sources === undefined ? [] : [sourceRoutes(sources)]),
         ...(builds === undefined ? [] : [buildRoutes(builds)]),
+        ...(builds === undefined || apps === undefined ? [] : [appRoutes(apps, builds)]),
       ];
       for (const routes of [...builtIn, ...(options.routes ?? [])]) routes(v1, context);
     },

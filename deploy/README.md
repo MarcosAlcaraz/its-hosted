@@ -23,6 +23,7 @@ Set them in the environment or in an env file next to `compose.yaml`. Every sett
 |---|---|---|
 | `ITS_HOSTED_PRIVATE_BIND` | `127.0.0.1` | Address where private ports are published. Usually a LAN or Tailscale IPv4 address of the server. `0.0.0.0` and `::` are refused. |
 | `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Range of private ports, at most 1000. Changing it means restarting the gateway and the server. At start, apps outside the new range move to free ports in it; if there are not enough, the server refuses to start and moves none. |
+| `ITS_HOSTED_APPS_MEMORY_MIB` | three quarters of the machine's memory | Memory, in MiB, that the containers of all apps may use together. |
 | `ITS_HOSTED_API_PORT` | `8470` | Port of the API on the server's `127.0.0.1`. |
 | `ITS_HOSTED_EDGE_SUBNET` | `10.237.10.0/24` | Subnet of the `edge` network (published gateway listeners). |
 | `ITS_HOSTED_CONTROL_SUBNET` | `10.237.11.0/24` | Subnet of the `control` network (server and probe listener). |
@@ -31,6 +32,32 @@ Set them in the environment or in an env file next to `compose.yaml`. Every sett
 | `ITS_HOSTED_SERVER_IMAGE` | `its-hosted/server:dev` | Server image. |
 
 Change the subnets only if they clash with a network you already use.
+
+## Deploys and rollbacks
+
+- A deploy builds a new release and starts it next to the current one. The new release gets the traffic only when all
+  its services are healthy. If anything fails, it is removed and the current release keeps serving.
+- **Both releases run at the same time for a short while**, and both need memory. If they do not fit in
+  `ITS_HOSTED_APPS_MEMORY_MIB`, the deploy is refused and nothing changes.
+- If your app uses an external database, both versions may use it at the same moment. Make each version work with the
+  data of the one before it. For example, add a column in one deploy and stop using the old one in a later deploy.
+- **Data written inside a container is lost on each deploy and rollback.** Keep it in a service outside the app.
+- A service with a route, or with a port and a health path, must answer over HTTP. Any other service must keep running.
+- The last 5 successful releases are kept. A rollback starts one of them again, with its images and its configuration,
+  through the same checks. It does not undo changes in an external database.
+- A stopped app stays stopped when the server restarts, and keeps its address.
+
+## Delete an app
+
+Clients cannot delete apps. Use the admin CLI next to the running server (`node apps/server/dist/bin/admin.js` until the
+installer exists), and repeat the name of the app:
+
+```sh
+node apps/server/dist/bin/admin.js app delete blog --confirm blog
+```
+
+This removes its containers, networks, images, releases and private address. It cannot be undone. The audit log keeps
+the record.
 
 ## How the gateway is isolated
 

@@ -56,6 +56,14 @@ export interface ImageSummary {
 export interface StopOptions {
   /** Seconds to wait after SIGTERM before the container is killed. Default 10. */
   timeoutSeconds?: number;
+  /** Stops waiting for Docker when it aborts. Docker may still stop the container. */
+  signal?: AbortSignal;
+}
+
+export interface LogOptions {
+  /** How many of the most recent lines to read. */
+  tail: number;
+  signal?: AbortSignal;
 }
 
 export interface RemoveOptions {
@@ -86,6 +94,22 @@ export interface ContainerEngine {
     options?: InspectOptions,
   ): Promise<void>;
 
+  /**
+   * Takes the gateway container out of the given release networks, so they can be removed. The gateway and the networks
+   * are checked as in `attachGateway`. A network the gateway has not joined, or that no longer exists, is skipped, and
+   * so is a gateway container that no longer exists.
+   */
+  detachGateway(
+    gateway: GatewayContainer,
+    networks: readonly ReleaseNetworkRef[],
+    options?: InspectOptions,
+  ): Promise<void>;
+
+  /**
+   * Checks a service against the container policy without creating anything. Returns the limits it would run with, and
+   * throws what `createService` would throw for the same description.
+   */
+  checkService(spec: ServiceSpec): ResourceLimits;
   /** Creates (without starting) a container for a service on its release network, using the container policy. */
   createService(spec: ServiceSpec): Promise<ContainerSummary>;
   /**
@@ -97,6 +121,8 @@ export interface ContainerEngine {
   startContainer(idOrName: string): Promise<void>;
   stopContainer(idOrName: string, options?: StopOptions): Promise<void>;
   removeContainer(idOrName: string, options?: RemoveOptions): Promise<void>;
+  /** The most recent output of a container, both streams, in order. Untrusted text. */
+  containerLogs(idOrName: string, options: LogOptions): Promise<string>;
 
   listImages(filter?: LabelFilter): Promise<ImageSummary[]>;
   removeImage(idOrName: string): Promise<void>;

@@ -199,6 +199,14 @@ export class BuildRepository {
     return row === undefined ? undefined : { text: row.text, omittedBytes: row.omitted_bytes };
   }
 
+  /** The ids of a release's builds, in the order they were requested. */
+  idsOfRelease(app: string, release: string): string[] {
+    const rows = this.#db
+      .prepare('SELECT id FROM builds WHERE app = ? AND release = ? ORDER BY seq')
+      .all(app, release) as unknown as { id: string }[];
+    return rows.map((row) => row.id);
+  }
+
   /** Builds of a release that are queued or running. */
   unfinishedInRelease(app: string, release: string): number {
     const row = this.#db

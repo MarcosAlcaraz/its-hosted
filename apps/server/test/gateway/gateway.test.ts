@@ -497,6 +497,55 @@ describe('Gateway', () => {
       expect(caddy.config).toEqual(gateway.configuration());
     });
 
+    it("stores the caller's change with the routes, or neither of them", async () => {
+      const { caddy, store, timer, gateway } = await setup();
+      runningApp(store, timer, 'shop');
+      await gateway.load();
+      const active = caddy.config;
+      const steps: string[] = [];
+      const fail = gateway.activate('shop', {
+        routes: [route('/', 'web', 'r2')],
+        onPassed: () => void steps.push('passed'),
+        onCommit: () => {
+          store.routing.setRoutes('shop', []);
+          throw new Error('The release is gone.');
+        },
+      });
+      await expect(fail).rejects.toThrow('The release is gone.');
+      expect(caddy.config).toEqual(active);
+      expect(store.routing.listRoutedApps()[0]?.routes[0]?.upstream.release).toBe('r1');
+
+      await gateway.activate('shop', {
+        routes: [route('/', 'web', 'r2')],
+        onPassed: () => void steps.push('passed'),
+        onCommit: () => void steps.push('commit'),
+      });
+      await gateway.setRoutes('shop', [], () => void steps.push('stopped'));
+      expect(await gateway.releaseApp('shop', () => void steps.push('released'))).toBe(true);
+      expect(await gateway.releaseApp('shop', () => void steps.push('again'))).toBe(false);
+      expect(steps).toEqual(['passed', 'passed', 'commit', 'stopped', 'released']);
+    });
+
+    it('probes a service without a route through the gateway and gives it no traffic', async () => {
+      const { store, timer, gateway, prober } = await setup();
+      new PortAllocator(store, timer).assign('shop');
+      const release = (): Promise<ActivationResult> =>
+        gateway.activate('shop', {
+          routes: [route('/', 'web')],
+          internal: [upstream('db')],
+          health: { db: '/healthz' },
+        });
+      prober.failing.add('db');
+      expect((await release()).activated).toBe(false);
+      prober.failing.clear();
+      expect((await release()).activated).toBe(true);
+      expect(prober.checks).toContain('http r1/db/healthz');
+      expect(
+        store.routing.listRoutedApps()[0]?.routes.map((entry) => entry.upstream.service),
+      ).toEqual(['web']);
+      expect(gateway.state().probes).toEqual([]);
+    });
+
     it('keeps the previous release when a check fails', async () => {
       const { caddy, store, timer, gateway, prober } = await setup();
       runningApp(store, timer, 'shop');

@@ -1,12 +1,7 @@
-import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
-import { networkInterfaces, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import Docker from 'dockerode';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { systemTimer } from '../../src/clock.js';
 import { loadConfig } from '../../src/config.js';
@@ -17,7 +12,6 @@ import {
   type ContainerSummary,
   type NetworkSummary,
 } from '../../src/engine/index.js';
-import type { GatewayAdmin } from '../../src/gateway/admin.js';
 import {
   GATEWAY_HEADER,
   GATEWAY_NO_ROUTE,
@@ -28,73 +22,27 @@ import {
 import { PortAllocator } from '../../src/gateway/ports.js';
 import { openDataStore, startServer } from '../../src/start.js';
 import { checkCompose, type ComposeModel } from './compose-model.js';
+import {
+  APP_PORT,
+  BUSYBOX,
+  compose,
+  docker,
+  ensureImage,
+  freePort,
+  gatewayContainerId,
+  helperAdmin,
+  NODE,
+  PRIVATE_BIND,
+  PROJECT,
+  runHelper,
+  type HelperAdmin,
+} from './compose-stack.docker.js';
 
 // Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts). It starts the gateway from
 // deploy/compose.yaml, as an installation would, and checks it with real Docker networking and a real Caddy.
-const COMPOSE = fileURLToPath(new URL('../../../../deploy/compose.yaml', import.meta.url));
-const PROJECT = `its-hosted-test-${randomBytes(4).toString('hex')}`;
-const PRIVATE_PORTS = '20000-20004';
-const APP_PORT = 20000;
+
 /** The range after the change that recreates the gateway. */
 const CHANGED_PORTS = { first: 20005, last: 20009 };
-const NODE = 'node:24-alpine';
-const BUSYBOX = 'busybox:1.37';
-const HELPER_LABEL = 'its-hosted.test';
-const docker = new Docker();
-const run = promisify(execFile);
-
-/** An address of the host other than loopback, as a LAN or Tailscale address would be. */
-function hostAddress(): string {
-  for (const [name, entries] of Object.entries(networkInterfaces())) {
-    if (/^(lo|docker|br-|veth)/.test(name)) continue;
-    const entry = entries?.find((address) => address.family === 'IPv4' && !address.internal);
-    if (entry !== undefined) return entry.address;
-  }
-  throw new Error('The Docker tests need a host address other than loopback.');
-}
-
-// Private ports are published on a host address that apps can reach, unlike loopback.
-const PRIVATE_BIND = hostAddress();
-
-function compose(
-  args: string[],
-  settings: { privatePorts?: string; privateBind?: string } = {},
-): Promise<{ stdout: string }> {
-  return run(
-    'docker',
-    ['compose', '--env-file', '/dev/null', '-p', PROJECT, '-f', COMPOSE, ...args],
-    {
-      env: {
-        ...process.env,
-        ITS_HOSTED_PRIVATE_PORTS: settings.privatePorts ?? PRIVATE_PORTS,
-        ITS_HOSTED_PRIVATE_BIND: settings.privateBind ?? PRIVATE_BIND,
-      },
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-}
-
-/** The id of the gateway container that compose runs now. */
-async function gatewayContainerId(): Promise<string> {
-  const [caddy] = await docker.listContainers({
-    filters: {
-      label: [`com.docker.compose.project=${PROJECT}`, 'com.docker.compose.service=gateway'],
-    },
-  });
-  if (caddy === undefined) throw new Error('The gateway did not start.');
-  return caddy.Id;
-}
-
-async function ensureImage(image: string): Promise<void> {
-  try {
-    await docker.getImage(image).inspect();
-  } catch {
-    const stream = await docker.pull(image);
-    await new Promise<void>((resolve, reject) => {
-      docker.modem.followProgress(stream, (error) => (error ? reject(error) : resolve()));
-    });
-  }
-}
 
 /** Container logs without a TTY come in frames with an 8-byte header. */
 function demux(buffer: Buffer): string {
@@ -106,56 +54,6 @@ function demux(buffer: Buffer): string {
   }
   return text;
 }
-
-/** Runs a Node script in a throwaway container and returns what it printed. */
-async function runHelper(options: {
-  script: string;
-  args?: string[];
-  network: string;
-  binds?: string[];
-  env?: string[];
-}): Promise<string> {
-  const container = await docker.createContainer({
-    Image: NODE,
-    Cmd: ['node', '-e', options.script, ...(options.args ?? [])],
-    Env: options.env ?? [],
-    Tty: true,
-    Labels: { [HELPER_LABEL]: PROJECT },
-    HostConfig: { NetworkMode: options.network, Binds: options.binds ?? [] },
-  });
-  try {
-    await container.start();
-    await container.wait();
-    const output: unknown = await container.logs({ stdout: true, stderr: true });
-    // The Docker client parses an answer that happens to be JSON, as most helpers print, instead of returning bytes.
-    return Buffer.isBuffer(output) ? output.toString('utf8').trim() : JSON.stringify(output);
-  } finally {
-    await container.remove({ force: true });
-  }
-}
-
-/** Calls the admin API through its socket, retrying while Caddy starts. Prints `{ status, body }`. */
-const ADMIN_SCRIPT = `
-const http = require('node:http');
-const [socketPath, method, path] = process.argv.slice(1);
-const attempt = (left) => {
-  const request = http.request(
-    { socketPath, method, path, headers: { host: 'localhost', 'content-type': 'application/json' } },
-    (response) => {
-      let body = '';
-      response.setEncoding('utf8');
-      response.on('data', (chunk) => (body += chunk));
-      response.on('end', () => process.stdout.write(JSON.stringify({ status: response.statusCode, body })));
-    },
-  );
-  request.on('error', (error) => {
-    if (left > 0) setTimeout(() => attempt(left - 1), 500);
-    else process.stdout.write(JSON.stringify({ status: 0, body: String(error.code) }));
-  });
-  request.end(process.env.BODY ?? '');
-};
-attempt(60);
-`;
 
 /** Prints `<target> open` or `<target> closed` for each `host:port` argument. */
 const CONNECT_SCRIPT = `
@@ -193,14 +91,6 @@ function serve(files: string): string[] {
   return ['sh', '-c', `mkdir -p /www/api && ${files} && exec httpd -f -p 8080 -h /www`];
 }
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as { port: number };
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
 /** The data directory of the server, with the instance id it stored at its first start. */
 function serverData(): { dataDir: string; instanceId: string } {
   const dataDir = mkdtempSync(join(tmpdir(), 'its-hosted-gateway-'));
@@ -230,7 +120,8 @@ describe('gateway from deploy/compose.yaml', () => {
   const engine = new DockerContainerEngine({ instanceId });
   let model: ComposeModel;
   let settings: GatewaySettings;
-  let adminVolume: string;
+  /** Calls the gateway's admin API. */
+  let admin: HelperAdmin['request'];
   let network: NetworkSummary;
   let web: ContainerSummary;
   let api: ContainerSummary;
@@ -261,35 +152,6 @@ describe('gateway from deploy/compose.yaml', () => {
       network: `${PROJECT}_control`,
     });
 
-  async function admin(
-    method: string,
-    path: string,
-    body?: string,
-  ): Promise<{ status: number; body: string }> {
-    const output = await runHelper({
-      script: ADMIN_SCRIPT,
-      args: [settings.adminSocket, method, path],
-      network: 'none',
-      binds: [`${adminVolume}:${dirname(settings.adminSocket)}`],
-      env: body === undefined ? [] : [`BODY=${body}`],
-    });
-    return JSON.parse(output) as { status: number; body: string };
-  }
-
-  /** The gateway's admin API through `admin`, as the server reaches it through the socket. */
-  const helperAdmin: GatewayAdmin = {
-    load: async (loaded) => {
-      const answer = await admin('POST', '/load', JSON.stringify(loaded));
-      if (answer.status !== 200)
-        throw new Error(`The gateway refused the load (${answer.status}).`);
-    },
-    config: async () => {
-      const answer = await admin('GET', '/config/');
-      if (answer.status !== 200) throw new Error(`The gateway did not answer (${answer.status}).`);
-      return JSON.parse(answer.body) as unknown;
-    },
-  };
-
   /** Caddy's container as the server finds it: by the name in its settings, holding the gateway addresses. */
   const gatewayTarget = () => ({
     container: settings.container ?? '',
@@ -309,7 +171,7 @@ describe('gateway from deploy/compose.yaml', () => {
     ).gateway;
     if (gateway === null) throw new Error('The compose file does not configure the gateway.');
     settings = gateway;
-    adminVolume = `${PROJECT}_gateway-admin`;
+    admin = helperAdmin(settings.adminSocket).request;
 
     await Promise.all([ensureImage(NODE), ensureImage(BUSYBOX)]);
     await compose(['up', '--detach', 'gateway']);
@@ -581,6 +443,7 @@ describe('gateway from deploy/compose.yaml', () => {
     // The server as compose starts it, with no engine given: it builds its own from the stored instance id. Only the
     // admin API is reached through a helper container, because the test runs outside the gateway's socket volume.
     const loaded = Promise.withResolvers<void>();
+    const { client } = helperAdmin(settings.adminSocket);
     const result = await startServer({
       env: {
         ...(model.services['server']?.environment as Record<string, string>),
@@ -591,9 +454,9 @@ describe('gateway from deploy/compose.yaml', () => {
       },
       stderr: (text) => process.stderr.write(text),
       gatewayAdmin: {
-        config: helperAdmin.config,
+        config: client.config,
         load: async (config) => {
-          await helperAdmin.load(config);
+          await client.load(config);
           loaded.resolve();
         },
       },

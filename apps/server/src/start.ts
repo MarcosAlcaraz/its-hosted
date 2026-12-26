@@ -1,17 +1,16 @@
 import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { buildApp, type RouteModule } from './app.js';
+import { buildApp, type AppOptions, type RouteModule } from './app.js';
 import type { Builder } from './builds/builder.js';
 import { BuildxBuilder } from './builds/buildx.js';
 import { systemTimer, type Clock, type Timer } from './clock.js';
-import { ConfigError, loadConfig, type Config } from './config.js';
+import { ConfigError, DEFAULT_APPS_MEMORY_SHARE, loadConfig, type Config } from './config.js';
 import { CaddyAdminClient, type GatewayAdmin } from './gateway/admin.js';
 import { ApiError } from './errors.js';
 import { DockerContainerEngine, type DockerClient } from './engine/docker.js';
-import type { ContainerEngine } from './engine/engine.js';
-import type { GatewaySettings } from './gateway/config.js';
-import { Gateway, NO_NETWORKS, engineNetworks, type GatewayNetworks } from './gateway/gateway.js';
+import type { ContainerEngine, GatewayContainer } from './engine/engine.js';
+import { Gateway, NO_NETWORKS, engineNetworks, type ReleaseProber } from './gateway/gateway.js';
 import { PortAllocator } from './gateway/ports.js';
 import { Prober } from './gateway/probe.js';
 import { ServerLock, ServerLockedError } from './lock.js';
@@ -61,6 +60,8 @@ export interface PrepareOptions {
   logStream?: LogStream;
   /** Replaces `docker buildx`. For tests. */
   builder?: (instanceId: string) => Builder;
+  /** Replaces the probes through the gateway. For tests. */
+  prober?: ReleaseProber;
 }
 
 export interface PreparedServer {
@@ -88,12 +89,8 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
     const opened = store;
     // Created at the first start and kept, so the labels of the objects created before a restart still match.
     const instanceId = store.installation.instanceId();
-    const engine = (): ContainerEngine =>
-      options.engine ??
-      new DockerContainerEngine({
-        instanceId,
-        ...(options.docker === undefined ? {} : { client: options.docker }),
-      });
+    const docker = dockerAccess(config, options, instanceId);
+    const system = options.system ?? hostSystem(config.dataDir);
     const moved = reconcilePorts(store, clock, config);
     const gateway =
       config.gateway === null
@@ -102,10 +99,13 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
             settings: config.gateway,
             instanceId,
             admin: options.gatewayAdmin ?? CaddyAdminClient.overSocket(config.gateway.adminSocket),
-            networks: gatewayNetworks(config.gateway, engine),
+            networks:
+              docker === null
+                ? NO_NETWORKS
+                : engineNetworks(docker.engine, docker.gatewayContainer),
             store,
             timer,
-            prober: new Prober({ settings: config.gateway, timer }),
+            prober: options.prober ?? new Prober({ settings: config.gateway, timer }),
             // Called only once the gateway is started, after the app exists.
             onError: (error) =>
               app.log.error({ error: describeError(error) }, 'gateway check failed'),
@@ -124,10 +124,14 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
           cacheMaxBytes: builds.cacheMaxMiB * MIB,
         },
       });
+    const apps: AppOptions['apps'] =
+      docker === null
+        ? undefined
+        : { ...docker, timer, memoryBudgetMiB: appsMemoryBudget(config, system) };
     const app = buildApp({
       store,
       clock,
-      system: options.system ?? hostSystem(config.dataDir),
+      system,
       version: readVersion(),
       sources: { dir: join(config.dataDir, SOURCES_DIR), limits: config.sources },
       builds: {
@@ -149,6 +153,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       ...(options.routes === undefined ? {} : { routes: options.routes }),
       privatePorts: config.privatePorts,
       gateway,
+      ...(apps === undefined ? {} : { apps }),
     });
     if (moved > 0) {
       app.log.warn({ apps: moved }, 'apps moved to a private port inside ITS_HOSTED_PRIVATE_PORTS');
@@ -173,16 +178,32 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   }
 }
 
-/** Without `ITS_HOSTED_GATEWAY_CONTAINER` the server cannot find Caddy, and the gateway can serve no upstream. */
-function gatewayNetworks(
-  settings: GatewaySettings,
-  engine: () => ContainerEngine,
-): GatewayNetworks {
-  if (settings.container === undefined) return NO_NETWORKS;
-  return engineNetworks(engine(), {
-    container: settings.container,
-    addresses: [settings.edgeAddress, settings.controlAddress],
-  });
+/**
+ * The engine and Caddy's container. `null` without a gateway or `ITS_HOSTED_GATEWAY_CONTAINER`: the server then cannot
+ * find Caddy, so the gateway can serve no upstream and there are no apps.
+ */
+function dockerAccess(
+  config: Config,
+  options: PrepareOptions,
+  instanceId: string,
+): { engine: ContainerEngine; gatewayContainer: GatewayContainer } | null {
+  const settings = config.gateway;
+  if (settings?.container === undefined) return null;
+  const engine =
+    options.engine ??
+    new DockerContainerEngine({
+      instanceId,
+      ...(options.docker === undefined ? {} : { client: options.docker }),
+    });
+  const addresses = [settings.edgeAddress, settings.controlAddress];
+  return { engine, gatewayContainer: { container: settings.container, addresses } };
+}
+
+function appsMemoryBudget(config: Config, system: SystemInfo): number {
+  return (
+    config.appsMemoryMiB ??
+    Math.floor((system.memory().totalBytes * DEFAULT_APPS_MEMORY_SHARE) / MIB)
+  );
 }
 
 /**

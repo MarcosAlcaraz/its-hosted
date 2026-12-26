@@ -1,5 +1,5 @@
 {
-  "source": "cc4550494f1d6d4cecde92070ecdb961b62d884ff1d66f1ed9653ebdfa374480",
+  "source": "5c415c86d1143a4b4013462f9f3e18e37dce58a9263ec65595f22402c0e26244",
   "config": {
     "name": "its-hosted",
     "networks": {
@@ -782,6 +782,7 @@
         "environment": {
           "ITS_HOSTED_API_HOST": "0.0.0.0",
           "ITS_HOSTED_API_PORT": "8470",
+          "ITS_HOSTED_APPS_MEMORY_MIB": "",
           "ITS_HOSTED_DATA_DIR": "/var/lib/its-hosted",
           "ITS_HOSTED_EDGE_SUBNET": "10.237.10.0/24",
           "ITS_HOSTED_GATEWAY_CONTAINER": "its-hosted-gateway-1",

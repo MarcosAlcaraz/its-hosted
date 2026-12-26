@@ -25,6 +25,8 @@ services:
       # The gateway closes connections that reach a LAN or Tailscale bind through Docker's NAT, as apps' do.
       ITS_HOSTED_PRIVATE_BIND: ${ITS_HOSTED_PRIVATE_BIND:-127.0.0.1}
       ITS_HOSTED_EDGE_SUBNET: ${ITS_HOSTED_EDGE_SUBNET:-10.237.10.0/24}
+      # Memory for all apps together. Empty: three quarters of the memory of the machine.
+      ITS_HOSTED_APPS_MEMORY_MIB: ${ITS_HOSTED_APPS_MEMORY_MIB:-}
     ports:
       - 127.0.0.1:${ITS_HOSTED_API_PORT:-8470}:8470
     volumes:

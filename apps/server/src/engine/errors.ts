@@ -73,3 +73,12 @@ export function joinFailure(failures: readonly unknown[]): unknown {
     `The gateway could not join ${failures.length} release networks.`,
   );
 }
+
+/** The error for networks the gateway could not leave, like `joinFailure`. */
+export function leaveFailure(failures: readonly unknown[]): unknown {
+  if (failures.length <= 1) return failures[0];
+  return new EngineError(
+    'engine_failed',
+    `The gateway could not leave ${failures.length} release networks.`,
+  );
+}

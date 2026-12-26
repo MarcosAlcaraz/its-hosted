@@ -141,4 +141,43 @@ export const MIGRATIONS: readonly Migration[] = [
       ) STRICT;
     `,
   },
+  {
+    version: 6,
+    name: 'apps and releases',
+    sql: `
+      -- 'stopped' is also the state of an app that has no live release yet.
+      CREATE TABLE apps (
+        name TEXT PRIMARY KEY,
+        state TEXT NOT NULL CHECK (state IN ('running', 'stopped', 'deleting')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+
+      -- Release names come from the id, which AUTOINCREMENT never gives out twice, not even after a deletion.
+      CREATE TABLE releases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        app TEXT NOT NULL REFERENCES apps (name),
+        state TEXT NOT NULL CHECK (state IN
+          ('building', 'starting', 'probing', 'switching', 'live', 'retired', 'failed')),
+        source_id TEXT NOT NULL,
+        rollback_of INTEGER,
+        services TEXT NOT NULL,
+        images TEXT NOT NULL DEFAULT '{}',
+        network_id TEXT,
+        containers TEXT NOT NULL DEFAULT '{}',
+        -- Memory its containers may use. Counted against the budget until they are stopped or removed.
+        reserved_mib INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT,
+        error_message TEXT,
+        failure TEXT,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX releases_app ON releases (app, id);
+      CREATE UNIQUE INDEX releases_live ON releases (app) WHERE state = 'live';
+      CREATE UNIQUE INDEX releases_unfinished ON releases (app)
+        WHERE state IN ('building', 'starting', 'probing', 'switching');
+    `,
+  },
 ];

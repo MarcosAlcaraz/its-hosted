@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Operation } from '@its-hosted/contracts';
+import type { ErrorCode, Operation } from '@its-hosted/contracts';
 import type { Clock } from './clock.js';
 import { ApiError } from './errors.js';
 import type { Store } from './store/store.js';
@@ -26,6 +26,17 @@ export function toOperation(record: OperationRecord): Operation {
   }
   if (record.result !== undefined) operation.result = record.result;
   return operation;
+}
+
+/** A failure whose operation keeps a result, such as the last log lines of the service that failed. */
+export class OperationFailedError extends ApiError {
+  readonly result: unknown;
+
+  constructor(code: ErrorCode, message: string, result: unknown) {
+    super(500, code, message);
+    this.name = 'OperationFailedError';
+    this.result = result;
+  }
 }
 
 const INTERRUPTED_MESSAGE = 'The server stopped before the operation finished.';
@@ -79,9 +90,22 @@ export class OperationRunner {
     this.#store.operations.insert({ id, ...input, createdAt: this.#now() });
     const operation = this.get(id);
     if (operation === undefined) throw new Error(`Operation ${id} was not stored.`);
+    return { operation, done: this.#launch(id, work) };
+  }
+
+  /**
+   * Runs an operation that another process stored as `queued`, such as the admin CLI. Nothing runs if it is no longer
+   * queued, because that process withdrew it.
+   */
+  adopt(id: string, work: OperationWork): Promise<void> {
+    if (this.#stopping.signal.aborted) return Promise.resolve();
+    return this.#launch(id, work);
+  }
+
+  #launch(id: string, work: OperationWork): Promise<void> {
     const done = this.#run(id, work).finally(() => this.#active.delete(done));
     this.#active.add(done);
-    return { operation, done };
+    return done;
   }
 
   /** Asks the running work to stop and waits until all of it has. No new work can start. */
@@ -96,7 +120,7 @@ export class OperationRunner {
     if (this.#store.operations.get(id) === undefined) return;
     try {
       this.#stopping.signal.throwIfAborted();
-      this.#store.operations.update(id, { status: 'running', updatedAt: this.#now() });
+      if (!this.#store.operations.claim(id, this.#now())) return;
       const result = await work(this.#stopping.signal);
       this.#store.operations.update(id, {
         status: 'succeeded',
@@ -117,6 +141,7 @@ export class OperationRunner {
                 errorCode: known ? error.code : 'internal',
                 errorMessage: known ? error.message : 'The operation failed.',
               }),
+          ...(error instanceof OperationFailedError ? { result: error.result } : {}),
         });
       } catch (storeError) {
         this.#onUnexpectedError(storeError, id);
