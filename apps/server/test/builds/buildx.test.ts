@@ -30,107 +30,127 @@ const MIB = 1024 * 1024;
 interface Behaviour {
   /** What `buildx build` does. */
   build?: 'succeed' | 'fail' | 'hang';
+  /** Whether `buildx build` ignores `SIGTERM`, like a stuck process. */
+  ignoreSigterm?: boolean;
   /** The builder `buildx ls` lists under the expected name before any create. */
   builder?: unknown;
   /** The `HostConfig` of its BuildKit container. */
   hostConfig?: unknown;
 }
 
+/** Quotes a value for a POSIX shell script. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
 /**
- * A `docker` binary that records each call (arguments and the names of its environment variables)
- * and acts as told. It is a Node script, run by the same Node as the tests. `buildx create` stores
- * the builder it was asked for, which `buildx ls` and `container inspect` then report.
+ * A `docker` binary that records each call (its process id and arguments) and acts as told.
+ * Each Docker call already starts a Node runner, so the fake is a POSIX shell script, which
+ * starts at once: only `buildx build` runs Node, to record the names of its environment variables
+ * and to be stopped like a real build. `buildx create` stores the builder it was asked for, which
+ * `buildx ls` and `container inspect` then report.
  */
 function fakeDocker(behaviour: Behaviour = {}) {
   const dir = tempDir();
-  const calls = join(dir, 'calls.jsonl');
-  const state = join(dir, 'state.json');
+  const calls = join(dir, 'calls');
+  const envFile = join(dir, 'env.json');
+  const builderFile = join(dir, 'builder.json');
+  const hostFile = join(dir, 'host.json');
   const binary = join(dir, 'docker');
-  writeFileSync(
-    state,
-    JSON.stringify({
-      builder: behaviour.builder ?? null,
-      hostConfig: behaviour.hostConfig ?? null,
-    }),
-  );
-  const script = `#!${process.execPath}
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, env: Object.keys(process.env).sort(), pid: process.pid }) + '\\n');
-const behaviour = ${JSON.stringify({ build: behaviour.build })};
-const stored = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
-const save = () => fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(stored));
-const [group, command] = args;
-if (group === 'context' && command === 'inspect') {
-  process.stdout.write(${JSON.stringify(ENDPOINT)} + '\\n');
-  process.exit(0);
-}
-if (group === 'container' && command === 'inspect') {
-  if (stored.hostConfig === null) process.exit(1);
-  process.stdout.write(JSON.stringify(stored.hostConfig) + '\\n');
-  process.exit(0);
-}
-if (group !== 'buildx') process.exit(64);
-if (command === 'ls') {
+  const buildScript = join(dir, 'build.js');
+  if (behaviour.builder !== undefined) {
+    writeFileSync(builderFile, `${JSON.stringify(behaviour.builder)}\n`);
+  }
+  if (behaviour.hostConfig !== undefined) {
+    writeFileSync(hostFile, `${JSON.stringify(behaviour.hostConfig)}\n`);
+  }
   const others = [
     { Name: 'default', Driver: 'docker', Nodes: [{ Name: 'default', Endpoint: 'default' }] },
     { Name: 'someone-else', Driver: 'docker-container', Nodes: [] },
-  ];
-  for (const builder of [...others, stored.builder]) {
-    if (builder !== null) process.stdout.write(JSON.stringify(builder) + '\\n');
-  }
-  process.stdout.write('WARNING: not JSON\\n');
-  process.exit(0);
-}
-if (command === 'create') {
-  if (stored.builder !== null) process.exit(1);
-  const name = args[args.indexOf('--name') + 1];
-  const opts = {};
-  args.forEach((arg, index) => {
-    if (arg !== '--driver-opt') return;
-    const [key, value] = args[index + 1].split('=');
-    opts[key] = value;
-  });
-  stored.builder = {
-    Name: name,
-    Driver: args[args.indexOf('--driver') + 1],
-    Nodes: [{ Name: name + '0', Endpoint: args.at(-1), DriverOpts: opts, Status: 'running' }],
-  };
-  stored.hostConfig = {
-    Memory: parseInt(opts.memory) * ${MIB},
-    MemorySwap: parseInt(opts['memory-swap']) * ${MIB},
-    CpuPeriod: Number(opts['cpu-period']),
-    CpuQuota: Number(opts['cpu-quota']),
-    Privileged: true,
-  };
-  save();
-  process.stdout.write(name + '\\n');
-  process.exit(0);
-}
-if (command === 'inspect') process.exit(0);
-if (command === 'build') {
-  process.stderr.write('#1 [internal] load build definition from Dockerfile\\n');
-  if (behaviour.build === 'hang') {
-    process.stderr.write('started\\n');
-    setInterval(() => {}, 1000);
-  } else if (behaviour.build === 'fail') {
-    process.stderr.write('#5 ERROR: process did not complete successfully: exit code: 2\\n');
-    process.exit(1);
-  } else {
-    fs.writeFileSync(args[args.indexOf('--iidfile') + 1], ${JSON.stringify(IMAGE_ID)} + '\\n');
-  }
+  ].map((builder) => shellQuote(JSON.stringify(builder)));
+  const q = (path: string): string => shellQuote(path);
+  const script = `#!/bin/sh
+line=$$
+for arg in "$@"; do line="$line	$arg"; done
+printf '%s\\n' "$line" >> ${q(calls)}
+case "$1 $2" in
+'context inspect')
+  printf '%s\\n' ${shellQuote(ENDPOINT)}
+  exit 0 ;;
+'container inspect')
+  [ -f ${q(hostFile)} ] || exit 1
+  cat ${q(hostFile)}
+  exit 0 ;;
+'buildx ls')
+  printf '%s\\n' ${others.join(' ')}
+  if [ -f ${q(builderFile)} ]; then cat ${q(builderFile)}; fi
+  printf 'WARNING: not JSON\\n'
+  exit 0 ;;
+'buildx create')
+  [ -f ${q(builderFile)} ] && exit 1
+  shift 2
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --name) name=$2; shift ;;
+    --driver) driver=$2; shift ;;
+    --driver-opt)
+      case "$2" in
+      memory=*) memory=\${2#memory=} ;;
+      memory-swap=*) swap=\${2#memory-swap=} ;;
+      cpu-period=*) period=\${2#cpu-period=} ;;
+      cpu-quota=*) quota=\${2#cpu-quota=} ;;
+      esac
+      shift ;;
+    --bootstrap) ;;
+    *) endpoint=$1 ;;
+    esac
+    shift
+  done
+  printf '{"Name":"%s","Driver":"%s","Nodes":[{"Name":"%s0","Endpoint":"%s","DriverOpts":{"memory":"%s","memory-swap":"%s","cpu-period":"%s","cpu-quota":"%s"},"Status":"running"}]}\\n' \\
+    "$name" "$driver" "$name" "$endpoint" "$memory" "$swap" "$period" "$quota" > ${q(builderFile)}
+  printf '{"Memory":%s,"MemorySwap":%s,"CpuPeriod":%s,"CpuQuota":%s,"Privileged":true}\\n' \\
+    "$((\${memory%m} * ${MIB}))" "$((\${swap%m} * ${MIB}))" "$period" "$quota" > ${q(hostFile)}
+  printf '%s\\n' "$name"
+  exit 0 ;;
+'buildx build')
+  exec ${q(process.execPath)} ${q(buildScript)} "$@" ;;
+buildx\\ *) exit 0 ;;
+*) exit 64 ;;
+esac
+`;
+  const build = `'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+${behaviour.ignoreSigterm === true ? "process.on('SIGTERM', () => {});" : ''}
+fs.writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(Object.keys(process.env).sort()));
+process.stderr.write('#1 [internal] load build definition from Dockerfile\\n');
+const behaviour = ${JSON.stringify(behaviour.build ?? 'succeed')};
+if (behaviour === 'hang') {
+  process.stderr.write('started\\n');
+  setInterval(() => {}, 1000);
+} else if (behaviour === 'fail') {
+  process.stderr.write('#5 ERROR: process did not complete successfully: exit code: 2\\n');
+  process.exit(1);
+} else {
+  fs.writeFileSync(args[args.indexOf('--iidfile') + 1], ${JSON.stringify(IMAGE_ID)} + '\\n');
 }
 `;
+  writeFileSync(buildScript, build);
   writeFileSync(binary, script);
   chmodSync(binary, 0o755);
-  const recorded = (): { args: string[]; env: string[]; pid: number }[] =>
+  const recorded = (): { args: string[]; pid: number }[] =>
     existsSync(calls)
       ? readFileSync(calls, 'utf8')
           .trim()
           .split('\n')
-          .map((line) => JSON.parse(line) as { args: string[]; env: string[]; pid: number })
+          .map((line) => {
+            const [pid = '0', ...args] = line.split('\t');
+            return { args, pid: Number(pid) };
+          })
       : [];
-  return { binary, recorded };
+  /** The names of the variables in the environment of the last build. */
+  const buildEnv = (): string[] => JSON.parse(readFileSync(envFile, 'utf8')) as string[];
+  return { binary, recorded, buildEnv };
 }
 
 /** Timers that only fire when the test says so. */
@@ -196,8 +216,10 @@ function alive(pid: number): boolean {
   }
 }
 
-// Each test only waits for its own processes, so they run at the same time.
-describe.concurrent('BuildxBuilder', () => {
+// Each test only waits for its own processes, so they run at the same time. Every Docker call
+// starts a real Node runner, so how long a test takes depends on the load of the machine, not on
+// a clock: with the whole suite running, the default limit of 5 seconds is too close.
+describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
   it('creates the builder with its limits on the context endpoint and checks it before each use', async () => {
     const { builder, recorded } = setup();
     await builder.prepare(options());
@@ -305,7 +327,7 @@ describe.concurrent('BuildxBuilder', () => {
   });
 
   it('builds with the exact arguments, no entitlements and only the allowed environment', async () => {
-    const { builder, recorded } = setup();
+    const { builder, recorded, buildEnv } = setup();
     const output: Buffer[] = [];
     const result = await builder.build(
       JOB,
@@ -336,7 +358,9 @@ describe.concurrent('BuildxBuilder', () => {
       JOB.context,
     ]);
     expect(existsSync(iidFile)).toBe(false);
-    expect(call?.env.filter((name) => !name.startsWith('LC_') && name !== 'PWD')).toEqual([
+    // The fake's shell adds its own variables, which do not come from the server.
+    const shellSet = new Set(['PWD', 'OLDPWD', 'SHLVL', '_']);
+    expect(buildEnv().filter((name) => !name.startsWith('LC_') && !shellSet.has(name))).toEqual([
       'HOME',
       'PATH',
     ]);
@@ -365,15 +389,7 @@ describe.concurrent('BuildxBuilder', () => {
   });
 
   it('kills a build that ignores SIGTERM after the grace time, when aborted', async () => {
-    const docker = fakeDocker({ build: 'hang' });
-    // The fake ignores SIGTERM, like a stuck process.
-    writeFileSync(
-      docker.binary,
-      readFileSync(docker.binary, 'utf8').replace(
-        "const fs = require('node:fs');",
-        "const fs = require('node:fs'); process.on('SIGTERM', () => {});",
-      ),
-    );
+    const docker = fakeDocker({ build: 'hang', ignoreSigterm: true });
     const clock = manualTimers();
     const builder = new BuildxBuilder({
       instanceId: INSTANCE_ID,
@@ -444,15 +460,8 @@ describe.concurrent('BuildxBuilder', () => {
   });
 
   it('stops a command when the server dies, and the next server waits until it has ended', async () => {
-    const docker = fakeDocker({ build: 'hang' });
     // The CLI ignores SIGTERM, so it lives until its runner kills it after the grace time.
-    writeFileSync(
-      docker.binary,
-      readFileSync(docker.binary, 'utf8').replace(
-        "const fs = require('node:fs');",
-        "const fs = require('node:fs'); process.on('SIGTERM', () => {});",
-      ),
-    );
+    const docker = fakeDocker({ build: 'hang', ignoreSigterm: true });
     const runDir = join(tempDir(), 'runs');
     mkdirSync(runDir);
     const lockFile = join(runDir, `${'b'.repeat(32)}.lock`);
