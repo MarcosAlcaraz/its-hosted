@@ -2,18 +2,31 @@ import { execFileSync } from 'node:child_process';
 import { linkSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
 import { join } from 'node:path';
+import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { LISTED_PATHS, PackError, selectFiles } from '../src/index.js';
+import { LISTED_PATHS, PackError, selectFiles, writeArchive } from '../src/index.js';
 import { tempDir, writeTree } from './helpers.js';
 
 /** Set by a test: swaps `target` once, right after the first file call on it returns. */
 const race = vi.hoisted(() => ({ target: '', replace: undefined as (() => void) | undefined }));
 
+/** Set by a test: the named call on `target` fails like a permission error, quoting the path. */
+const refusal = vi.hoisted(() => ({ call: '', target: '' }));
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
   // Another process could replace the file at this point, between a check and a read.
-  const wrap = <F extends (...args: never[]) => Promise<unknown>>(call: F): F =>
+  const wrap = <F extends (...args: never[]) => Promise<unknown>>(call: F, name: string): F =>
     (async (...args: Parameters<F>) => {
+      const path = String(args[0]);
+      if (refusal.call === name && path === refusal.target) {
+        // Node's own message quotes the full path.
+        throw Object.assign(new Error(`EACCES: permission denied, ${name} '${path}'`), {
+          code: 'EACCES',
+          syscall: name,
+          path,
+        });
+      }
       const result = await call(...args);
       const replace = race.replace;
       if (replace !== undefined && String(args[0]) === race.target) {
@@ -24,10 +37,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }) as F;
   return {
     ...actual,
-    lstat: wrap(actual.lstat),
-    stat: wrap(actual.stat),
-    open: wrap(actual.open),
-    readFile: wrap(actual.readFile),
+    lstat: wrap(actual.lstat, 'lstat'),
+    stat: wrap(actual.stat, 'stat'),
+    open: wrap(actual.open, 'open'),
+    readFile: wrap(actual.readFile, 'readFile'),
+    readdir: wrap(actual.readdir, 'readdir'),
   };
 });
 
@@ -240,6 +254,59 @@ describe('selectFiles', () => {
     await expect(selectFiles(root)).rejects.toMatchObject({ code: 'empty' });
     await expect(selectFiles(join(root, 'missing'))).rejects.toMatchObject({
       code: 'not_a_folder',
+    });
+  });
+
+  describe('when the file system refuses a call', () => {
+    const marker = 'ghp_SENSITIVE_MARKER';
+    const name = `evil\u001b[31m${marker}\n`;
+
+    async function refused(call: string, target: string, run: () => Promise<unknown>) {
+      refusal.call = call;
+      refusal.target = target;
+      try {
+        await run();
+      } catch (error) {
+        return error;
+      } finally {
+        refusal.call = '';
+      }
+      throw new Error('expected a refusal');
+    }
+
+    function expectFixed(error: unknown, root: string, paths: string[]): void {
+      expect(error).toBeInstanceOf(PackError);
+      const packError = error as PackError;
+      expect(packError.code).toBe('unreadable');
+      expect(packError.message).toBe(
+        'A file or folder of the project could not be read (EACCES). Check its permissions, or ignore it.',
+      );
+      expect(packError.cause).toBeUndefined();
+      expect(packError.paths).toEqual(paths);
+      const shown = `${packError.message}\n${packError.stack ?? ''}`;
+      expect(shown).not.toContain('SENSITIVE');
+      expect(shown).not.toContain('\u001b');
+      expect(shown).not.toContain(root);
+    }
+
+    it.each([
+      ['readdir', `${name}`, `${name}`],
+      ['lstat', `${name}/a.txt`, `${name}/a.txt`],
+      ['open', `${name}/.gitignore`, `${name}/.gitignore`],
+    ])('keeps the path out of the message when %s fails', async (call, target, shown) => {
+      const root = tempDir();
+      writeTree(root, { 'b.txt': 'b', [`${name}/a.txt`]: 'a', [`${name}/.gitignore`]: '' });
+      const error = await refused(call, join(root, target), () => selectFiles(root));
+      expectFixed(error, root, [shown]);
+    });
+
+    it('keeps the path out of the message when a selected file cannot be opened', async () => {
+      const root = tempDir();
+      writeTree(root, { [name]: 'a' });
+      const selection = await selectFiles(root);
+      const sink = new Writable({ write: (_chunk, _encoding, callback) => callback() });
+      const error = await refused('open', join(root, name), () => writeArchive(selection, sink));
+      expectFixed(error, root, [name]);
     });
   });
 });

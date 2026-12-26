@@ -1,5 +1,6 @@
 import { constants, type BigIntStats } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
+import { fileSystemError, onPath } from './errors.js';
 
 /**
  * `O_NOFOLLOW` refuses a symbolic link at the last part of the path. `O_NONBLOCK` makes opening a
@@ -25,14 +26,15 @@ export interface FileIdentity {
 /**
  * Opens a file for reading without following a link or waiting on a pipe. Returns `undefined`
  * when the path is a link, is gone, or is a socket. Anything opened must still be checked with
- * `regularStats` before it is read.
+ * `regularStats` before it is read. Any other failure is a `PackError` that shows only `shown`,
+ * the path relative to the project folder.
  */
-export async function openNoFollow(path: string): Promise<FileHandle | undefined> {
+export async function openNoFollow(path: string, shown: string): Promise<FileHandle | undefined> {
   try {
     return await open(path, OPEN_FLAGS);
   } catch (error) {
     if (NOT_OPENED.has(String((error as NodeJS.ErrnoException).code))) return undefined;
-    throw error;
+    throw fileSystemError(shown, error);
   }
 }
 
@@ -40,8 +42,11 @@ export async function openNoFollow(path: string): Promise<FileHandle | undefined
  * The stats of the open file when it is a regular file with exactly one name, else `undefined`.
  * A second name could be a hard link that gives a secret an ordinary name.
  */
-export async function regularStats(handle: FileHandle): Promise<BigIntStats | undefined> {
-  const stats = await handle.stat({ bigint: true });
+export async function regularStats(
+  handle: FileHandle,
+  shown: string,
+): Promise<BigIntStats | undefined> {
+  const stats = await onPath(shown, () => handle.stat({ bigint: true }));
   return stats.isFile() && stats.nlink === 1n ? stats : undefined;
 }
 

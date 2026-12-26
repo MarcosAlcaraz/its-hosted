@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { ManifestError, parseManifest } from '../src/index.js';
+import { describe, expect, it, vi } from 'vitest';
+import { ManifestError, ManifestSchema, parseManifest } from '../src/index.js';
 
 function issuesOf(text: string): readonly string[] {
   try {
@@ -144,6 +144,60 @@ services:
     expect(issuesOf('name: shop\nservices:\n  Web: { path: ., dockerfile: Dockerfile }\n')).toEqual(
       [expect.stringMatching(/^services\.\*: is not a valid name: expected 2 to 31 lowercase/)],
     );
+  });
+
+  it('refuses keys that are not plain text without printing a warning that quotes them', () => {
+    const marker = 'ghp_SENSITIVE_MARKER';
+    const warnings: unknown[] = [];
+    const onWarning = (warning: Error): void => {
+      warnings.push(warning);
+    };
+    process.on('warning', onWarning);
+    const emitWarning = vi.spyOn(process, 'emitWarning');
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const texts = [
+        `name: shop\n[${marker}]: val\nservices: {}\n`,
+        `name: shop\nservices:\n  web: { path: ., dockerfile: Dockerfile }\n  ? { ${marker}: "\\e" }\n  : x\n`,
+        `name: shop\nanchor: &a [${marker}]\nservices:\n  *a : x\n`,
+      ];
+      for (const text of texts) {
+        const issues = issuesOf(text);
+        expect(issues).toEqual([
+          expect.stringMatching(/^line \d+, column \d+: uses a key that is not plain text/),
+        ]);
+        expect(issues.join('\n')).not.toContain('SENSITIVE');
+      }
+      expect(emitWarning).not.toHaveBeenCalled();
+      expect(consoleWarn).not.toHaveBeenCalled();
+      expect(warnings).toEqual([]);
+    } finally {
+      process.off('warning', onWarning);
+      emitWarning.mockRestore();
+      consoleWarn.mockRestore();
+    }
+  });
+
+  it('refuses a service or variable named __proto__ instead of dropping it, without repeating it', () => {
+    const services = issuesOf(`
+name: shop
+services:
+  web: { path: ., dockerfile: Dockerfile }
+  __proto__: { path: ., dockerfile: Dockerfile }
+`);
+    expect(services).toEqual([
+      expect.stringMatching(/^services: has a service name that is not valid: expected 2 to 31/),
+    ]);
+    expect(services.join('\n')).not.toContain('proto');
+    const env = issuesOf(
+      TWO_SERVICES.replace('LOG_LEVEL: info', 'LOG_LEVEL: info\n  __proto__: x'),
+    );
+    expect(env).toEqual(['env: has a variable name that is reserved and cannot be used']);
+    // Also for callers that validate parsed JSON, where `__proto__` is an own key as well.
+    const json = JSON.parse(
+      '{"name":"shop","services":{"web":{"path":".","dockerfile":"D"},"__proto__":{"path":".","dockerfile":"D"}}}',
+    ) as unknown;
+    expect(ManifestSchema.safeParse(json).success).toBe(false);
   });
 
   it('reports YAML errors by position without quoting the text', () => {

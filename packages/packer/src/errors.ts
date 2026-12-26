@@ -8,7 +8,9 @@ export type PackErrorCode =
   /** Nothing is left after the exclusions. */
   | 'empty'
   /** A file changed between selection and packing. */
-  | 'changed';
+  | 'changed'
+  /** The file system refused to list, inspect or read a file or folder. */
+  | 'unreadable';
 
 /** How many paths an error lists. */
 export const LISTED_PATHS = 10;
@@ -29,5 +31,33 @@ export class PackError extends Error {
     super(message);
     this.code = code;
     this.paths = Object.freeze(paths.slice(0, LISTED_PATHS));
+  }
+}
+
+/** Error codes such as `EACCES`: fixed text set by the system, safe to show. */
+const SYSTEM_CODE = /^E[A-Z0-9]{1,15}$/;
+
+/**
+ * A failed file-system call as a `PackError` with fixed text. The system's own message quotes the
+ * full path, and the original error is not kept as a cause for the same reason. Only the path
+ * relative to the project folder is kept, apart in `paths`. A `PackError` is returned as it is.
+ */
+export function fileSystemError(path: string, error: unknown): PackError {
+  if (error instanceof PackError) return error;
+  const code = (error as { code?: unknown } | null)?.code;
+  const reason = typeof code === 'string' && SYSTEM_CODE.test(code) ? ` (${code})` : '';
+  return new PackError(
+    'unreadable',
+    `A file or folder of the project could not be read${reason}. Check its permissions, or ignore it.`,
+    [path],
+  );
+}
+
+/** Runs a file-system call on `path`, relative to the project folder, translating its failure. */
+export async function onPath<T>(path: string, action: () => Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    throw fileSystemError(path, error);
   }
 }

@@ -2,7 +2,7 @@ import type { Dirent } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import ignore, { type Ignore } from 'ignore';
-import { PackError } from './errors.js';
+import { onPath, PackError } from './errors.js';
 import { openNoFollow, regularStats, type FileIdentity } from './open.js';
 
 /** Ignore files read in every folder. Their rules apply to that folder and below. */
@@ -65,13 +65,16 @@ export function comparePaths(a: string, b: string): number {
 async function readRules(dir: string, base: string): Promise<Rules | undefined> {
   let rules: Ignore | undefined;
   for (const name of IGNORE_FILES) {
-    const handle = await openNoFollow(join(dir, name));
+    const shown = base === '' ? name : `${base}/${name}`;
+    const handle = await openNoFollow(join(dir, name), shown);
     if (handle === undefined) continue;
     let text: string | undefined;
     try {
-      if ((await regularStats(handle)) !== undefined) text = await handle.readFile('utf8');
+      if ((await regularStats(handle, shown)) !== undefined) {
+        text = await onPath(shown, () => handle.readFile('utf8'));
+      }
     } finally {
-      await handle.close();
+      await onPath(shown, () => handle.close());
     }
     // Git matches case-sensitively unless `core.ignoreCase` is set, so `!Public.json` does not
     // bring back `public.json`. The library is case-insensitive by default.
@@ -95,7 +98,8 @@ function isIgnored(stack: readonly Rules[], path: string, isDirectory: boolean):
 /**
  * Chooses the files of a project to upload. The fixed exclusions come first, so `!.env` in an
  * ignore file cannot bring a secret back. Symbolic and hard links, sockets, pipes and devices are
- * refused.
+ * refused. A file or folder the file system refuses to list or read stops the selection with a
+ * `PackError` whose message is fixed text.
  */
 export async function selectFiles(root: string): Promise<Selection> {
   const rootStats = await lstat(root).catch(() => undefined);
@@ -114,7 +118,9 @@ export async function selectFiles(root: string): Promise<Selection> {
   ): Promise<void> => {
     const own = await readRules(dir, relative);
     const stack = own === undefined ? inherited : [...inherited, own];
-    const entries: Dirent[] = await readdir(dir, { withFileTypes: true });
+    const entries: Dirent[] = await onPath(relative === '' ? '.' : relative, () =>
+      readdir(dir, { withFileTypes: true }),
+    );
     entries.sort((a, b) => comparePaths(a.name, b.name));
     for (const entry of entries) {
       const path = relative === '' ? entry.name : `${relative}/${entry.name}`;
@@ -133,7 +139,7 @@ export async function selectFiles(root: string): Promise<Selection> {
       if (entry.isSymbolicLink()) {
         links.push(path);
       } else if (entry.isFile()) {
-        const stats = await lstat(join(dir, entry.name), { bigint: true });
+        const stats = await onPath(path, () => lstat(join(dir, entry.name), { bigint: true }));
         // A hard link can give `.env` or a key an ordinary name; a file with more than one name
         // is refused like any other link, so the fixed exclusions cannot be bypassed.
         if (!stats.isFile()) special.push(path);

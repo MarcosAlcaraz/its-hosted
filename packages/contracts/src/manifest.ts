@@ -1,4 +1,4 @@
-import { parseDocument, type YAMLError } from 'yaml';
+import { isScalar, LineCounter, parseDocument, visit, type Document, type YAMLError } from 'yaml';
 import { z } from 'zod';
 
 /** The file at the root of a project that describes the app. */
@@ -16,6 +16,27 @@ export const NameSchema = z.string().regex(NAME_PATTERN, {
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
+/**
+ * A record whose keys are all checked. Zod's record skips a `__proto__` key without checking it,
+ * so the entry would vanish silently. It is refused here first, and the message names the kind of
+ * key and never the key itself.
+ */
+function checkedRecord<K extends z.ZodType<string, string>, V extends z.ZodType>(
+  key: K,
+  value: V,
+  refusal: string,
+) {
+  return z.preprocess(
+    (input, context) => {
+      if (input !== null && typeof input === 'object' && Object.hasOwn(input, '__proto__')) {
+        context.addIssue({ code: 'custom', input: undefined, message: refusal });
+      }
+      return input;
+    },
+    z.record(key, value),
+  );
+}
+
 /** Names that look like secrets. Secrets get their own store in milestone 2, never `env`. */
 export const SECRET_NAME_PATTERN = /(^|_)(TOKEN|SECRET|PASSWORD|KEY)$/i;
 
@@ -23,21 +44,20 @@ const SECRET_NAME_MESSAGE =
   'looks like a secret. Put only public configuration in env: secret values will have their own store';
 
 /** Public configuration: names and plain text values. */
-export const EnvSchema = z
-  .record(
-    z.string().regex(ENV_NAME, {
-      error: 'variable names use letters, digits and "_", and do not start with a digit',
-    }),
-    z.string({ error: 'expected text. Put numbers and booleans in quotes' }).max(4096),
-  )
-  .superRefine((env, context) => {
-    for (const name of Object.keys(env)) {
-      // The message names the variable and never repeats its value.
-      if (SECRET_NAME_PATTERN.test(name)) {
-        context.addIssue({ code: 'custom', path: [name], message: SECRET_NAME_MESSAGE });
-      }
+export const EnvSchema = checkedRecord(
+  z.string().regex(ENV_NAME, {
+    error: 'variable names use letters, digits and "_", and do not start with a digit',
+  }),
+  z.string({ error: 'expected text. Put numbers and booleans in quotes' }).max(4096),
+  'has a variable name that is reserved and cannot be used',
+).superRefine((env, context) => {
+  for (const name of Object.keys(env)) {
+    // The message names the variable and never repeats its value.
+    if (SECRET_NAME_PATTERN.test(name)) {
+      context.addIssue({ code: 'custom', path: [name], message: SECRET_NAME_MESSAGE });
     }
-  });
+  }
+});
 
 /**
  * A path inside the project, written with `/`. It cannot be absolute or leave the project with
@@ -101,7 +121,11 @@ export const ManifestSchema = z
   .strictObject({
     name: NameSchema,
     env: EnvSchema.optional(),
-    services: z.record(NameSchema, ServiceSchema),
+    services: checkedRecord(
+      NameSchema,
+      ServiceSchema,
+      'has a service name that is not valid: expected 2 to 31 lowercase letters, digits or "-", starting with a letter',
+    ),
   })
   .superRefine((manifest, context) => {
     const names = Object.keys(manifest.services);
@@ -146,6 +170,16 @@ export class ManifestError extends Error {
   }
 }
 
+/** The schema that checks the value: inside optional and the checked records' preprocessing. */
+function unwrap(schema: z.ZodType | undefined): z.ZodType | undefined {
+  let inner = schema;
+  for (;;) {
+    if (inner instanceof z.ZodOptional) inner = inner.unwrap() as z.ZodType;
+    else if (inner instanceof z.ZodPipe) inner = inner.out as z.ZodType;
+    else return inner;
+  }
+}
+
 interface Location {
   /** The path, with each key the schema does not declare or accept shown as `*`. */
   where: string;
@@ -161,8 +195,7 @@ function locate(path: readonly PropertyKey[]): Location {
   let schema: z.ZodType | undefined = ManifestSchema;
   const names: string[] = [];
   for (const segment of path) {
-    let inner: z.ZodType | undefined = schema;
-    while (inner instanceof z.ZodOptional) inner = inner.unwrap() as z.ZodType;
+    const inner = unwrap(schema);
     let next: z.ZodType | undefined;
     let name = typeof segment === 'number' ? String(segment) : '*';
     if (typeof segment === 'string' && inner instanceof z.ZodObject) {
@@ -180,8 +213,7 @@ function locate(path: readonly PropertyKey[]): Location {
 
 /** The declared fields of an object schema, to list next to an unknown one. */
 function knownFields(schema: z.ZodType | undefined): string {
-  let inner = schema;
-  while (inner instanceof z.ZodOptional) inner = inner.unwrap() as z.ZodType;
+  const inner = unwrap(schema);
   return inner instanceof z.ZodObject
     ? ` (known fields: ${Object.keys(inner.shape).join(', ')})`
     : '';
@@ -212,10 +244,14 @@ function describe(issue: z.core.$ZodIssue): string {
  * problem. YAML errors give the line and column, not the text around them, which may hold a value.
  */
 export function parseManifest(text: string): Manifest {
-  const document = parseDocument(text, { uniqueKeys: true });
+  const lineCounter = new LineCounter();
+  // The library's own warnings go to the process and quote keys, so they are turned off.
+  const document = parseDocument(text, { uniqueKeys: true, logLevel: 'error', lineCounter });
   if (document.errors.length > 0) {
     throw new ManifestError(document.errors.map(describeYamlError));
   }
+  const keyIssues = unsupportedKeys(document, lineCounter);
+  if (keyIssues.length > 0) throw new ManifestError(keyIssues);
   let value: unknown;
   try {
     value = document.toJS({ maxAliasCount: 20 });
@@ -228,6 +264,28 @@ export function parseManifest(text: string): Manifest {
     throw new ManifestError(parsed.error.issues.map(describe));
   }
   return parsed.data;
+}
+
+/**
+ * Keys that are lists, maps, aliases or other values that are not plain text. A JS object cannot
+ * hold them as keys, and turning them into text would quote what they contain.
+ */
+function unsupportedKeys(document: Document, lineCounter: LineCounter): string[] {
+  const issues: string[] = [];
+  visit(document, {
+    Pair(_, pair) {
+      const key: unknown = pair.key;
+      const plain =
+        key === null || (isScalar(key) && (key.value === null || typeof key.value !== 'object'));
+      if (plain) return;
+      const offset = (key as { range?: [number, number, number] } | undefined)?.range?.[0];
+      const position = offset === undefined ? undefined : lineCounter.linePos(offset);
+      const where =
+        position === undefined ? '(top level)' : `line ${position.line}, column ${position.col}`;
+      issues.push(`${where}: uses a key that is not plain text, such as a list, a map or an alias`);
+    },
+  });
+  return issues;
 }
 
 function describeYamlError(error: YAMLError): string {
