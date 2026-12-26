@@ -43,8 +43,32 @@ const MAX_CAPTURE_BYTES = 4 * MIB;
 const LOCK_FILE = /^[0-9a-f]{32}\.lock$/;
 const SQLITE_BUSY = 5;
 const CONTAINER_ID = /^[0-9a-f]{64}$/;
-/** The BuildKit image the server runs its BuildKit container from. */
+/**
+ * The BuildKit image buildx uses by default. The server pulls this tag from its registry when it
+ * creates its BuildKit container, and then uses only the digest the registry reported: a local
+ * image given this tag is never run.
+ */
 export const BUILDKIT_IMAGE = 'moby/buildkit:buildx-stable-1';
+const BUILDKIT_REPOSITORY = 'moby/buildkit';
+/** The line of `docker image pull` that reports the digest of what the registry sent. */
+const PULLED_DIGEST = /^Digest: (sha256:[0-9a-f]{64})$/m;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/** The BuildKit image by the digest the registry reported, which no local tag can change. */
+export function pinnedImage(digest: string): string {
+  if (!DIGEST.test(digest)) throw new TypeError('The digest of the BuildKit image is not valid.');
+  return `${BUILDKIT_REPOSITORY}@${digest}`;
+}
+
+/**
+ * What the server recorded when it created its BuildKit container: the container's id, the image
+ * it was created from, by digest, and that image's immutable id.
+ */
+export interface BuilderRecord {
+  id: string;
+  image: string;
+  imageId: string;
+}
 /** Where BuildKit keeps its state and cache, in a volume of its own. */
 const BUILDKIT_STATE_DIR = '/var/lib/buildkit';
 /**
@@ -201,6 +225,8 @@ interface ListedNode {
 interface ContainerInfo {
   Id?: unknown;
   Name?: unknown;
+  /** The immutable id of the image the container runs. */
+  Image?: unknown;
   State?: { Running?: unknown } | null;
   Config?: { Image?: unknown; Entrypoint?: unknown; Cmd?: unknown; Labels?: unknown } | null;
   HostConfig?: {
@@ -361,12 +387,22 @@ export class BuildxBuilder implements Builder {
     ];
   }
 
+  /** Arguments that pull the BuildKit image from its registry, which reports its digest. */
+  pullArgs(): string[] {
+    return ['image', 'pull', BUILDKIT_IMAGE];
+  }
+
+  /** Arguments that print the immutable id of the local image `image`. */
+  imageArgs(image: string): string[] {
+    return ['image', 'inspect', '--format', '{{.Id}}', image];
+  }
+
   /**
-   * Arguments that create the BuildKit container, stopped, and print its id. It runs privileged, as
-   * BuildKit needs, with its limits, this installation's labels and a new anonymous volume for its
-   * state, which no other container has used.
+   * Arguments that create the BuildKit container from `image`, stopped, and print its id. It runs
+   * privileged, as BuildKit needs, with its limits, this installation's labels and a new anonymous
+   * volume for its state, which no other container has used.
    */
-  createArgs(): string[] {
+  createArgs(image: string): string[] {
     const memory = `${this.#limits.memoryMiB}m`;
     return [
       'container',
@@ -388,7 +424,7 @@ export class BuildxBuilder implements Builder {
       String(Math.round(this.#limits.cpus * CPU_PERIOD)),
       '--mount',
       `type=volume,target=${BUILDKIT_STATE_DIR},volume-label=${LABELS.instance}=${this.#instanceId}`,
-      BUILDKIT_IMAGE,
+      image,
     ];
   }
 
@@ -567,27 +603,28 @@ export class BuildxBuilder implements Builder {
   async #checkNow(options: RunOptions, create: boolean): Promise<string | undefined> {
     const quiet = { signal: options.signal };
     await mkdir(this.#stateDir, { recursive: true, mode: 0o700 });
-    let id = await this.#recorded(quiet);
-    if (id === undefined) {
-      // Creating the container may pull the BuildKit image: only for a build, never for a prune.
+    let record = await this.#recorded(quiet);
+    if (record === undefined) {
+      // Creating the container pulls the BuildKit image: only for a build, never for a prune.
       if (!create) return undefined;
-      id = await this.#create(quiet);
+      record = await this.#create(quiet);
     }
-    if (!(await this.#isRunning(id, quiet))) {
+    const { id } = record;
+    if (!(await this.#isRunning(record, quiet))) {
       const started = await this.#run(this.startArgs(id), quiet);
       if (started.exitCode !== 0) {
         throw new BuildError('build_failed', 'The builder could not be started.');
       }
       await this.#waitReady(id, options.signal);
-      if (!(await this.#isRunning(id, quiet))) {
+      if (!(await this.#isRunning(record, quiet))) {
         throw new BuildError('build_failed', 'The builder could not be started.');
       }
     }
     return this.#builderFor(id, options);
   }
 
-  /** The id of the recorded container, or undefined when none is recorded or it was removed. */
-  async #recorded(options: RunOptions): Promise<string | undefined> {
+  /** The recorded container, or undefined when none is recorded or it was removed. */
+  async #recorded(options: RunOptions): Promise<BuilderRecord | undefined> {
     let text: string;
     try {
       text = await readFile(this.recordFile, 'utf8');
@@ -595,37 +632,55 @@ export class BuildxBuilder implements Builder {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
-    const id = text.trim();
-    if (!CONTAINER_ID.test(id)) {
+    const [id = '', digest = '', imageId = '', ...rest] = text.trim().split('\n');
+    if (
+      !CONTAINER_ID.test(id) ||
+      !DIGEST.test(digest) ||
+      !IMAGE_ID.test(imageId) ||
+      rest.length > 0
+    ) {
       throw new BuildError('build_failed', 'The record of the builder could not be read.');
     }
     const listed = (await this.#read(this.containerListArgs(id), options)).trim();
     // Removed, by the admin for example: a new one is created and recorded.
     if (listed === '') return undefined;
     if (listed !== id) throw conflict(this.containerName);
-    return id;
+    return { id, image: pinnedImage(digest), imageId };
   }
 
   /**
-   * Creates the BuildKit container and records its id. A container that already has its name was
-   * not created by this server, whatever its labels say: it is refused and left alone.
+   * Creates the BuildKit container and records it. A container that already has its name was not
+   * created by this server, whatever its labels say: it is refused and left alone. The image is
+   * pulled from its registry first, and the container is created from the digest the registry
+   * reported, never from the tag: a local image given the tag is never used.
    */
-  async #create(options: RunOptions): Promise<string> {
+  async #create(options: RunOptions): Promise<BuilderRecord> {
     const named = (await this.#read(this.namedListArgs(), options)).trim();
     if (named !== '') throw conflict(this.containerName);
-    const created = await this.#run(this.createArgs(), { ...options, keepResult: true });
+    const pulled = await this.#run(this.pullArgs(), options);
+    const digest = pulled.exitCode === 0 ? PULLED_DIGEST.exec(pulled.stdout)?.[1] : undefined;
+    if (digest === undefined) {
+      throw new BuildError('build_failed', 'The BuildKit image could not be pulled.');
+    }
+    const image = pinnedImage(digest);
+    const imageId = (await this.#read(this.imageArgs(image), options)).trim();
+    if (!IMAGE_ID.test(imageId)) {
+      throw new BuildError('build_failed', 'The BuildKit image could not be checked.');
+    }
+    const created = await this.#run(this.createArgs(image), { ...options, keepResult: true });
     const id = created.stdout.trim();
     const ok = created.exitCode === 0 && CONTAINER_ID.test(id);
+    const record = { id, image, imageId };
     // Recorded even when the deadline passed meanwhile, so the next build finds it.
-    if (ok) await this.#record(id);
+    if (ok) await this.#record(record, digest);
     options.signal.throwIfAborted();
     if (!ok) throw new BuildError('build_failed', 'The builder could not be created.');
-    return id;
+    return record;
   }
 
-  async #record(id: string): Promise<void> {
+  async #record(record: BuilderRecord, digest: string): Promise<void> {
     const temporary = `${this.recordFile}.${randomBytes(4).toString('hex')}.tmp`;
-    await writeFile(temporary, `${id}\n`, { mode: 0o600 });
+    await writeFile(temporary, `${record.id}\n${digest}\n${record.imageId}\n`, { mode: 0o600 });
     await rename(temporary, this.recordFile);
   }
 
@@ -655,9 +710,9 @@ export class BuildxBuilder implements Builder {
     return name;
   }
 
-  /** Whether the container `id` runs. Throws `builder_conflict` unless it is the builder's own. */
-  async #isRunning(id: string, options: RunOptions): Promise<boolean> {
-    const run = await this.#run(this.containerArgs(id), options);
+  /** Whether the recorded container runs. Throws `builder_conflict` unless it is the builder's own. */
+  async #isRunning(record: BuilderRecord, options: RunOptions): Promise<boolean> {
+    const run = await this.#run(this.containerArgs(record.id), options);
     if (run.exitCode !== 0) {
       throw new BuildError('build_failed', 'The builder could not be checked.');
     }
@@ -667,7 +722,7 @@ export class BuildxBuilder implements Builder {
     } catch {
       throw conflict(this.containerName);
     }
-    if (typeof info !== 'object' || info === null || !this.#isOurContainer(info, id)) {
+    if (typeof info !== 'object' || info === null || !this.#isOurContainer(info, record)) {
       throw conflict(this.containerName);
     }
     return info.State?.Running === true;
@@ -719,11 +774,12 @@ export class BuildxBuilder implements Builder {
 
   /**
    * True when the container is the one this server created: its recorded id and name, this
-   * installation's labels, the BuildKit image and command, the limits, only the state volume as a
-   * mount, and no host namespace, device, bind mount or added capability. The labels alone prove
-   * nothing, since anyone with Docker access can copy them: the recorded id does.
+   * installation's labels, the recorded id of the BuildKit image it was created from by digest,
+   * its command, the limits, only the state volume as a mount, and no host namespace, device, bind
+   * mount or added capability. The labels and the image reference alone prove nothing, since
+   * anyone with Docker access can copy labels and tag another image: the recorded ids do.
    */
-  #isOurContainer(info: ContainerInfo, id: string): boolean {
+  #isOurContainer(info: ContainerInfo, record: BuilderRecord): boolean {
     const config = info.Config;
     const host = info.HostConfig;
     if (typeof config !== 'object' || config === null) return false;
@@ -737,11 +793,12 @@ export class BuildxBuilder implements Builder {
       Array.isArray(mounts) && mounts.length === 1 ? mounts[0] : null
     ) as ContainerMount | null;
     return (
-      info.Id === id &&
+      info.Id === record.id &&
+      info.Image === record.imageId &&
       info.Name === `/${this.containerName}` &&
       labels[LABELS.instance] === this.#instanceId &&
       labels[LABELS.builder] === this.name &&
-      config.Image === BUILDKIT_IMAGE &&
+      config.Image === record.image &&
       (isEmpty(config.Entrypoint) || isDeepStrictEqual(config.Entrypoint, ['buildkitd'])) &&
       isEmpty(config.Cmd) &&
       host.Memory === memory &&

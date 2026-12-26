@@ -104,7 +104,7 @@ export function buildApp(options: AppOptions): FastifyInstance {
       store: options.store,
       clock: options.clock,
       system: options.system,
-      sourcePath: (id) => sourceService.pathOf(id),
+      sourcesDir: sourceService.dir,
       ...options.builds,
       onUnexpectedError: (error) =>
         app.log.error({ error: describeError(error) }, 'build failed unexpectedly'),

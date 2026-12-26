@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
@@ -42,7 +42,7 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
     system,
     builder,
     instanceId: INSTANCE_ID,
-    sourcePath: (id) => join(dir, id),
+    sourcesDir: dir,
     settings: { concurrency: 1, minFreeDiskBytes: 5 * GIB, ...settings },
     onUnexpectedError: (error) => errors.push(error),
   });
@@ -198,6 +198,26 @@ describe('BuildService queue', () => {
     expect((await after.builder.next()).job.image).toBe(`its-hosted-${INSTANCE_ID}/shop_api:r1`);
   });
 
+  it('settles a wait that began during the recovery once the leftover build is interrupted', async () => {
+    const before = setup();
+    const left = before.enqueue('web');
+    before.store.builds.markRunning(left.id, new Date().toISOString());
+
+    const after = setup({}, before);
+    let recovered!: () => void;
+    after.builder.recovery = new Promise((resolve) => (recovered = resolve));
+    const started = after.service.start();
+    const waiting = after.service.wait(left.id, signal());
+
+    recovered();
+    await started;
+    await expect(waiting).resolves.toMatchObject({
+      id: left.id,
+      status: 'failed',
+      error: { code: 'interrupted' },
+    });
+  });
+
   it('keeps the source of a queued build past the retention time and builds it after a restart', async () => {
     const before = setup();
     const queued = before.enqueue('web');
@@ -351,6 +371,36 @@ describe('BuildService queue', () => {
       error: { code: 'invalid_manifest' },
     });
     expect(builder.started).toHaveLength(0);
+  });
+
+  it('refuses a source folder replaced by a link to a folder outside the uploads', async () => {
+    const { service, builder, enqueue, source, store } = setup();
+    const build = enqueue('web');
+    // A complete source outside the uploads folder, put in place of the uploaded one.
+    const elsewhere = addSource(store, tempDir());
+    rmSync(source.path, { recursive: true });
+    symlinkSync(elsewhere.path, source.path, 'dir');
+
+    await expect(service.readManifest(source.id)).rejects.toMatchObject({ code: 'not_found' });
+    service.start();
+    expect(await service.wait(build.id, signal())).toMatchObject({
+      status: 'failed',
+      error: { code: 'not_found' },
+    });
+    expect(builder.prepares).toBe(0);
+    expect(builder.started).toHaveLength(0);
+  });
+
+  it('builds from the uploads folder even when its own path goes through a link', async () => {
+    const { service, builder, enqueue, dir, source } = setup();
+    const moved = join(tempDir(), 'uploads');
+    renameSync(dir, moved);
+    symlinkSync(moved, dir, 'dir');
+
+    expect((await service.readManifest(source.id)).name).toBe('shop');
+    service.start();
+    enqueue('web');
+    expect((await builder.next()).job.context).toBe(join(realpathSync(moved), source.id, 'web'));
   });
 
   it('refuses to build on low disk after trying to prune the cache', async () => {

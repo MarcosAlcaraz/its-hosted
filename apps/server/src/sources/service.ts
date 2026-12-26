@@ -80,6 +80,11 @@ export class SourceService {
     this.#rename = options.rename ?? rename;
   }
 
+  /** The folder of the stored sources, each in its subfolder named by its id. */
+  get dir(): string {
+    return this.#dir;
+  }
+
   /** The folder of a stored source. */
   pathOf(id: string): string {
     return join(this.#dir, id);

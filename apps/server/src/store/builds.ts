@@ -176,17 +176,18 @@ export class BuildRepository {
 
   /**
    * Fails every running build with `interrupted`. Called at start: their builder process ended with
-   * the previous server. Queued builds stay queued. Returns how many were changed.
+   * the previous server. Queued builds stay queued. Returns the ids of the builds it changed.
    */
-  interruptRunning(time: string): number {
-    const result = this.#db
+  interruptRunning(time: string): string[] {
+    const rows = this.#db
       .prepare(
         `UPDATE builds SET status = 'failed', finished_at = ?, error_code = 'interrupted',
                            error_message = ?
-         WHERE status = 'running'`,
+         WHERE status = 'running'
+         RETURNING id`,
       )
-      .run(time, INTERRUPTED_MESSAGE);
-    return Number(result.changes);
+      .all(time, INTERRUPTED_MESSAGE) as { id: string }[];
+    return rows.map((row) => row.id);
   }
 
   log(id: string): StoredLog | undefined {

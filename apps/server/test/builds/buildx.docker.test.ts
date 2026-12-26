@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import Docker from 'dockerode';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { Builder } from '../../src/builds/builder.js';
-import { BuildxBuilder } from '../../src/builds/buildx.js';
+import { BUILDKIT_IMAGE, BuildxBuilder, pinnedImage } from '../../src/builds/buildx.js';
 import { BuildService } from '../../src/builds/service.js';
 import { generateInstanceId, LABELS } from '../../src/engine/labels.js';
 import { Store } from '../../src/store/store.js';
@@ -46,13 +46,22 @@ function otherBuilder(): BuildxBuilder {
 }
 
 /**
- * Creates, without starting it, a container exactly like the BuildKit container `owner` would
- * create: same name, labels, image, limits and mounts. Only its id was never recorded by `owner`.
+ * Creates, without starting it, a container like the BuildKit container `owner` would create:
+ * same name, labels, BuildKit image, limits and mounts. Only its id was never recorded by `owner`.
  */
 function squat(owner: BuildxBuilder): string {
-  const created = spawnSync('docker', owner.createArgs(), { encoding: 'utf8' });
+  const created = spawnSync('docker', owner.createArgs(BUILDKIT_IMAGE), { encoding: 'utf8' });
   expect(created.status).toBe(0);
   return created.stdout.trim();
+}
+
+/** The immutable id of the local image `reference`. */
+function imageIdOf(reference: string): string {
+  const inspected = spawnSync('docker', ['image', 'inspect', '--format', '{{.Id}}', reference], {
+    encoding: 'utf8',
+  });
+  expect(inspected.status).toBe(0);
+  return inspected.stdout.trim();
 }
 
 /** True when the container was never started since it was created. */
@@ -95,7 +104,7 @@ async function queueFor(used: Builder, release: string, web: string, api: string
     system: fakeSystem,
     builder: used,
     instanceId,
-    sourcePath: (id) => join(dir, id),
+    sourcesDir: dir,
     settings: { concurrency: 1, minFreeDiskBytes: 0 },
   });
   const manifest = await service.readManifest(source.id);
@@ -151,7 +160,7 @@ describe('docker buildx', () => {
         system: fakeSystem,
         builder,
         instanceId,
-        sourcePath: (id) => join(dir, id),
+        sourcesDir: dir,
         settings: { concurrency: 1, minFreeDiskBytes: 0 },
       });
       const manifest = await service.readManifest(source.id);
@@ -211,6 +220,37 @@ describe('docker buildx', () => {
       });
       await foreign.prune(signal);
       await neverStarted(id);
+    },
+    BUILD_TIMEOUT_MS,
+  );
+
+  it(
+    'runs BuildKit from the digest the registry reported, never from another local image with its tag',
+    async () => {
+      // An image that is not BuildKit, with its entrypoint, given the BuildKit tag locally.
+      const dir = tempDir();
+      writeFileSync(join(dir, 'Dockerfile'), 'FROM busybox:1.37\nENTRYPOINT ["buildkitd"]\n');
+      const built = spawnSync('docker', ['build', '--quiet', '--tag', BUILDKIT_IMAGE, dir], {
+        encoding: 'utf8',
+      });
+      expect(built.status).toBe(0);
+      const substitute = imageIdOf(BUILDKIT_IMAGE);
+      try {
+        const pinned = otherBuilder();
+        await pinned.prepare({ signal, onOutput: () => {} });
+
+        const [, digest = ''] = readFileSync(pinned.recordFile, 'utf8').trim().split('\n');
+        const container = await docker.getContainer(pinned.containerName).inspect();
+        expect(container.Image).not.toBe(substitute);
+        expect(container.Image).toBe(imageIdOf(pinnedImage(digest)));
+        expect(container.Config.Image).toBe(pinnedImage(digest));
+        expect(container.State.Running).toBe(true);
+      } finally {
+        await docker
+          .getImage(substitute)
+          .remove({ force: true })
+          .catch(() => {});
+      }
     },
     BUILD_TIMEOUT_MS,
   );

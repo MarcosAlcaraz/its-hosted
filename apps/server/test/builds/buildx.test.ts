@@ -10,12 +10,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BuildJob } from '../../src/builds/builder.js';
 import {
   BUILDKIT_IMAGE,
   BuildxBuilder,
+  pinnedImage,
   KILL_GRACE_MS,
   RUNNER,
   systemTimers,
@@ -38,6 +39,12 @@ const CONTAINER_ID = 'c'.repeat(64);
 /** The buildx builder that points at the BuildKit container. */
 const BUILDER = `${NAME}-${CONTAINER_ID.slice(0, 12)}`;
 const ENDPOINT = `docker-container://${CONTAINER_ID}`;
+/** The digest the registry reports for the BuildKit tag, and the id of that image. */
+const DIGEST = `sha256:${'d'.repeat(64)}`;
+const PINNED = pinnedImage(DIGEST);
+const BUILDKIT_ID = `sha256:${'b'.repeat(64)}`;
+/** What the server records once it created its BuildKit container. */
+const RECORD = `${CONTAINER_ID}\n${DIGEST}\n${BUILDKIT_ID}\n`;
 
 /** The BuildKit container the server creates, as `docker container inspect` shows it. */
 function containerOf(running: boolean, change: Record<string, unknown> = {}) {
@@ -45,9 +52,10 @@ function containerOf(running: boolean, change: Record<string, unknown> = {}) {
   return {
     Id: CONTAINER_ID,
     Name: `/${NAME}-buildkit`,
+    Image: BUILDKIT_ID,
     State: { Running: running },
     Config: {
-      Image: BUILDKIT_IMAGE,
+      Image: PINNED,
       Entrypoint: ['buildkitd'],
       Cmd: null,
       Labels: { 'its-hosted.instance': INSTANCE_ID, 'its-hosted.builder': NAME },
@@ -79,8 +87,10 @@ interface Behaviour {
   build?: 'succeed' | 'fail' | 'hang';
   /** Whether `buildx build` ignores `SIGTERM`, like a stuck process. */
   ignoreSigterm?: boolean;
-  /** Whether `container create` hangs, like a slow pull of the BuildKit image. */
+  /** Whether `container create` hangs, like a slow start of the engine. */
   createHangs?: boolean;
+  /** What `image pull` prints: by default the digest of the BuildKit image. */
+  pull?: 'succeed' | 'fail' | 'no digest';
   /** Whether the server recorded the id of the container before it starts. */
   record?: boolean;
   /** The builder `buildx ls` lists before any create. */
@@ -128,6 +138,18 @@ line=$$
 for arg in "$@"; do line="$line	$arg"; done
 printf '%s\\n' "$line" >> ${q(calls)}
 case "$1 $2" in
+'image pull')
+  ${
+    behaviour.pull === 'fail'
+      ? 'exit 1'
+      : behaviour.pull === 'no digest'
+        ? "printf 'Status: Image is up to date\\n'; exit 0"
+        : `printf '%s\\n' 'buildx-stable-1: Pulling from moby/buildkit' 'Digest: ${DIGEST}' 'Status: Image is up to date for ${BUILDKIT_IMAGE}'; exit 0`
+  } ;;
+'image inspect')
+  [ "$5" = ${q(PINNED)} ] || exit 1
+  printf '%s\n' ${BUILDKIT_ID}
+  exit 0 ;;
 'container ls')
   if [ -f ${q(containerFile)} ]; then printf '%s\\n' ${CONTAINER_ID}; fi
   exit 0 ;;
@@ -254,7 +276,7 @@ function setup(behaviour: Behaviour = {}) {
   });
   if (behaviour.record === true) {
     mkdirSync(stateDir);
-    writeFileSync(builder.recordFile, `${CONTAINER_ID}\n`);
+    writeFileSync(builder.recordFile, RECORD);
   }
   return { builder, runDir, stateDir, ...docker, ...clock };
 }
@@ -329,6 +351,9 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     expect(recorded().map((call) => call.args)).toEqual([
       // Nothing is recorded: no container may have its name yet.
       ls(`name=^/?${NAME}-buildkit$`),
+      // The registry reports the digest of the tag; only that digest is used from then on.
+      ['image', 'pull', BUILDKIT_IMAGE],
+      ['image', 'inspect', '--format', '{{.Id}}', PINNED],
       [
         'container',
         'create',
@@ -349,7 +374,7 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
         '200000',
         '--mount',
         `type=volume,target=/var/lib/buildkit,volume-label=its-hosted.instance=${INSTANCE_ID}`,
-        BUILDKIT_IMAGE,
+        PINNED,
       ],
       inspect,
       ['container', 'start', CONTAINER_ID],
@@ -364,7 +389,7 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
       inspect,
       listBuilders,
     ]);
-    expect(readFileSync(builder.recordFile, 'utf8')).toBe(`${CONTAINER_ID}\n`);
+    expect(readFileSync(builder.recordFile, 'utf8')).toBe(RECORD);
     expect(statSync(stateDir).mode & 0o777).toBe(0o700);
     expect(statSync(builder.recordFile).mode & 0o777).toBe(0o600);
   });
@@ -409,7 +434,9 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
 
   it.each([
     ['other limits', { HostConfig: { Memory: 0, MemorySwap: 0 } }],
-    ['another image', { Config: { Image: 'busybox:1.37' } }],
+    ['another image reference', { Config: { Image: BUILDKIT_IMAGE } }],
+    // Another local image given the BuildKit tag, with its entrypoint: only its id differs.
+    ['another image under the same reference', { Image: `sha256:${'e'.repeat(64)}` }],
     ['another command', { Config: { Cmd: ['--allow-insecure-entitlement=security.insecure'] } }],
     ['no labels', { Config: { Labels: null } }],
     [
@@ -468,8 +495,36 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     const { builder, recorded } = setup({ record: true });
     await builder.prepare(options());
     const calls = recorded().map((call) => call.args.slice(0, 2).join(' '));
-    expect(calls.slice(0, 3)).toEqual(['container ls', 'container ls', 'container create']);
-    expect(readFileSync(builder.recordFile, 'utf8')).toBe(`${CONTAINER_ID}\n`);
+    expect(calls.slice(0, 5)).toEqual([
+      'container ls',
+      'container ls',
+      'image pull',
+      'image inspect',
+      'container create',
+    ]);
+    expect(readFileSync(builder.recordFile, 'utf8')).toBe(RECORD);
+  });
+
+  it.each([
+    ['fails', 'fail'],
+    ['reports no digest', 'no digest'],
+  ] as const)('creates nothing when the pull of the BuildKit image %s', async (_, pull) => {
+    const { builder, recorded } = setup({ pull });
+    await expect(builder.prepare(options())).rejects.toMatchObject({
+      code: 'build_failed',
+      message: 'The BuildKit image could not be pulled.',
+    });
+    const commands = recorded().map((call) => call.args.slice(0, 2).join(' '));
+    expect(commands).not.toContain('container create');
+    expect(existsSync(builder.recordFile)).toBe(false);
+  });
+
+  it('refuses a record without the digest and id of the BuildKit image', async () => {
+    const { builder, recorded } = setup({ container: containerOf(false) });
+    mkdirSync(dirname(builder.recordFile), { recursive: true });
+    writeFileSync(builder.recordFile, `${CONTAINER_ID}\n`);
+    await expect(builder.prepare(options())).rejects.toMatchObject({ code: 'build_failed' });
+    expect(recorded()).toEqual([]);
   });
 
   it('builds on the checked container with the exact arguments, no entitlements and only the allowed environment', async () => {

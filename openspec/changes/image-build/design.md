@@ -28,7 +28,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
   build is cancelled through a stored `cancel_requested` flag that is read after the commit. Status changes of a running
   build are internal bookkeeping without an audit record. At start, the builder first waits until every command the
   previous process left running has ended (see below); only then do builds left `running` fail with `interrupted` and
-  queued ones run, so a leftover never runs beside a new build. When the server stops, running builds are aborted and
+  queued ones run, so a leftover never runs beside a new build. A caller may already wait for such a build while this
+  recovery runs: once the `interrupted` result is committed, its waiters get it. When the server stops, running builds are aborted and
   waited for before the store closes; queued ones stay queued. Builds are started by the deploy pipeline, which cancels
   the builds of a release it abandons, so this change adds no route that queues or cancels a build.
 - Each build has one deadline (`ITS_HOSTED_BUILD_TIMEOUT_SECONDS`), started when it leaves the queue. The disk check
@@ -47,9 +48,14 @@ Developers should not need Docker or a registry, and a build must not starve a m
 - How a build ended is decided after its cache prune: a cancellation or a stop that arrives while pruning makes it
   `cancelled` or `interrupted`, and a cancellation committed before the result is stored wins even if its abort has not
   run yet.
-- The build reads the context and Dockerfile from the manifest. Both must be paths inside the source without `..`;
-  before building, the server checks on disk that they are a folder and a regular file of the source with no link on
-  the way (`invalid_manifest` otherwise). The source is marked as used when the build is queued and when it starts,
+- The build reads the context and Dockerfile from the manifest. Both must be paths inside the source without `..`.
+  The source itself is the subfolder named by its id of the uploads folder the admin configured: before the manifest
+  is read and before building, the server checks on disk that it is a folder and not a link (`not_found` otherwise),
+  so a source folder replaced by a link to anywhere else is refused; the manifest is opened without following a link.
+  Before building, the server checks that the context and Dockerfile are a folder and a regular file of that source
+  with no link on the way (`invalid_manifest` otherwise). Docker reads them later by path: someone who can write in
+  the server's data folder could still swap them after the check, which the server cannot prevent without an
+  immutable handle for a folder; uploads never create links there. The source is marked as used when the build is queued and when it starts,
   and the source sweep never removes a source that a queued or running build needs, however long it waited, including
   while the server was down.
 - The image tag is `its-hosted-<instance>/<app>_<service>:<release>`, not `its-hosted/<app>-<service>`: `_` cannot appear
@@ -72,14 +78,23 @@ Developers should not need Docker or a registry, and a build must not starve a m
   be covered.
 - The server creates the BuildKit container itself, never buildx: `docker container create` names it
   `its-hosted-<instance>-<digest of its limits>-buildkit` and gives it this installation's labels (`its-hosted.instance`
-  and `its-hosted.builder`), the default BuildKit image (`moby/buildkit:buildx-stable-1`) and command, the memory, swap
+  and `its-hosted.builder`), the default BuildKit image and command, the memory, swap
   and CPU limits, and a new anonymous volume, labelled too, for its state. It runs privileged, as BuildKit needs (see
   Risks), with no bind mount, device, added capability or shared host namespace, and without
-  `--allow-insecure-entitlement`. The immutable id Docker prints is written to `<data>/builder/<name>.container`
-  (folder `0700`, file `0600`, written to a temporary file and renamed). Labels can be copied by anyone with Docker
+  `--allow-insecure-entitlement`. A local tag is mutable: anyone with Docker access can give another image the tag
+  `moby/buildkit:buildx-stable-1`. So before it creates the container the server pulls that tag from the registry
+  (`docker image pull`), reads the digest the registry reported (`Digest: sha256:…`), looks up the immutable id of
+  `moby/buildkit@<digest>` and creates the container from that digest reference, never from the tag: Docker refuses to
+  give an image a digest reference with `docker tag`, so the reference resolves to what was pulled by it (a `test:docker` test gives
+  another image the tag and checks that the container runs the pulled digest). Creating the
+  container therefore needs the registry; an engine without it cannot create the builder. The tag, and so the BuildKit
+  version, is the one buildx uses by default. The repository pins no digest of its own: the digest is fixed when the
+  container is created and recorded, and only a new container, after the admin removed the old one, gets a newer one. The immutable id Docker prints, the digest and the image id are written to
+  `<data>/builder/<name>.container` (folder `0700`, file `0600`, written to a temporary file and renamed). Labels can be copied by anyone with Docker
   access, so they never prove ownership on their own: only the recorded id does. Before every build and every prune the
-  recorded id is looked up (`docker container ls --filter id=<id>`) and inspected by that id: its name, labels, image,
-  command, limits, single state mount and namespaces must be exactly those the server created. A stopped container that
+  recorded id is looked up (`docker container ls --filter id=<id>`) and inspected by that id: its name, labels, image
+  reference and the immutable id of the image it runs (the recorded one), command, limits, single state mount and
+  namespaces must be exactly those the server created, before it is started or used. A stopped container that
   passes is started by its id and the server waits until BuildKit answers (`buildctl debug workers`). A container that
   differs fails the build with `builder_conflict` and is never changed, started or removed; the prune is skipped the
   same way. When nothing is recorded, or the recorded container was removed, a container that already has the name is

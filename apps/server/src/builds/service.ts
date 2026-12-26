@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, resolve } from 'node:path';
 import {
   ManifestError,
@@ -54,8 +55,11 @@ export interface BuildServiceOptions {
   system: SystemInfo;
   builder: Builder;
   instanceId: string;
-  /** The folder of an uploaded source. */
-  sourcePath: (sourceId: string) => string;
+  /**
+   * The folder of the uploaded sources, set by the admin. A source is its subfolder named by its
+   * id, which must be a folder itself, not a link.
+   */
+  sourcesDir: string;
   settings: BuildSettings;
   onUnexpectedError?: BuildErrorHandler;
 }
@@ -159,7 +163,7 @@ export class BuildService {
   readonly #system: SystemInfo;
   readonly #builder: Builder;
   readonly #instanceId: string;
-  readonly #sourcePath: (sourceId: string) => string;
+  readonly #sourcesDir: string;
   readonly #settings: Required<BuildSettings>;
   readonly #onUnexpectedError: BuildErrorHandler;
   readonly #running = new Map<string, RunningBuild>();
@@ -181,7 +185,7 @@ export class BuildService {
     this.#system = options.system;
     this.#builder = options.builder;
     this.#instanceId = options.instanceId;
-    this.#sourcePath = options.sourcePath;
+    this.#sourcesDir = options.sourcesDir;
     this.#settings = { maxLogBytes: MAX_LOG_BYTES, ...options.settings };
     this.#onUnexpectedError = options.onUnexpectedError ?? (() => {});
   }
@@ -204,7 +208,11 @@ export class BuildService {
       throw error;
     }
     if (this.#stopping.signal.aborted) return;
-    this.#store.transaction(() => this.#store.builds.interruptRunning(this.#now()));
+    const interrupted = this.#store.transaction(() =>
+      this.#store.builds.interruptRunning(this.#now()),
+    );
+    // Waiters may have come before the recovery ended: these builds never run again.
+    for (const id of interrupted) this.#notify(id);
     this.#started = true;
     this.#schedulePump();
   }
@@ -228,15 +236,26 @@ export class BuildService {
     if (!SourceIdSchema.safeParse(sourceId).success || !this.#store.sources.get(sourceId)) {
       throw new BuildError('not_found', 'There is no source with this id.');
     }
-    const path = join(this.#sourcePath(sourceId), MANIFEST_FILE);
+    const path = join(await this.#sourceRoot(sourceId), MANIFEST_FILE);
     let text: string;
     try {
-      const stats = await lstat(path);
-      if (!stats.isFile()) throw new Error('not a file');
-      if (stats.size > MAX_MANIFEST_BYTES) {
-        throw new BuildError('invalid_manifest', `${MANIFEST_FILE} is larger than 256 KiB.`);
+      // Opened without following a link, and checked on what was opened.
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const stats = await file.stat();
+        if (!stats.isFile()) throw new Error('not a file');
+        if (stats.size > MAX_MANIFEST_BYTES) {
+          throw new BuildError('invalid_manifest', `${MANIFEST_FILE} is larger than 256 KiB.`);
+        }
+        const buffer = Buffer.alloc(MAX_MANIFEST_BYTES + 1);
+        const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+        if (bytesRead > MAX_MANIFEST_BYTES) {
+          throw new BuildError('invalid_manifest', `${MANIFEST_FILE} is larger than 256 KiB.`);
+        }
+        text = buffer.subarray(0, bytesRead).toString('utf8');
+      } finally {
+        await file.close();
       }
-      text = await readFile(path, 'utf8');
     } catch (error) {
       if (error instanceof BuildError) throw error;
       throw new BuildError('invalid_manifest', `The source has no ${MANIFEST_FILE} file.`);
@@ -579,7 +598,7 @@ export class BuildService {
       `The Dockerfile and the build context of service ${record.service} must be inside the source.`,
     );
     if (paths === null) throw outside;
-    const root = await realpath(this.#sourcePath(record.sourceId));
+    const root = await this.#sourceRoot(record.sourceId);
     const context = resolve(root, paths.context);
     const dockerfile = resolve(root, paths.file);
     if (!inside(root, context) || !inside(root, dockerfile)) throw outside;
@@ -605,6 +624,28 @@ export class BuildService {
         service: record.service,
       }),
     };
+  }
+
+  /**
+   * The folder of a source, checked on disk: the subfolder named by its id of the sources folder,
+   * itself a folder and not a link, so nothing it leads to is outside the sources folder. The
+   * returned path has no link in it, and the paths of the build are checked against it.
+   */
+  async #sourceRoot(sourceId: string): Promise<string> {
+    const missing = new BuildError(
+      'not_found',
+      'The source of this build is not a folder of the uploads.',
+    );
+    if (!SourceIdSchema.safeParse(sourceId).success) throw missing;
+    let base: string;
+    try {
+      base = await realpath(this.#sourcesDir);
+    } catch {
+      throw missing;
+    }
+    const root = join(base, sourceId);
+    if (!inside(base, root) || root === base || !(await isPlain(root, 'folder'))) throw missing;
+    return root;
   }
 
   /** Refuses to build on a nearly full disk, after trying to make room in the build cache. */
