@@ -1,3 +1,4 @@
+import { describeError } from '@its-hosted/contracts';
 import {
   LogController,
   type FastifyLoggerOptions,
@@ -7,6 +8,8 @@ import {
 } from 'fastify';
 import type { LogLevel } from './config.js';
 
+export { describeError, type ErrorDiagnostics } from '@its-hosted/contracts';
+
 /** Where log lines go. Defaults to standard output. */
 export interface LogStream {
   write(line: string): void;
@@ -15,26 +18,6 @@ export interface LogStream {
 export interface LogOptions {
   level: LogLevel;
   stream?: LogStream;
-}
-
-/** What a log line may say about an error: its type and a code, never its message or stack. */
-export interface ErrorDiagnostics {
-  type: string;
-  code?: string;
-}
-
-const SAFE_TYPE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const SAFE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
-
-/**
- * Error messages and stacks can quote secrets (a connection string, a request body), so logs only
- * get the error's type and a well-formed code such as `ERR_SQLITE_ERROR`.
- */
-export function describeError(error: unknown): ErrorDiagnostics {
-  const name = error instanceof Error ? error.name : undefined;
-  const type = name !== undefined && SAFE_TYPE.test(name) ? name : typeof error;
-  const code = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === 'string' && SAFE_CODE.test(code) ? { type, code } : { type };
 }
 
 /** One line for an error nobody handled. Printing the error itself would show its message. */

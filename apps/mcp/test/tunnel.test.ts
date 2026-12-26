@@ -1,0 +1,259 @@
+import { createServer, type RequestListener } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import type { FakeTimer } from '../../server/test/helpers.js';
+import { ServerConnection } from '../src/connection.js';
+import { ClientError } from '../src/errors.js';
+import { KILL_AFTER_MS, OPEN_TIMEOUT_MS, sshArguments } from '../src/tunnel.js';
+import { configFolder, fakeSsh, isRunning, testTimer, TOKEN, type FakeSsh } from './helpers.js';
+
+const STATUS = {
+  version: '1.2.3',
+  uptimeSeconds: 60,
+  memory: { freeBytes: 1, totalBytes: 2 },
+  disk: { freeBytes: 1, totalBytes: 2 },
+};
+
+/** An API that is healthy and knows its status. Returns its port. */
+async function api(
+  listener: RequestListener = (request, response) =>
+    void response.end(JSON.stringify(request.url === '/healthz' ? { status: 'ok' } : STATUS)),
+): Promise<number> {
+  const server = createServer(listener).listen(0, '127.0.0.1');
+  onTestFinished(() => void server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  return (server.address() as AddressInfo).port;
+}
+
+const SSH = { host: 'server.example' };
+
+function connectThrough(
+  ssh: FakeSsh,
+  settings: unknown = { ssh: SSH },
+): { connection: ServerConnection; timer: FakeTimer } {
+  const timer = testTimer();
+  const connection = new ServerConnection({
+    configDir: configFolder(settings),
+    timer,
+    env: process.env,
+    sshCommand: ssh.command,
+  });
+  onTestFinished(() => connection.close());
+  return { connection, timer };
+}
+
+async function failure(work: Promise<unknown>): Promise<ClientError> {
+  const error = await work.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(ClientError);
+  return error as ClientError;
+}
+
+describe('the arguments of the tunnel', () => {
+  it('open one connection, no shell, and check the host key without asking', () => {
+    const args = sshArguments({
+      ssh: { host: 'server.example', user: 'me', port: 2222, identityFile: '~/k' },
+      apiPort: 9,
+    });
+    const options = args.flatMap((value, index) => (args[index - 1] === '-o' ? [value] : []));
+    expect(options).toEqual(
+      expect.arrayContaining([
+        'BatchMode=yes',
+        'StrictHostKeyChecking=yes',
+        'ClearAllForwardings=yes',
+        'ControlPath=none',
+        'PermitLocalCommand=no',
+        'RemoteCommand=none',
+        'ForwardAgent=no',
+        'IdentitiesOnly=yes',
+      ]),
+    );
+    expect(args.filter((value, index) => value !== '-o' && args[index - 1] !== '-o')).toEqual([
+      ...['-N', '-T', '-i', '~/k', '-p', '2222', '-l', 'me'],
+      ...['-W', '127.0.0.1:9', '--', 'server.example'],
+    ]);
+  });
+});
+
+describe('the tunnel', () => {
+  it('asks without the token first, then reuses the connection, and never shows the token', async () => {
+    const ssh = fakeSsh({ api: await api() });
+    const { connection } = connectThrough(ssh);
+    expect(await (await connection.api()).server()).toEqual(STATUS);
+    const requests = ssh.sent().split('\r\n\r\n');
+    expect(requests[0]).toContain('GET /healthz');
+    expect(requests[0]).not.toMatch(/ih_|authorization/i);
+    expect(requests[1]).toContain(`authorization: Bearer ${TOKEN}`);
+
+    await (await connection.api()).server();
+    expect(ssh.runs()).toHaveLength(1);
+    expect(JSON.stringify(ssh.runs())).not.toContain(TOKEN);
+  });
+
+  it('is opened again after it ended', async () => {
+    const ssh = fakeSsh({ api: await api() });
+    const { connection } = connectThrough(ssh);
+    await (await connection.api()).server();
+    process.kill(ssh.runs()[0]?.pid ?? 0);
+    expect(await (await connection.api()).server()).toEqual(STATUS);
+    expect(ssh.runs()).toHaveLength(2);
+  });
+
+  it('ends with the client, also when the program ignores it', async () => {
+    const port = await api();
+    for (const stubborn of [false, true]) {
+      const ssh = fakeSsh({ api: port, stubborn });
+      const { connection, timer } = connectThrough(ssh);
+      await connection.api();
+      const pid = ssh.runs()[0]?.pid ?? 0;
+      expect(isRunning(pid)).toBe(true);
+      const closed = connection.close();
+      if (stubborn) timer.advance(KILL_AFTER_MS);
+      await closed;
+      expect(isRunning(pid)).toBe(false);
+      expect((await failure(connection.api())).code).toBe('stopped');
+    }
+  });
+
+  it('ends when the client stops, or too much time passes, while it opens', async () => {
+    for (const reason of ['stopped', 'ssh']) {
+      const waiting = Promise.withResolvers<void>();
+      const ssh = fakeSsh({ api: await api(() => waiting.resolve()) });
+      const { connection, timer } = connectThrough(ssh);
+      const opening = failure(connection.api());
+      await waiting.promise;
+      if (reason === 'ssh') timer.advance(OPEN_TIMEOUT_MS);
+      else void connection.close();
+      expect((await opening).code).toBe(reason);
+      await connection.close();
+      expect(isRunning(ssh.runs()[0]?.pid ?? 0)).toBe(false);
+    }
+  });
+
+  it('sends no token when something else answers on the server', async () => {
+    const ssh = fakeSsh({ api: await api((_request, response) => void response.end('hello')) });
+    const error = await failure(connectThrough(ssh).connection.api());
+    expect(error.code).toBe('unreachable');
+    expect(error.hint).toContain('permitopen');
+    expect(ssh.sent()).not.toMatch(/ih_|authorization/i);
+  });
+});
+
+describe('when the connection is refused', () => {
+  const cases = [
+    {
+      what: 'a host key that changed',
+      stderr:
+        '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\nHost key verification failed.\r\n',
+      code: 'host_key',
+      says: /not the one that was recorded.*No token was sent/,
+      hint: /fingerprint.*Only if they are equal/,
+    },
+    {
+      what: 'an unknown host key',
+      stderr:
+        'No ED25519 host key is known for server.example and you have requested strict checking.\r\n',
+      code: 'host_key',
+      says: /not known on this computer.*No token was sent/,
+      hint: /fingerprint/,
+    },
+    {
+      what: 'a key that the server does not accept',
+      stderr: 'me@server.example: Permission denied (publickey).\r\n',
+      code: 'ssh',
+      says: /did not accept the SSH key/,
+      hint: /identityFile/,
+    },
+    {
+      what: 'a server that is off',
+      stderr: 'prefix: connect to host server.example port 22: No route to host\r\n',
+      code: 'ssh',
+      says: /could not be reached/,
+      hint: /"host"/,
+    },
+    {
+      what: 'an API that does not answer, or a port the key may not reach',
+      stderr: 'stdio forwarding failed\r\n',
+      code: 'unreachable',
+      says: /API does not answer/,
+      hint: /permitopen/,
+    },
+    {
+      what: 'anything else',
+      stderr: 'something new\r\n',
+      code: 'ssh',
+      says: /ended with code 255/,
+      hint: /by hand/,
+    },
+  ];
+
+  it.each(cases)('explains $what in its own words', async ({ stderr, code, says, hint }) => {
+    const ssh = fakeSsh({ stderr: `secret-word\n${stderr}`, code: 255 });
+    const { connection } = connectThrough(ssh);
+    const error = await failure(connection.api());
+    expect(error.code).toBe(code);
+    expect(error.message).toMatch(says);
+    expect(error.hint).toMatch(hint);
+    expect(`${error.message} ${error.hint}`).not.toMatch(/secret-word|server\.example/);
+    expect(ssh.sent()).toBe('');
+    // The next call tries again.
+    ssh.behave({ api: await api() });
+    expect(await (await connection.api()).server()).toEqual(STATUS);
+  });
+
+  it('says when the program is missing', async () => {
+    const connection = new ServerConnection({
+      configDir: configFolder({ ssh: SSH }),
+      timer: testTimer(),
+      env: process.env,
+      sshCommand: '/nonexistent/program',
+    });
+    expect((await failure(connection.api())).hint).toBe('Install OpenSSH.');
+  });
+});
+
+describe('direct mode', () => {
+  it('uses the address without a tunnel, and does not follow a redirect with the token', async () => {
+    const ssh = fakeSsh({ api: 1 });
+    const url = `http://127.0.0.1:${await api()}`;
+    const { connection } = connectThrough(ssh, { url });
+    expect(await (await connection.api()).server()).toEqual(STATUS);
+    expect(ssh.runs()).toEqual([]);
+
+    let followed = false;
+    const target = await api(() => (followed = true));
+    const redirecting = await api((_request, response) =>
+      response.writeHead(307, { location: `http://127.0.0.1:${target}/` }).end(),
+    );
+    const other = connectThrough(ssh, { url: `http://127.0.0.1:${redirecting}` }).connection;
+    expect((await failure((await other.api()).server())).code).toBe('bad_answer');
+    expect(followed).toBe(false);
+  });
+
+  it('tells a change whose answer was lost from one that was never sent', async () => {
+    const lost = await api((request, response) =>
+      request.url === '/healthz'
+        ? void response.end('{"status":"ok"}')
+        : void request.socket.destroy(),
+    );
+    const direct = connectThrough(fakeSsh({ api: 1 }), { url: `http://127.0.0.1:${lost}` });
+    const tunnelled = connectThrough(fakeSsh({ api: lost }));
+    for (const { connection } of [direct, tunnelled]) {
+      const change = await failure((await connection.api()).change('shop', 'stop'));
+      expect(change.code).toBe('answer_lost');
+      expect(change.hint).toContain('app_status');
+    }
+    expect((await failure((await direct.connection.api()).apps())).code).toBe('unreachable');
+
+    // Nothing listens on this port any more.
+    const server = createServer().listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise((resolve) => server.close(resolve));
+    const nobody = connectThrough(fakeSsh({ api: 1 }), { url: `http://127.0.0.1:${port}` });
+    const refused = await failure((await nobody.connection.api()).change('shop', 'stop'));
+    expect(refused.code).toBe('unreachable');
+  });
+});
