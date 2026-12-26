@@ -11,6 +11,7 @@ import type { ContainerEngine } from './engine/engine.js';
 import type { GatewaySettings } from './gateway/config.js';
 import { Gateway, NO_NETWORKS, engineNetworks, type GatewayNetworks } from './gateway/gateway.js';
 import { PortAllocator } from './gateway/ports.js';
+import { Prober } from './gateway/probe.js';
 import { ServerLock, ServerLockedError } from './lock.js';
 import { describeError, unexpectedFailure, type LogStream } from './logging.js';
 import { Store } from './store/store.js';
@@ -87,10 +88,12 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
         ? null
         : new Gateway({
             settings: config.gateway,
+            instanceId,
             admin: options.gatewayAdmin ?? CaddyAdminClient.overSocket(config.gateway.adminSocket),
             networks: gatewayNetworks(config.gateway, engine),
             store,
             timer,
+            prober: new Prober({ settings: config.gateway, timer }),
             // Called only once the gateway is started, after the app exists.
             onError: (error) =>
               app.log.error({ error: describeError(error) }, 'gateway check failed'),
@@ -167,6 +170,12 @@ function reconcilePorts(store: Store, clock: Clock, config: Config): number {
     throw error;
   }
 }
+
+/**
+ * How long the server takes at most to stop: shorter than the 10 seconds Docker waits before it kills a container.
+ * The gateway's restoration after a cancelled change has its own, shorter deadline (`DEFAULT_RESTORE_TIMEOUT_MS`).
+ */
+export const STOP_TIMEOUT_MS = 8_000;
 
 export interface StartOptions extends PrepareOptions {
   env: Readonly<Record<string, string | undefined>>;

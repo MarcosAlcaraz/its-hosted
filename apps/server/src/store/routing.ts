@@ -3,7 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 /** A route as stored. Checked by the gateway before it is written. */
 export interface StoredRoute {
   path: string;
-  upstream: { host: string; port: number; network: string };
+  /** The app's service in a release. The gateway derives the alias it dials from them. */
+  upstream: { release: string; service: string; port: number; network: string };
 }
 
 /** An app with its private port and the routes it serves now. */
@@ -17,7 +18,8 @@ interface RouteRow {
   app: string;
   port: number;
   path: string;
-  upstream_host: string;
+  upstream_release: string;
+  upstream_service: string;
   upstream_port: number;
   upstream_network: string;
 }
@@ -72,11 +74,12 @@ export class RoutingRepository {
   setRoutes(app: string, routes: readonly StoredRoute[]): void {
     this.#db.prepare('DELETE FROM gateway_routes WHERE app = ?').run(app);
     const insert = this.#db.prepare(
-      `INSERT INTO gateway_routes (app, path, upstream_host, upstream_port, upstream_network)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO gateway_routes
+         (app, path, upstream_release, upstream_service, upstream_port, upstream_network)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     );
-    for (const route of routes) {
-      insert.run(app, route.path, route.upstream.host, route.upstream.port, route.upstream.network);
+    for (const { path, upstream } of routes) {
+      insert.run(app, path, upstream.release, upstream.service, upstream.port, upstream.network);
     }
   }
 
@@ -84,7 +87,8 @@ export class RoutingRepository {
   listRoutedApps(): RoutedApp[] {
     const rows = this.#db
       .prepare(
-        `SELECT p.app, p.port, r.path, r.upstream_host, r.upstream_port, r.upstream_network
+        `SELECT p.app, p.port, r.path, r.upstream_release, r.upstream_service, r.upstream_port,
+                r.upstream_network
          FROM gateway_routes r JOIN app_ports p ON p.app = r.app
          ORDER BY p.app, r.path`,
       )
@@ -99,7 +103,8 @@ export class RoutingRepository {
       app.routes.push({
         path: row.path,
         upstream: {
-          host: row.upstream_host,
+          release: row.upstream_release,
+          service: row.upstream_service,
           port: row.upstream_port,
           network: row.upstream_network,
         },

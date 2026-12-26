@@ -18,6 +18,7 @@ import {
   joinFailure,
   notGateway,
   notOwned,
+  notUpstreamNetwork,
   notReleaseNetwork,
   releaseNetworkReplaced,
 } from './errors.js';
@@ -36,7 +37,8 @@ import {
   assertBoundToNetwork,
   isReleaseNetwork,
   networkName,
-  releaseNetworkIds,
+  releaseNetworkRefs,
+  type ReleaseNetworkRef,
   type ContainerDefinition,
   type PolicyOptions,
 } from './policy.js';
@@ -233,10 +235,10 @@ export class FakeContainerEngine implements ContainerEngine {
 
   async attachGateway(
     gateway: GatewayContainer,
-    networkIds: readonly string[],
+    networks: readonly ReleaseNetworkRef[],
     options: InspectOptions = {},
   ): Promise<void> {
-    const wanted = releaseNetworkIds(networkIds);
+    const wanted = releaseNetworkRefs(networks);
     options.signal?.throwIfAborted();
     const container = findIn(this.host.containers, gateway.container);
     if (container === undefined) {
@@ -246,13 +248,13 @@ export class FakeContainerEngine implements ContainerEngine {
       throw notGateway();
     }
     const failures: unknown[] = [];
-    for (const id of wanted) {
-      if (container.joined.has(id)) continue;
+    for (const scope of wanted) {
+      const { id } = scope;
       const network = this.host.networks.get(id);
       if (network === undefined) {
         failures.push(new EngineError('not_found', 'A release network does not exist.'));
-      } else if (!isReleaseNetwork(this.instanceId, network.name, network.labels)) {
-        failures.push(notOwned('Network', id));
+      } else if (!isReleaseNetwork(this.instanceId, scope, network.name, network.labels)) {
+        failures.push(notUpstreamNetwork(id));
       } else {
         container.joined.add(id);
       }

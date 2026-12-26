@@ -20,9 +20,12 @@ export class FakeCaddy {
   rejection: Rejection | null = null;
   /** How many of the next loads are applied and then answered by closing the connection, as when the answer is lost. */
   dropAnswers = 0;
+  /** How many of the next loads are neither applied nor answered, as when Caddy stalls. */
+  stallLoads = 0;
   readonly #server: Server;
   #port = 0;
   #waiters: ((config: unknown) => void)[] = [];
+  #stallWaiters: (() => void)[] = [];
 
   private constructor(server: Server) {
     this.#server = server;
@@ -59,6 +62,11 @@ export class FakeCaddy {
     return new Promise((resolve) => this.#waiters.push(resolve));
   }
 
+  /** Resolves when the next stalled load has arrived. */
+  nextStall(): Promise<void> {
+    return new Promise((resolve) => this.#stallWaiters.push(resolve));
+  }
+
   close(): Promise<void> {
     this.#server.closeAllConnections();
     return new Promise((resolve) => this.#server.close(() => resolve()));
@@ -76,6 +84,14 @@ export class FakeCaddy {
     if (request.method === 'POST' && request.url === '/load') {
       if (request.headers['content-type'] !== 'application/json') {
         return { status: 400, body: '{"error":"unacceptable content-type"}' };
+      }
+      if (this.stallLoads > 0) {
+        this.stallLoads--;
+        const waiters = this.#stallWaiters;
+        this.#stallWaiters = [];
+        for (const waiter of waiters) waiter();
+        // Never answers; `close` ends the connection.
+        return new Promise(() => {});
       }
       if (this.rejection !== null) return this.rejection;
       const config = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;

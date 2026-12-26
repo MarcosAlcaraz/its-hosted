@@ -32,6 +32,15 @@ export function notOwned(kind: string, idOrName: string): EngineError {
   );
 }
 
+/** A network the gateway would join is not the release network of the app and release that route to it. */
+export function notUpstreamNetwork(id: string): EngineError {
+  return new EngineError(
+    'not_owned',
+    `Network ${id} is not the release network of the app and release that use it.`,
+    "It's Hosted only joins the gateway to an app's own release networks.",
+  );
+}
+
 export function notReleaseNetwork(name: string, app: string, release: string): EngineError {
   return new EngineError(
     'not_owned',

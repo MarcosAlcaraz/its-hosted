@@ -236,7 +236,8 @@ describe('gateway from deploy/compose.yaml', () => {
   let config: CaddyConfig;
 
   const shopUpstream = (service: string, port = 8080) => ({
-    host: serviceAlias(engine.instanceId, 'shop', 'r1', service),
+    release: 'r1',
+    service,
     port,
     network: network.id,
   });
@@ -328,11 +329,11 @@ describe('gateway from deploy/compose.yaml', () => {
     await engine.startContainer(web.id);
     await engine.startContainer(api.id);
     // As the gateway does before it routes a release.
-    await engine.attachGateway(gatewayTarget(), [network.id]);
+    await engine.attachGateway(gatewayTarget(), [{ id: network.id, app: 'shop', release: 'r1' }]);
 
-    config = buildCaddyConfig(settings, {
+    config = buildCaddyConfig(settings, engine.instanceId, {
       apps: [shopApp()],
-      probes: [{ release: 'r1', service: 'api', upstream: shopUpstream('api') }],
+      probes: [{ app: 'shop', upstream: shopUpstream('api') }],
     });
   });
 
@@ -470,16 +471,16 @@ describe('gateway from deploy/compose.yaml', () => {
       // The container name does not fit in one DNS label; the alias the gateway dials does.
       expect(container.name.length).toBeGreaterThan(63);
       await engine.startContainer(container.id);
-      await engine.attachGateway(gatewayTarget(), [long.id]);
-      const upstream = {
-        host: serviceAlias(engine.instanceId, scope.app, scope.release, service),
-        port: 8080,
-        network: long.id,
-      };
-      const withLong = buildCaddyConfig(settings, {
+      await engine.attachGateway(gatewayTarget(), [{ id: long.id, ...scope }]);
+      const upstream = { release: scope.release, service, port: 8080, network: long.id };
+      const withLong = buildCaddyConfig(settings, engine.instanceId, {
         apps: [shopApp(), { app: scope.app, port, routes: [{ path: '/', upstream }] }],
-        probes: [{ release: scope.release, service, upstream }],
+        probes: [{ app: scope.app, upstream }],
       });
+      // The gateway dials the alias derived from the stored instance id, app, release and service.
+      expect(JSON.stringify(withLong)).toContain(
+        serviceAlias(engine.instanceId, scope.app, scope.release, service),
+      );
 
       expect(await admin('POST', '/load', JSON.stringify(withLong))).toEqual({
         status: 200,
@@ -506,7 +507,7 @@ describe('gateway from deploy/compose.yaml', () => {
     // A route to a port where the service does not listen: every request fails in the reverse proxy.
     const broken = shopApp();
     broken.routes.push({ path: '/broken', upstream: shopUpstream('api', 9) });
-    const failing = buildCaddyConfig(settings, { apps: [broken], probes: [] });
+    const failing = buildCaddyConfig(settings, engine.instanceId, { apps: [broken], probes: [] });
     const request = (secret: string) =>
       fetch(`http://${PRIVATE_BIND}:${APP_PORT}/broken/x?token=${secret}`, {
         headers: { 'x-api-key': secret },

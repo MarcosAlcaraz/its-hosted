@@ -9,6 +9,7 @@ export type GatewayErrorCode =
   | 'GATEWAY_BAD_RESPONSE'
   | 'GATEWAY_CONFLICT'
   | 'GATEWAY_NO_NETWORKS'
+  | 'GATEWAY_NOT_PROBED'
   | 'GATEWAY_STOPPED';
 
 export class GatewayError extends Error {

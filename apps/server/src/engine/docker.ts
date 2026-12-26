@@ -19,6 +19,7 @@ import {
   joinFailure,
   notGateway,
   notOwned,
+  notUpstreamNetwork,
   notReleaseNetwork,
   releaseNetworkReplaced,
 } from './errors.js';
@@ -40,7 +41,8 @@ import {
   assertPlainVolume,
   isReleaseNetwork,
   networkName,
-  releaseNetworkIds,
+  releaseNetworkRefs,
+  type ReleaseNetworkRef,
   type PolicyOptions,
 } from './policy.js';
 import { checkStopTimeout, parseNetworkScope, type ServiceSpec } from './spec.js';
@@ -182,11 +184,11 @@ export class DockerContainerEngine implements ContainerEngine {
    */
   async attachGateway(
     gateway: GatewayContainer,
-    networkIds: readonly string[],
+    networks: readonly ReleaseNetworkRef[],
     options: InspectOptions = {},
   ): Promise<void> {
     const { signal } = options;
-    const wanted = releaseNetworkIds(networkIds);
+    const wanted = releaseNetworkRefs(networks);
     if (wanted.length === 0) return;
     // A new object for each call: dockerode deletes `abortSignal` from the options it is given.
     const request = () => (signal === undefined ? undefined : { abortSignal: signal });
@@ -198,18 +200,24 @@ export class DockerContainerEngine implements ContainerEngine {
     if (!gateway.addresses.every((address) => addresses.has(address))) throw notGateway();
     const joined = new Set(endpoints.map((endpoint) => endpoint.NetworkID));
     const failures: unknown[] = [];
-    for (const id of wanted) {
-      if (joined.has(id)) continue;
+    for (const scope of wanted) {
+      const { id } = scope;
       try {
+        // Also a joined network: an upstream must not resolve in another app's or release's network.
         const network = await this.cancellable('inspect a release network', signal, () =>
           this.docker.getNetwork(id).inspect(request()),
         );
-        if (network.Id !== id || !isReleaseNetwork(this.instanceId, network.Name, network.Labels)) {
-          throw notOwned('Network', id);
+        if (
+          network.Id !== id ||
+          !isReleaseNetwork(this.instanceId, scope, network.Name, network.Labels)
+        ) {
+          throw notUpstreamNetwork(id);
         }
+        if (joined.has(id)) continue;
         await this.cancellable('join the gateway to a release network', signal, () =>
           this.docker.getNetwork(id).connect({ Container: info.Id, ...request() }),
         );
+        joined.add(id);
       } catch (error) {
         signal?.throwIfAborted();
         failures.push(error);

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DockerContainerEngine,
   LABELS,
+  containerName,
   generateInstanceId,
   networkName,
   ownLabels,
@@ -646,6 +647,24 @@ describe('DockerContainerEngine start safety', () => {
     });
   }
 
+  it("never starts an own container whose service label is another service's alias", async () => {
+    const { client, engine, instanceId } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const container = client.containers.find((c) => c.id === created.id);
+    if (!container?.labels) throw new Error('the stub did not store the container');
+    // Name, aliases and labels agree with each other, as they would for a service called by the alias.
+    const alias = otherAlias(instanceId);
+    container.labels = { ...container.labels, [LABELS.service]: alias };
+    container.name = containerName(instanceId, 'shop', 'r1', alias);
+    setAliases(container, [alias, serviceAlias(instanceId, 'shop', 'r1', alias)]);
+    client.changes.length = 0;
+
+    const error = await expectEngineError(engine.startContainer(created.id), 'unsafe_definition');
+    expect(error.message).not.toContain(alias);
+    expect(client.changes).toEqual([]);
+  });
+
   it('starts an own container whose stored aliases include the short id Docker adds', async () => {
     const { client, engine } = setup();
     await engine.createNetwork({ app: 'shop', release: 'r1' });
@@ -696,6 +715,9 @@ describe('DockerContainerEngine gateway networks', () => {
 
   const gateway = { container: 'its-hosted-gateway-1', addresses: ADDRESSES };
 
+  /** A network with the app and release that route to it. */
+  const ref = (id: string, app = 'shop', release = 'r1') => ({ id, app, release });
+
   it('joins the release networks it has not joined yet, by the inspected container id', async () => {
     const { client, engine } = setup();
     gatewayContainer(client);
@@ -706,7 +728,11 @@ describe('DockerContainerEngine gateway networks', () => {
     caddy.endpoints[second.name] = { NetworkID: second.id, IPAddress: '172.30.0.3' };
     client.changes.length = 0;
 
-    await engine.attachGateway(gateway, [first.id, second.id, first.id]);
+    await engine.attachGateway(gateway, [
+      ref(first.id),
+      ref(second.id, 'blog', 'b1'),
+      ref(first.id),
+    ]);
 
     expect(client.changes).toEqual([`connect caddy-id to ${first.id}`]);
   });
@@ -717,7 +743,7 @@ describe('DockerContainerEngine gateway networks', () => {
     const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
     client.changes.length = 0;
 
-    await expectEngineError(engine.attachGateway(gateway, [network.id]), 'conflict');
+    await expectEngineError(engine.attachGateway(gateway, [ref(network.id)]), 'conflict');
     expect(client.changes).toEqual([]);
   });
 
@@ -740,13 +766,37 @@ describe('DockerContainerEngine gateway networks', () => {
     client.changes.length = 0;
 
     const error = await expectEngineError(
-      engine.attachGateway(gateway, [foreign, own.id, copied]),
+      engine.attachGateway(gateway, [ref(foreign), ref(own.id), ref(copied)]),
       'engine_failed',
     );
 
     expect(error.message).toBe('The gateway could not join 2 release networks.');
     expect(client.changes).toEqual([`connect caddy-id to ${own.id}`]);
-    await expectEngineError(engine.attachGateway(gateway, ['host']), 'invalid_spec');
+    await expectEngineError(engine.attachGateway(gateway, [ref('host')]), 'invalid_spec');
+    await expectEngineError(engine.attachGateway(gateway, [ref(own.id, 'Shop!')]), 'invalid_spec');
+  });
+
+  it('never joins, or accepts as joined, the release network of another app or release', async () => {
+    const { client, engine } = setup();
+    gatewayContainer(client);
+    const shop = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const blog = await engine.createNetwork({ app: 'blog', release: 'b1' });
+    const caddy = client.containers[0];
+    if (caddy?.endpoints === undefined) throw new Error('No gateway container.');
+    // Caddy has joined blog's network already, for blog's own routes.
+    caddy.endpoints[blog.name] = { NetworkID: blog.id, IPAddress: '172.30.0.3' };
+    client.changes.length = 0;
+
+    for (const wrong of [ref(blog.id), ref(shop.id, 'shop', 'r2'), ref(shop.id, 'blog', 'r1')]) {
+      const error = await expectEngineError(engine.attachGateway(gateway, [wrong]), 'not_owned');
+      expect(error.message).toBe(
+        `Network ${wrong.id} is not the release network of the app and release that use it.`,
+      );
+    }
+
+    expect(client.changes).toEqual([]);
+    await engine.attachGateway(gateway, [ref(blog.id, 'blog', 'b1'), ref(shop.id)]);
+    expect(client.changes).toEqual([`connect caddy-id to ${shop.id}`]);
   });
 
   for (const stall of ['inspect', 'connect'] as const) {
@@ -760,16 +810,17 @@ describe('DockerContainerEngine gateway networks', () => {
       store.routing.setRoutes('shop', [
         {
           path: '/',
-          upstream: {
-            host: serviceAlias(instanceId, 'shop', 'r1', 'web'),
-            port: 8080,
-            network: network.id,
-          },
+          upstream: { release: 'r1', service: 'web', port: 8080, network: network.id },
         },
       ]);
       const loads: unknown[] = [];
       const gatewayService = new Gateway({
         settings: { ...GATEWAY_SETTINGS, container: gateway.container },
+        instanceId,
+        prober: {
+          http: () => Promise.reject(new Error('Not probed here.')),
+          running: () => Promise.reject(new Error('Not probed here.')),
+        },
         admin: { load: async (config) => void loads.push(config), config: async () => null },
         networks: engineNetworks(engine, gateway),
         store,

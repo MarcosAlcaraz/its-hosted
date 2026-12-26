@@ -1,4 +1,5 @@
 import type { LabelFilter } from './labels.js';
+import type { ReleaseNetworkRef } from './policy.js';
 import type { ResourceLimits, ServiceSpec } from './spec.js';
 
 export type ContainerState =
@@ -74,13 +75,14 @@ export interface ContainerEngine {
   listNetworks(filter?: LabelFilter): Promise<NetworkSummary[]>;
   removeNetwork(idOrName: string): Promise<void>;
   /**
-   * Joins the gateway container to the given release networks (by id) that it has not joined yet. Each network must
-   * be a release network of this installation. Other networks are still joined when one fails; the call then rejects.
-   * Changes nothing on the gateway container but its network endpoints.
+   * Joins the gateway container to the given release networks (by id) that it has not joined yet. Each network, joined
+   * or not, must be the release network of this installation for the app and release it is given with. Other networks
+   * are still joined when one fails; the call then rejects. Changes nothing on the gateway container but its network
+   * endpoints.
    */
   attachGateway(
     gateway: GatewayContainer,
-    networkIds: readonly string[],
+    networks: readonly ReleaseNetworkRef[],
     options?: InspectOptions,
   ): Promise<void>;
 

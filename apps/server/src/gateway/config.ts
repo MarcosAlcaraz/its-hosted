@@ -1,5 +1,6 @@
 import { BlockList, isIP } from 'node:net';
-import { NETWORK_ID_PATTERN, SERVICE_ALIAS_PATTERN } from '../engine/policy.js';
+import { isValidInstanceId } from '../engine/labels.js';
+import { NETWORK_ID_PATTERN, serviceAlias } from '../engine/policy.js';
 import { NAME_PATTERN } from '../engine/spec.js';
 import { invalidConfig } from './errors.js';
 
@@ -41,14 +42,24 @@ export interface GatewaySettings {
 }
 
 /**
- * A service container. `host` is its network alias (`serviceAlias`): unique across the release networks the gateway
- * joins, and short enough for DNS, unlike a container name. `network` is the id of its release network, where the
- * alias resolves: the gateway joins it before it routes or probes the service, also after Caddy was recreated.
+ * A service container of an app: its release, service and port. The gateway dials it by the network alias it derives
+ * from the installation's stored instance id, the app and these names (`serviceAlias`), so an upstream can only lead
+ * to a service of the app it belongs to. `network` is the id of the release network of that app and release, where the
+ * alias resolves: the gateway joins it, after checking that it is that release's network, before it routes or probes
+ * the service, also after Caddy was recreated.
  */
 export interface Upstream {
-  host: string;
+  release: string;
+  service: string;
   port: number;
   network: string;
+}
+
+/** A release network the gateway joins, with the app and release it must belong to. */
+export interface UpstreamNetwork {
+  id: string;
+  app: string;
+  release: string;
 }
 
 /** Requests under `path` go to `upstream`, with the path unchanged. */
@@ -64,10 +75,9 @@ export interface AppRoutes {
   routes: readonly Route[];
 }
 
-/** A service of a release being checked, reached as `/probe/<release>/<service>/<path>`. */
+/** A service of an app's release being checked, reached as `/probe/<release>/<service>/<path>`. */
 export interface ProbeTarget {
-  release: string;
-  service: string;
+  app: string;
   upstream: Upstream;
 }
 
@@ -131,6 +141,20 @@ export function isRoutePath(path: string): boolean {
 /** An absolute path of plain characters: Caddy reads a `|` suffix as file permissions. */
 export function isAdminSocketPath(path: string): boolean {
   return SOCKET_PATTERN.test(path) && !path.split('/').some((part) => part === '..');
+}
+
+/** The release networks the states' upstreams resolve in, each with the app and release it must belong to, once. */
+export function upstreamNetworks(...states: readonly GatewayState[]): UpstreamNetwork[] {
+  const networks = new Map<string, UpstreamNetwork>();
+  const add = (app: string, upstream: Upstream): void => {
+    const network = { id: upstream.network, app, release: upstream.release };
+    networks.set(`${network.id}/${app}/${network.release}`, network);
+  };
+  for (const state of states) {
+    for (const app of state.apps) for (const route of app.routes) add(app.app, route.upstream);
+    for (const probe of state.probes) add(probe.app, probe.upstream);
+  }
+  return [...networks.values()];
 }
 
 const UNSPECIFIED = new BlockList();
@@ -214,10 +238,17 @@ function hostPort(address: string, port: number): string {
  * - The admin API stays on its Unix socket: a configuration without `admin` would move it to a TCP port.
  * - Caddy's log leaves out the loggers that write request URIs and headers (`UNTRUSTED_LOGGERS`).
  *
+ * - Upstreams are dialed by the alias derived from `instanceId`, the app and the upstream's release and service.
+ *
  * Every value is checked, and an invalid state throws `GATEWAY_INVALID_CONFIG` naming only declared fields.
  */
-export function buildCaddyConfig(settings: GatewaySettings, state: GatewayState): CaddyConfig {
+export function buildCaddyConfig(
+  settings: GatewaySettings,
+  instanceId: string,
+  state: GatewayState,
+): CaddyConfig {
   checkSettings(settings);
+  if (!isValidInstanceId(instanceId)) throw invalidConfig('The instance id is not valid.');
   const servers: Record<string, CaddyServer> = {};
   const apps = new Set<string>();
   const ports = new Set<number>();
@@ -229,9 +260,9 @@ export function buildCaddyConfig(settings: GatewaySettings, state: GatewayState)
     if (ports.has(app.port)) throw invalidConfig('Two apps have the same private port.');
     ports.add(app.port);
     if (app.routes.length === 0) continue;
-    servers[APP_SERVER_PREFIX + app.app] = appServer(settings, app);
+    servers[APP_SERVER_PREFIX + app.app] = appServer(settings, instanceId, app);
   }
-  servers[PROBE_SERVER] = probeServer(settings, state.probes);
+  servers[PROBE_SERVER] = probeServer(settings, instanceId, state.probes);
   return {
     admin: { listen: `unix/${settings.adminSocket}`, config: { persist: false } },
     logging: { logs: { default: { exclude: [...UNTRUSTED_LOGGERS] } } },
@@ -262,21 +293,27 @@ function checkSettings(settings: GatewaySettings): void {
   }
 }
 
-function appServer(settings: GatewaySettings, app: AppRoutes): CaddyServer {
+/** Checks the routes of one app: valid paths, each once, and valid upstreams. */
+export function checkRoutes(routes: readonly Route[]): void {
   const paths = new Set<string>();
-  for (const route of app.routes) {
+  for (const route of routes) {
     if (!isRoutePath(route.path)) throw invalidConfig('A route path is not valid.');
     if (paths.has(route.path)) throw invalidConfig('An app has the same route path twice.');
     paths.add(route.path);
     checkUpstream(route.upstream, 'a route');
   }
+}
+
+function appServer(settings: GatewaySettings, instanceId: string, app: AppRoutes): CaddyServer {
+  checkRoutes(app.routes);
+  const paths = new Set(app.routes.map((route) => route.path));
   // Longest prefix first: `/api/users` reaches `/api` before `/`.
   const sorted = [...app.routes].sort(
     (a, b) => b.path.length - a.path.length || compare(a.path, b.path),
   );
   const routes: CaddyRoute[] = sorted.map((route) => ({
     ...(route.path === '/' ? {} : { match: [{ path: [route.path, `${route.path}/*`] }] }),
-    handle: [proxy(route.upstream)],
+    handle: [proxy(instanceId, app.app, route.upstream)],
     terminal: true,
   }));
   if (!paths.has('/')) {
@@ -297,28 +334,36 @@ function appServer(settings: GatewaySettings, app: AppRoutes): CaddyServer {
   };
 }
 
-function probeServer(settings: GatewaySettings, probes: readonly ProbeTarget[]): CaddyServer {
+function probeServer(
+  settings: GatewaySettings,
+  instanceId: string,
+  probes: readonly ProbeTarget[],
+): CaddyServer {
   const keys = new Set<string>();
   for (const probe of probes) {
-    if (!NAME_PATTERN.test(probe.release) || !NAME_PATTERN.test(probe.service)) {
-      throw invalidConfig('A probe target names a release or service that is not valid.');
-    }
-    const key = `${probe.release}/${probe.service}`;
+    if (!NAME_PATTERN.test(probe.app))
+      throw invalidConfig('The app of a probe target is not valid.');
+    checkUpstream(probe.upstream, 'a probe target');
+    const key = `${probe.upstream.release}/${probe.upstream.service}`;
     if (keys.has(key)) throw invalidConfig('Two probe targets have the same release and service.');
     keys.add(key);
-    checkUpstream(probe.upstream, 'a probe target');
   }
   const sorted = [...probes].sort(
-    (a, b) => compare(a.release, b.release) || compare(a.service, b.service),
+    (a, b) =>
+      compare(a.upstream.release, b.upstream.release) ||
+      compare(a.upstream.service, b.upstream.service),
   );
   const routes: CaddyRoute[] = sorted.map((probe) => {
-    const prefix = `${PROBE_PREFIX}/${probe.release}/${probe.service}`;
+    const prefix = `${PROBE_PREFIX}/${probe.upstream.release}/${probe.upstream.service}`;
     return {
       match: [{ path: [`${prefix}/*`] }],
       handle: [
         { handler: 'rewrite', strip_path_prefix: prefix },
         // A service cannot make its own answer look like one of the gateway's.
-        { ...proxy(probe.upstream), headers: { response: { delete: [GATEWAY_HEADER] } } },
+        {
+          ...proxy(instanceId, probe.app, probe.upstream),
+          headers: { response: { delete: [GATEWAY_HEADER] } },
+        },
       ],
       terminal: true,
     };
@@ -342,9 +387,10 @@ function gatewayAnswer(status: number | string, marker: string): CaddyHandler {
 }
 
 function checkUpstream(upstream: Upstream, where: string): void {
-  // Only service aliases: never an address, so no route can lead to the server or the host.
-  if (!SERVICE_ALIAS_PATTERN.test(upstream.host)) {
-    throw invalidConfig(`The upstream of ${where} is not a service container.`);
+  // Names only: the alias is derived from them, never taken as given, so no route can lead to an address, the server,
+  // the host or a service of another app or installation.
+  if (!NAME_PATTERN.test(upstream.release) || !NAME_PATTERN.test(upstream.service)) {
+    throw invalidConfig(`The upstream of ${where} names a release or service that is not valid.`);
   }
   if (!isPort(upstream.port)) throw invalidConfig(`The upstream port of ${where} is not valid.`);
   if (!NETWORK_ID_PATTERN.test(upstream.network)) {
@@ -352,8 +398,14 @@ function checkUpstream(upstream: Upstream, where: string): void {
   }
 }
 
-function proxy(upstream: Upstream): CaddyHandler {
-  return { handler: 'reverse_proxy', upstreams: [{ dial: `${upstream.host}:${upstream.port}` }] };
+/** The host Caddy dials for an upstream of an app: the alias the engine gives that service, never a given name. */
+export function upstreamHost(instanceId: string, app: string, upstream: Upstream): string {
+  return serviceAlias(instanceId, app, upstream.release, upstream.service);
+}
+
+function proxy(instanceId: string, app: string, upstream: Upstream): CaddyHandler {
+  const host = upstreamHost(instanceId, app, upstream);
+  return { handler: 'reverse_proxy', upstreams: [{ dial: `${host}:${upstream.port}` }] };
 }
 
 function compare(a: string, b: string): number {

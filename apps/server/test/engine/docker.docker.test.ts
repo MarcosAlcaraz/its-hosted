@@ -243,6 +243,29 @@ describe('DockerContainerEngine against changes on the host', () => {
     expect((await docker.getContainer(own.id).inspect()).State.Running).toBe(true);
   });
 
+  it("never starts a container with copied labels whose service label is another service's alias", async () => {
+    const engine = new DockerContainerEngine({ instanceId });
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const spec = { app: 'shop', release: 'r1', service: 'web', image: IMAGE, command: COMMAND };
+    const definition = engine.policy.bindNetwork(engine.policy.build(spec), network.id);
+    // Labels, name and aliases agree, as for a service named by the 60-character alias the gateway dials for `api`.
+    const apiAlias = serviceAlias(instanceId, 'shop', 'r1', 'api');
+    const intruding = structuredClone(definition);
+    intruding.Labels[LABELS.service] = apiAlias;
+    intruding.name = containerName(instanceId, 'shop', 'r1', apiAlias);
+    const endpoint = intruding.NetworkingConfig.EndpointsConfig[network.id];
+    if (endpoint === undefined) throw new Error('The definition has no endpoint.');
+    endpoint.Aliases = [apiAlias, serviceAlias(instanceId, 'shop', 'r1', apiAlias)];
+    const intruder = await docker.createContainer(intruding as Docker.ContainerCreateOptions);
+    host.containers.add(intruder.id);
+    const stored = await docker.getContainer(intruder.id).inspect();
+    expect(Object.values(stored.NetworkSettings.Networks)[0]?.Aliases).toContain(apiAlias);
+
+    const error = await expectEngineError(engine.startContainer(intruder.id), 'unsafe_definition');
+    expect(error.message).not.toContain(apiAlias);
+    expect((await docker.getContainer(intruder.id).inspect()).State.Running).toBe(false);
+  });
+
   it('starts a service whose image declares a volume', async () => {
     const base = await docker.createContainer({ Image: IMAGE, Cmd: COMMAND });
     const image = (await base.commit({

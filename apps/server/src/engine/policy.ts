@@ -7,6 +7,7 @@ import {
   MIN_CPUS,
   MIN_MEMORY_MIB,
   MIN_PIDS,
+  NAME_PATTERN,
   parseServiceSpec,
   type ResourceLimits,
   type ServiceResources,
@@ -99,38 +100,48 @@ export function serviceAlias(
   return `its-hosted-${instanceId}-${digest.slice(0, 32)}`;
 }
 
-/** Aliases `serviceAlias` produces. They fit in one DNS label. */
-export const SERVICE_ALIAS_PATTERN = /^its-hosted-[a-f0-9]{16}-[a-f0-9]{32}$/;
-
 /** Ids of local Docker networks: 64 lowercase hex characters. Names such as `host` or `bridge` never match. */
 export const NETWORK_ID_PATTERN = /^[a-f0-9]{64}$/;
 
-/** Checks network ids and drops repeated ones. */
-export function releaseNetworkIds(networkIds: readonly string[]): string[] {
-  for (const id of networkIds) {
+/** A release network by id, with the app and release it must belong to. */
+export interface ReleaseNetworkRef {
+  id: string;
+  app: string;
+  release: string;
+}
+
+/** Checks network ids and scope names, and drops repeated references. */
+export function releaseNetworkRefs(networks: readonly ReleaseNetworkRef[]): ReleaseNetworkRef[] {
+  const unique = new Map<string, ReleaseNetworkRef>();
+  for (const { id, app, release } of networks) {
     if (!NETWORK_ID_PATTERN.test(id)) {
       throw new EngineError('invalid_spec', 'A release network id is not valid.');
     }
+    if (!NAME_PATTERN.test(app) || !NAME_PATTERN.test(release)) {
+      throw new EngineError(
+        'invalid_spec',
+        'The app or release of a release network is not valid.',
+      );
+    }
+    unique.set(`${id}/${app}/${release}`, { id, app, release });
   }
-  return [...new Set(networkIds)];
+  return [...unique.values()];
 }
 
 /**
- * Whether a network is the release network of this installation that its labels name: owned, labelled with an app
- * and a release, and named as the engine names that release's network.
+ * Whether a network is the release network of this installation for the given app and release: owned, labelled with
+ * that app and release, and named as the engine names that release's network. A network of another app, release or
+ * installation, or one that copies the labels under another name, is not.
  */
 export function isReleaseNetwork(
   instanceId: string,
+  scope: { app: string; release: string },
   name: string,
   labels: Readonly<Record<string, string>> | null | undefined,
 ): boolean {
-  const app = labels?.[LABELS.app];
-  const release = labels?.[LABELS.release];
   return (
-    app !== undefined &&
-    release !== undefined &&
-    isOwnedByRelease(labels, instanceId, app, release) &&
-    name === networkName(instanceId, app, release)
+    isOwnedByRelease(labels, instanceId, scope.app, scope.release) &&
+    name === networkName(instanceId, scope.app, scope.release)
   );
 }
 
@@ -584,6 +595,11 @@ export function assertServiceIdentity(info: unknown, instanceId: string, idOrNam
   const service = isRecord(labels) ? labels[LABELS.service] : undefined;
   if (typeof app !== 'string' || typeof release !== 'string' || typeof service !== 'string') {
     refuse('app, release and service labels are required');
+  }
+  // The labels are copied, not proven: a service label that is another service's 60-character alias would make that
+  // alias one of the expected ones. Names the specification refuses never reach the expected identity.
+  if (![app, release, service].every((name) => NAME_PATTERN.test(name))) {
+    refuse('its app, release and service labels are not valid names');
   }
   if (info['Name'] !== `/${containerName(instanceId, app, release, service)}`) {
     refuse('it does not have the name of its service');

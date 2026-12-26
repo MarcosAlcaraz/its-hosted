@@ -53,6 +53,10 @@ The gateway configuration SHALL be rebuilt from stored state when the server sta
 - **WHEN** Caddy applies a change of an app's routes but its answer does not arrive
 - **THEN** the server loads the stored routes again before it reports the failure
 
+#### Scenario: Caddy stalls while the server stops
+- **WHEN** the server stops during a change and Caddy answers neither the change nor the load of the stored routes after it
+- **THEN** the gateway cancels that load at its own deadline, shorter than the server's stop budget, and stops
+
 ### Requirement: Resolvable upstreams
 The gateway SHALL reach every service by a name that fits in one DNS label and that no other container answers to.
 
@@ -61,5 +65,9 @@ The gateway SHALL reach every service by a name that fits in one DNS label and t
 - **THEN** the gateway routes and probes the service
 
 #### Scenario: Copied labels with another service's alias
-- **WHEN** a container carries this installation's labels but its stored name or network aliases are not those of its own service
+- **WHEN** a container carries this installation's labels but its stored name or network aliases are not those of its own service, or its app, release or service label is not a valid name, such as another service's alias
 - **THEN** the engine refuses to start it
+
+#### Scenario: Upstream of another scope
+- **WHEN** a route or probe target names a release network of another app, release or installation, or a release or service that is not a valid name
+- **THEN** the gateway refuses it and loads nothing, and the alias it dials is always derived from the stored instance id, the route's app and the upstream's release and service

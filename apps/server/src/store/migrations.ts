@@ -69,7 +69,8 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE TABLE gateway_routes (
         app TEXT NOT NULL REFERENCES app_ports (app) ON DELETE CASCADE,
         path TEXT NOT NULL,
-        upstream_host TEXT NOT NULL,
+        upstream_release TEXT NOT NULL,
+        upstream_service TEXT NOT NULL,
         upstream_port INTEGER NOT NULL CHECK (upstream_port BETWEEN 1 AND 65535),
         upstream_network TEXT NOT NULL,
         PRIMARY KEY (app, path)
