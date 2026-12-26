@@ -65,17 +65,25 @@ describe('Store', () => {
     store.close();
   });
 
-  it('rolls back work that returns a promise', () => {
-    const store = Store.open(':memory:');
-    const insert = () => {
-      store.tokens.insert({ name: 'late', scope: 'read', hash: 'a'.repeat(64), createdAt: TIME });
-      return Promise.reject(new Error('later failure'));
+  it('rolls back work that returns a promise and stops what it scheduled', async () => {
+    const path = join(tempDir(), 'deferred.db');
+    const store = Store.open(path);
+    const insert = (name: string) =>
+      store.tokens.insert({ name, scope: 'read', hash: 'a'.repeat(64), createdAt: TIME });
+    let later: Promise<unknown> | undefined;
+    const work = () => {
+      insert('during');
+      later = Promise.resolve().then(() => insert('later'));
+      return later;
     };
 
     // @ts-expect-error Asynchronous work does not type-check.
-    expect(() => store.transaction(insert)).toThrow(/must be synchronous/);
-    expect(store.tokens.list()).toEqual([]);
-    store.close();
+    expect(() => store.transaction(() => store.transaction(work))).toThrow(/must be synchronous/);
+    await expect(later).rejects.toThrow();
+
+    const reopened = Store.open(path);
+    expect(reopened.tokens.list()).toEqual([]);
+    reopened.close();
   });
 
   it('refuses a database written by a newer server', () => {

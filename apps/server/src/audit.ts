@@ -4,7 +4,7 @@ import { errorBody } from './errors.js';
 import { describeError } from './logging.js';
 import { redact, redactTokens } from './redact.js';
 import type { AuditEntry, AuditOutcome } from './store/audit.js';
-import { assertSyncWork, type SyncWork } from './store/store.js';
+import { runSync, type SyncWork } from './store/store.js';
 
 declare module 'fastify' {
   interface FastifyReply {
@@ -69,9 +69,8 @@ export function installAudit(v1: FastifyInstance, context: ServerContext): void 
   v1.decorateReply('audited', function audited<T>(this: FastifyReply, work: SyncWork<T>): T {
     const request = this.request;
     if (recorded.has(request)) throw new Error('This request already has an audit record.');
-    assertSyncWork(work);
     const recordedWork = (): T => {
-      const value = work();
+      const value = runSync(work);
       context.store.audit.append(entryFor(context, request, this.statusCode));
       return value;
     };

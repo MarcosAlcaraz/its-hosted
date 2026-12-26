@@ -23,6 +23,22 @@ function parseName(value: string): string | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
+/** Commander errors whose message only names what this CLI declares. */
+const SAFE_USAGE_ERRORS = new Set([
+  'commander.missingArgument',
+  'commander.missingMandatoryOptionValue',
+  'commander.optionMissingArgument',
+]);
+
+/** Never repeats an argument: it may be a token value pasted by mistake. */
+function usageMessage(error: CommanderError): string {
+  if (error.code.startsWith('commander.help')) return '';
+  const reason = SAFE_USAGE_ERRORS.has(error.code)
+    ? error.message
+    : 'error: invalid command, option or value';
+  return `${reason}\nAdd --help to see the usage.\n`;
+}
+
 /** Raised by a command to stop with a message and a non-zero exit code. */
 class CliFailure extends Error {
   override readonly name = 'CliFailure';
@@ -55,7 +71,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   const program = new Command('its-hosted-admin')
     .description("Administer It's Hosted from inside the server container.")
     .exitOverride()
-    .configureOutput({ writeOut: io.stdout, writeErr: io.stderr });
+    // Commander's own errors quote the arguments; `usageMessage` replaces them.
+    .configureOutput({ writeOut: io.stdout, writeErr: io.stderr, outputError: () => {} });
 
   const token = program.command('token').description('Manage client tokens.');
 
@@ -135,7 +152,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     await program.parseAsync([...argv], { from: 'user' });
     return 0;
   } catch (error) {
-    if (error instanceof CommanderError) return error.exitCode;
+    if (error instanceof CommanderError) {
+      if (error.exitCode !== 0) io.stderr(usageMessage(error));
+      return error.exitCode;
+    }
     if (error instanceof CliFailure || error instanceof ConfigError) {
       io.stderr(`${error.message}\n`);
       return 1;

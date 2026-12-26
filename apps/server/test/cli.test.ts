@@ -62,6 +62,32 @@ describe('token create', () => {
   });
 });
 
+describe('usage errors', () => {
+  it('never repeat an argument, which could be a token value', async () => {
+    const dataDir = tempDir();
+    const pasted = generateToken();
+    const results = [
+      await cli(dataDir, 'token', 'revoke', `--${pasted}`),
+      await cli(dataDir, 'token', 'revoke', 'laptop', pasted),
+      await cli(dataDir, 'token', pasted),
+      await cli(dataDir, pasted),
+      await cli(dataDir, 'token', 'create', '--name', 'ci', '--scope', pasted),
+    ];
+
+    for (const { code, stdout, stderr } of results) {
+      expect(code).not.toBe(0);
+      expect(stdout + stderr).not.toContain(pasted);
+      expect(stderr).toContain('--help');
+    }
+  });
+
+  it('name a missing option', async () => {
+    const { code, stderr } = await cli(tempDir(), 'token', 'create', '--scope', 'read');
+    expect(code).not.toBe(0);
+    expect(stderr).toContain('--name');
+  });
+});
+
 describe('token revoke', () => {
   it('makes the next request with the token answer 401', async () => {
     const dataDir = tempDir();
