@@ -55,12 +55,14 @@ Developers should not need Docker or a registry, and a build must not starve a m
   Before building, the server checks that the context and Dockerfile are a folder and a regular file of that source
   with no link on the way (`invalid_manifest` otherwise). Each part of those paths is opened under the
   folder opened before it, without following a link, so what was checked stays open whatever is put in its place. Right
-  before the build, the open context is copied the same way to a new `0700` folder in the system's temporary folder,
+  before the build, the open context is copied the same way to a new folder inside `its-hosted-<instance>` in the system's temporary folder,
   outside the data folder, and Docker only gets the path of that copy: someone who can write in the data folder cannot
   change what it reads. Uploads only create folders and regular files, so anything else in the context, such as a link,
   fails the build (`invalid_manifest`). The copy stops between blocks of 1 MiB when the build is stopped or its
   deadline passes. The copy needs as much temporary space as the context (`low_disk` when there is
-  not enough) and is removed after the build; a start removes those a crash left. The server's own user and root can
+  not enough) and is removed after the build; a start removes those a crash left. The folder that
+  holds the copies must belong to the server's user with mode `0700`, so everything in it was put there by the server: otherwise
+  it is neither cleaned nor used, and builds fail with `builder_conflict`. The server's own user and root can
   still change the copy, as they can change the server itself. Opening under a folder uses `/proc/self/fd`, so the
   server needs Linux. The source is marked as used when the build is queued and when it starts,
   and the source sweep never removes a source that a queued or running build needs, however long it waited, including

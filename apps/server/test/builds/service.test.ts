@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -88,6 +89,9 @@ function fileStore(): Shared & { db: DatabaseSync } {
   const store = Store.open(file);
   return { store, dir, source: addSource(store, dir), db: new DatabaseSync(file) };
 }
+
+/** The folder of the private copies of this installation. */
+const copiesOf = (dir: string): string => join(dir, `its-hosted-${INSTANCE_ID}`);
 
 /** The tag of a build of a service of `shop`: it ends with the random part of the build's id. */
 function tagOf(service: string, release: string): RegExp {
@@ -442,7 +446,7 @@ describe('BuildService queue', () => {
     const build = enqueue('web');
     const { job, succeed } = await builder.next();
 
-    expect(dirname(job.context)).toBe(copies);
+    expect(dirname(job.context)).toBe(copiesOf(copies));
     expect(statSync(job.context).mode & 0o777).toBe(0o700);
     expect(readFileSync(job.dockerfile, 'utf8')).not.toContain('elsewhere');
     const script = join(job.context, 'src', 'run.sh');
@@ -451,7 +455,7 @@ describe('BuildService queue', () => {
 
     succeed();
     await service.wait(build.id, signal());
-    expect(readdirSync(copies)).toEqual([]);
+    expect(readdirSync(copiesOf(copies))).toEqual([]);
   });
 
   it('refuses a source where a link was put after the check, and removes the copy', async () => {
@@ -464,17 +468,35 @@ describe('BuildService queue', () => {
       error: { code: 'invalid_manifest' },
     });
     expect(builder.started).toHaveLength(0);
-    expect(readdirSync(copies)).toEqual([]);
+    expect(readdirSync(copiesOf(copies))).toEqual([]);
   });
 
-  it('removes at the start only the copies its previous process left', async () => {
+  it('removes at the start the copies its previous process left, and nothing else', async () => {
     const { service, copies } = setup();
-    const left = join(copies, `its-hosted-${INSTANCE_ID}-context-abc123`);
-    const other = join(copies, 'its-hosted-fedcba9876543210-context-abc123');
-    for (const dir of [left, other]) mkdirSync(dir);
+    const own = copiesOf(copies);
+    mkdirSync(own, { mode: 0o700 });
+    mkdirSync(join(own, 'context-abc123'));
+    // Not made by the server, however similar the names are.
+    const others = [`${own}-context-abc123`, join(copies, 'context-abc123')];
+    for (const dir of others) mkdirSync(dir);
     await service.start();
-    expect(existsSync(left)).toBe(false);
-    expect(existsSync(other)).toBe(true);
+    expect(readdirSync(own)).toEqual([]);
+    expect(others.every((dir) => existsSync(dir))).toBe(true);
+  });
+
+  it('neither uses nor cleans a folder of copies that others can enter', async () => {
+    const { service, builder, enqueue, copies } = setup();
+    const own = copiesOf(copies);
+    mkdirSync(join(own, 'context-abc123'), { recursive: true });
+    chmodSync(own, 0o755);
+    await service.start();
+    const build = enqueue('web');
+    expect(await service.wait(build.id, signal())).toMatchObject({
+      status: 'failed',
+      error: { code: 'builder_conflict' },
+    });
+    expect(builder.started).toHaveLength(0);
+    expect(readdirSync(own)).toEqual(['context-abc123']);
   });
 
   it('refuses to build on low disk after trying to prune the cache', async () => {

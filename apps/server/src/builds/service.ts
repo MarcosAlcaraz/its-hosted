@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, realpath, rm, type FileHandle } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, realpath, rm, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import {
@@ -26,6 +26,8 @@ import { BoundedLog, MAX_LOG_BYTES, summarizeFailure } from './log.js';
 const MIB = 1024 * 1024;
 /** `its-hosted.yaml` larger than this is not read. */
 const MAX_MANIFEST_BYTES = 256 * 1024;
+/** Names the folder of one copy, inside the folder of the copies. */
+const COPY_PREFIX = 'context-';
 const FINISHED = new Set<Build['status']>(['succeeded', 'failed', 'cancelled']);
 const INTERRUPTED_MESSAGE = 'The server stopped before the build finished.';
 const UNSTORED_LOG = '[its-hosted: the log of this build could not be stored]\n';
@@ -516,7 +518,7 @@ export class BuildService {
       // Again right before the build: the image and state volume the preparation may have added
       // can take what was left above the minimum.
       await this.#checkDisk(limited);
-      copy = await mkdtemp(join(this.#copiesDir, this.#copyPrefix));
+      copy = await this.#newCopy();
       await this.#copy(record, context, copy, limited);
       built = true;
       const job: BuildJob = {
@@ -685,14 +687,44 @@ export class BuildService {
     }
   }
 
-  get #copyPrefix(): string {
-    return `its-hosted-${this.#instanceId}-context-`;
+  /** The folder of this installation's copies. Only the server's user can enter it. */
+  get #copiesRoot(): string {
+    return join(this.#copiesDir, `its-hosted-${this.#instanceId}`);
+  }
+
+  /** True when the folder of the copies is the server's own: only it can have put anything there. */
+  async #ownsCopiesRoot(): Promise<boolean> {
+    const stats = await lstat(this.#copiesRoot).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    return (
+      stats !== undefined &&
+      stats.isDirectory() &&
+      stats.uid === process.getuid?.() &&
+      (stats.mode & 0o077) === 0
+    );
+  }
+
+  /** A new folder for one copy. Never uses a folder that others may have made or can enter. */
+  async #newCopy(): Promise<string> {
+    await mkdir(this.#copiesRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    if (!(await this.#ownsCopiesRoot())) {
+      throw new BuildError(
+        'builder_conflict',
+        `The folder its-hosted-${this.#instanceId} in the temporary folder is not private to the server. Remove it.`,
+      );
+    }
+    return mkdtemp(join(this.#copiesRoot, COPY_PREFIX));
   }
 
   /** Removes the copies a previous process left. Called once nothing it started runs any more. */
   async #removeCopies(): Promise<void> {
-    for (const entry of await readdir(this.#copiesDir)) {
-      if (entry.startsWith(this.#copyPrefix)) await this.#removeCopy(join(this.#copiesDir, entry));
+    if (!(await this.#ownsCopiesRoot())) return;
+    for (const entry of await readdir(this.#copiesRoot)) {
+      if (entry.startsWith(COPY_PREFIX)) await this.#removeCopy(join(this.#copiesRoot, entry));
     }
   }
 
