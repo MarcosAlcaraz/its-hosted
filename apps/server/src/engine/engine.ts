@@ -1,0 +1,78 @@
+import type { LabelFilter } from './labels.js';
+import type { ResourceLimits, ServiceSpec } from './spec.js';
+
+export type ContainerState =
+  'created' | 'running' | 'paused' | 'restarting' | 'removing' | 'exited' | 'dead';
+
+/** A container of this installation. It never includes environment values. */
+export interface ContainerSummary {
+  id: string;
+  name: string;
+  app: string;
+  release: string;
+  service: string;
+  image: string;
+  state: ContainerState;
+}
+
+export interface ContainerDetails extends ContainerSummary {
+  resources: ResourceLimits;
+  exitCode: number | null;
+  oomKilled: boolean;
+}
+
+export interface NetworkScope {
+  app: string;
+  release: string;
+}
+
+export interface NetworkSummary {
+  id: string;
+  name: string;
+  app: string;
+  release: string;
+}
+
+export interface ImageSummary {
+  id: string;
+  tags: string[];
+  app: string | null;
+  service: string | null;
+  release: string | null;
+}
+
+export interface StopOptions {
+  /** Seconds to wait after SIGTERM before the container is killed. Default 10. */
+  timeoutSeconds?: number;
+}
+
+export interface RemoveOptions {
+  /** Stop a running container before removing it. */
+  force?: boolean;
+}
+
+/**
+ * The only way the server touches Docker. Every method refuses objects without this installation's instance label
+ * (`not_owned`), and listings never include them.
+ */
+export interface ContainerEngine {
+  readonly instanceId: string;
+
+  /** Creates the network of one release. Its services find each other by service name. */
+  createNetwork(scope: NetworkScope): Promise<NetworkSummary>;
+  listNetworks(filter?: LabelFilter): Promise<NetworkSummary[]>;
+  removeNetwork(idOrName: string): Promise<void>;
+
+  /** Creates (without starting) a container for a service on its release network, using the container policy. */
+  createService(spec: ServiceSpec): Promise<ContainerSummary>;
+  inspectContainer(idOrName: string): Promise<ContainerDetails>;
+  listContainers(filter?: LabelFilter): Promise<ContainerSummary[]>;
+  startContainer(idOrName: string): Promise<void>;
+  stopContainer(idOrName: string, options?: StopOptions): Promise<void>;
+  removeContainer(idOrName: string, options?: RemoveOptions): Promise<void>;
+
+  listImages(filter?: LabelFilter): Promise<ImageSummary[]>;
+  removeImage(idOrName: string): Promise<void>;
+}
+
+export const DEFAULT_STOP_TIMEOUT_SECONDS = 10;
