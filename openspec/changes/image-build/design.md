@@ -133,8 +133,8 @@ Developers should not need Docker or a registry, and a build must not starve a m
   <bytes>`. Free disk is read on the file system of the data directory. When Docker keeps its data on another disk, the
   check does not cover that disk; the installer change decides how to measure it. This check comes before the builder is checked or created, because creating it may pull the BuildKit
   image. When it is under the minimum, the cache is pruned first (without creating anything) and the build fails with
-  `low_disk` only if that did not free enough. The same check runs again after the builder is prepared, right before
-  the build, because the image and state volume the preparation may add can take what was left above the minimum.
+  `low_disk` only if that did not free enough. The same check runs again after the builder is prepared and
+  once more after the source is copied, right before the build, because the image and state volume the preparation may add, and the copy, can take what was left above the minimum.
 - Logs keep the first quarter of 1 MiB and the most recent rest, cut on whole lines, with a marker line that counts the
   bytes left out. The limit holds for the stored text as UTF-8, marker included: room for the marker is reserved, a
   multibyte character is only kept whole, and when malformed UTF-8 grows into replacement characters the text is cut

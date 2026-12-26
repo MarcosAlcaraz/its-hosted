@@ -43,10 +43,10 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
   const copies = shared?.copies ?? tempDir();
   const clock = fakeClock();
   const builder = new FakeBuilder();
-  let freeBytes = 50 * GIB;
+  let freeBytes = (): number => 50 * GIB;
   const system: SystemInfo = {
     memory: () => ({ freeBytes: GIB, totalBytes: 4 * GIB }),
-    disk: () => ({ freeBytes, totalBytes: 100 * GIB }),
+    disk: () => ({ freeBytes: freeBytes(), totalBytes: 100 * GIB }),
   };
   const errors: unknown[] = [];
   const service = new BuildService({
@@ -69,8 +69,8 @@ function setup(settings: Partial<BuildSettings> = {}, shared?: Shared) {
       sourceId: source.id,
       createdBy: 'laptop',
     });
-  const setFreeDisk = (bytes: number) => {
-    freeBytes = bytes;
+  const setFreeDisk = (bytes: number | (() => number)) => {
+    freeBytes = typeof bytes === 'number' ? () => bytes : bytes;
   };
   return { dir, copies, store, clock, builder, service, source, enqueue, setFreeDisk, errors };
 }
@@ -533,6 +533,21 @@ describe('BuildService queue', () => {
     expect(failed.error?.code).toBe('low_disk');
     expect(builder.calls.map((call) => call.name)).toEqual(['prepare', 'prune']);
     expect(builder.started).toHaveLength(0);
+  });
+
+  it('refuses to build when the copy of the source took the disk under the minimum', async () => {
+    const { service, builder, enqueue, setFreeDisk, copies } = setup();
+    // The copies are on the same disk as the data: one takes what was left above the minimum.
+    const copied = () => existsSync(copiesOf(copies)) && readdirSync(copiesOf(copies)).length > 0;
+    setFreeDisk(() => (copied() ? 4 : 6) * GIB);
+    service.start();
+    const build = enqueue('web');
+    expect(await service.wait(build.id, signal())).toMatchObject({
+      status: 'failed',
+      error: { code: 'low_disk' },
+    });
+    expect(builder.started).toHaveLength(0);
+    expect(copied()).toBe(false);
   });
 
   it('shares one deadline between the disk check, the preparation, the build and the prune', async () => {

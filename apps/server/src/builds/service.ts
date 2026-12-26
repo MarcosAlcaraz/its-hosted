@@ -497,8 +497,8 @@ export class BuildService {
   }
 
   /**
-   * Runs one build under one deadline: the disk checks before and after the preparation of the
-   * builder, the preparation, the build and the prune after it share the time limit. `signal` aborts on a cancellation or a stop.
+   * Runs one build under one deadline: the disk checks, the preparation of the
+   * builder, the copy of the context, the build and the prune after it share the time limit. `signal` aborts on a cancellation or a stop.
    */
   async #execute(record: BuildRecord, signal: AbortSignal, log: BoundedLog): Promise<Outcome> {
     const onOutput = (chunk: Buffer): void => log.append(chunk);
@@ -520,6 +520,8 @@ export class BuildService {
       await this.#checkDisk(limited);
       copy = await this.#newCopy();
       await this.#copy(record, context, copy, limited);
+      // The copy may be on the same disk.
+      await this.#checkDisk(limited);
       built = true;
       const job: BuildJob = {
         context: copy,
