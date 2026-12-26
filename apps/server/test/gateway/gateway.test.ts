@@ -24,7 +24,13 @@ import {
   type ProbeResult,
   type RunningCheck,
 } from '../../src/gateway/probe.js';
-import { STOP_TIMEOUT_MS, prepareServer, startServer } from '../../src/start.js';
+import { ServerLockedError } from '../../src/lock.js';
+import {
+  STOP_TIMEOUT_MS,
+  prepareServer,
+  startServer,
+  type PreparedServer,
+} from '../../src/start.js';
 import { Store } from '../../src/store/store.js';
 import { fakeSystem, fakeTimer, logCapture, tempDir, type FakeTimer } from '../helpers.js';
 import { FakeCaddy } from './fake-caddy.js';
@@ -988,7 +994,11 @@ describe('server start', () => {
     expect(JSON.stringify(await loaded)).toContain('app-blog');
   });
 
-  it('joins the gateway container to the networks of the stored routes through Docker with the stored instance id', async () => {
+  /**
+   * An installation where a previous run stored a route for blog and for shop, with Docker after Caddy was recreated:
+   * Caddy holds its fixed addresses and has joined no release network yet. Networks it joins stay joined.
+   */
+  async function recreatedCaddy(apps: Readonly<Record<string, string>>) {
     const dataDir = tempDir();
     const caddy = await FakeCaddy.start();
     cleanups.push(() => caddy.close());
@@ -998,58 +1008,114 @@ describe('server start', () => {
       ITS_HOSTED_GATEWAY_CONTAINER: 'its-hosted-gateway-1',
       ITS_HOSTED_API_PORT: String(await freePort()),
     };
-    // A previous run created the release network with the instance id it stored, and routed blog to it.
     const previous = prepareServer(loadConfig(env), { system: fakeSystem });
     const instanceId = previous.store.installation.instanceId();
-    new PortAllocator(previous.store, fakeTimer()).assign('blog');
-    previous.store.routing.setRoutes('blog', [route('/', 'web')]);
+    for (const [app, network] of Object.entries(apps)) {
+      new PortAllocator(previous.store, fakeTimer()).assign(app);
+      previous.store.routing.setRoutes(app, [
+        { path: '/', upstream: { ...upstream('web'), network } },
+      ]);
+    }
     await previous.close();
 
-    // Docker after Caddy was recreated: Caddy holds its fixed addresses and has joined no release network.
     const requests: string[] = [];
+    const joined: Record<string, { NetworkID: string; IPAddress: string }> = {
+      edge: { NetworkID: 'e'.repeat(64), IPAddress: SETTINGS.edgeAddress },
+      control: { NetworkID: 'f'.repeat(64), IPAddress: SETTINGS.controlAddress },
+    };
+    /** What Docker waits for before it joins a network. */
+    const joins = { ready: Promise.resolve() };
     const docker = {
       getContainer: (name: string) => ({
         inspect: async () => {
           requests.push(`inspect ${name}`);
-          return {
-            Id: 'caddy-id',
-            NetworkSettings: {
-              Networks: {
-                edge: { NetworkID: 'e'.repeat(64), IPAddress: SETTINGS.edgeAddress },
-                control: { NetworkID: 'f'.repeat(64), IPAddress: SETTINGS.controlAddress },
-              },
-            },
-          };
+          return { Id: 'caddy-id', NetworkSettings: { Networks: { ...joined } } };
         },
       }),
-      getNetwork: (id: string) => ({
-        inspect: async () => ({
-          Id: id,
-          Name: networkName(instanceId, 'blog', 'r1'),
-          Labels: ownLabels(instanceId, { app: 'blog', release: 'r1' }),
-        }),
-        connect: async (options: { Container: string }) => {
-          requests.push(`connect ${options.Container} to ${id} after ${caddy.loads.length} loads`);
-        },
-      }),
+      getNetwork: (id: string) => {
+        const app = Object.keys(apps).find((name) => apps[name] === id) ?? '';
+        return {
+          inspect: async () => ({
+            Id: id,
+            Name: networkName(instanceId, app, 'r1'),
+            Labels: ownLabels(instanceId, { app, release: 'r1' }),
+          }),
+          connect: async (options: { Container: string }) => {
+            requests.push(
+              `connect ${options.Container} to ${id} after ${caddy.loads.length} loads`,
+            );
+            await joins.ready;
+            joined[app] = { NetworkID: id, IPAddress: '172.30.0.2' };
+          },
+        };
+      },
     } as unknown as DockerClient;
+    const start = async (): Promise<PreparedServer> => {
+      const result = await startServer({
+        env,
+        stderr: () => {},
+        system: fakeSystem,
+        timer: fakeTimer(),
+        gatewayAdmin: caddy.client(),
+        docker,
+      });
+      if (!result.ok) throw new Error('The server did not start.');
+      cleanups.push(() => result.server.close());
+      return result.server;
+    };
+    return { caddy, env, instanceId, requests, joined, joins, start };
+  }
 
+  it('joins the gateway container to the networks of the stored routes through Docker with the stored instance id', async () => {
+    const { caddy, instanceId, requests, start } = await recreatedCaddy({ blog: NETWORK });
     const loaded = caddy.nextLoad();
-    const result = await startServer({
-      env,
-      stderr: () => {},
-      system: fakeSystem,
-      timer: fakeTimer(),
-      gatewayAdmin: caddy.client(),
-      docker,
-    });
-    if (!result.ok) throw new Error('The server did not start.');
-    cleanups.push(() => result.server.close());
+    await start();
 
     expect(JSON.stringify(await loaded)).toContain(serviceAlias(instanceId, 'blog', 'r1', 'web'));
     expect(requests).toEqual([
       'inspect its-hosted-gateway-1',
       `connect caddy-id to ${NETWORK} after 0 loads`,
+    ]);
+  });
+
+  it('stops only once Docker has joined the network it is joining, and the next server finds it joined', async () => {
+    const { caddy, env, requests, joined, joins, start } = await recreatedCaddy({
+      blog: NETWORK,
+      shop: NETWORK_R2,
+    });
+    const gate = Promise.withResolvers<void>();
+    joins.ready = gate.promise;
+    const first = await start();
+    const turns = async (done: () => boolean): Promise<void> => {
+      for (let turn = 0; turn < 200 && !done(); turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    await turns(() => requests.length === 2);
+
+    let closed = false;
+    const closing = first.close().then(() => (closed = true));
+    await turns(() => closed);
+    expect(closed).toBe(false);
+    // The installation is still locked, so no other server can meet the change that Docker is making.
+    expect(() => prepareServer(loadConfig(env), { system: fakeSystem })).toThrow(ServerLockedError);
+    gate.resolve();
+    await closing;
+
+    const afterStop = [
+      'inspect its-hosted-gateway-1',
+      `connect caddy-id to ${NETWORK} after 0 loads`,
+    ];
+    expect(requests).toEqual(afterStop);
+    expect(Object.keys(joined)).toEqual(['edge', 'control', 'blog']);
+    expect(caddy.loads).toEqual([]);
+
+    const loaded = caddy.nextLoad();
+    await start();
+    expect(JSON.stringify(await loaded)).toContain('app-shop');
+    expect(requests.slice(afterStop.length)).toEqual([
+      'inspect its-hosted-gateway-1',
+      `connect caddy-id to ${NETWORK_R2} after 0 loads`,
     ]);
   });
 

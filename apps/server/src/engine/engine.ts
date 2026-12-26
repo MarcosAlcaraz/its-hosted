@@ -56,8 +56,6 @@ export interface ImageSummary {
 export interface StopOptions {
   /** Seconds to wait after SIGTERM before the container is killed. Default 10. */
   timeoutSeconds?: number;
-  /** Stops waiting for Docker when it aborts. Docker may still stop the container. */
-  signal?: AbortSignal;
 }
 
 export interface StartOptions {
@@ -96,7 +94,8 @@ export interface ContainerEngine {
    * Joins the gateway container to the given release networks (by id) that it has not joined yet. Each network, joined
    * or not, must be the release network of this installation for the app and release it is given with. Other networks
    * are still joined when one fails; the call then rejects. Changes nothing on the gateway container but its network
-   * endpoints.
+   * endpoints. When `signal` aborts, no other network is joined, and the call rejects with its reason once Docker has
+   * answered the join it is making, so nothing changes after the call has ended.
    */
   attachGateway(
     gateway: GatewayContainer,
@@ -107,7 +106,7 @@ export interface ContainerEngine {
   /**
    * Takes the gateway container out of the given release networks, so they can be removed. The gateway and the networks
    * are checked as in `attachGateway`. A network the gateway has not joined, or that no longer exists, is skipped, and
-   * so is a gateway container that no longer exists.
+   * so is a gateway container that no longer exists. `signal` does the same as in `attachGateway`.
    */
   detachGateway(
     gateway: GatewayContainer,

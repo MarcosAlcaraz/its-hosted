@@ -8,6 +8,7 @@ import {
   type ReleaseState,
 } from '@its-hosted/contracts';
 import { describe, expect, it } from 'vitest';
+import { requestDeletion } from '../../src/apps/deletion.js';
 import { DEFAULT_DRAIN_MS, RECOVERY_RETRY_MS } from '../../src/apps/service.js';
 import { EngineError } from '../../src/engine/errors.js';
 import { GatewayError } from '../../src/gateway/errors.js';
@@ -424,6 +425,46 @@ describe('a store that fails for a while', () => {
     server.builder.onBuild = async () => {};
     expect(await server.live()).toBe('r2');
   });
+
+  it.each(['clean-up', 'deletion'])(
+    'waits for cancelled builds that still load their images before a %s ends',
+    async (kind) => {
+      const server = await settled();
+      const { store, engine, host, builder, timer } = server;
+      const unfinished = (): number => store.builds.unfinishedInRelease('shop', 'r1');
+      const loading = Promise.withResolvers<void>();
+      let building = 0;
+      let cancelled = 0;
+      builder.build = async (job, { signal }) => {
+        building += 1;
+        signal.addEventListener('abort', () => (cancelled += 1));
+        await loading.promise;
+        return { imageId: host.addImage({ tags: [job.image], labels: { ...job.labels } }) };
+      };
+      // The images load after Docker listed those of the app, unless the builds had ended by then.
+      const list = engine.listImages.bind(engine);
+      engine.listImages = async (filter) => {
+        const images = await list(filter);
+        await until(timer, () => unfinished() === 0, 0);
+        return images;
+      };
+      before(store.operations, 'claim', failing(1).step);
+      const { id } = await server.deploy();
+      await until(timer, () => building === 2 && store.operations.get(id)?.status === 'failed', 0);
+      if (kind === 'deletion') requestDeletion(store, timer, 'shop');
+
+      await until(timer, () => cancelled === 2);
+      // Time to list the images, for a clean-up that does not wait.
+      let turns = 0;
+      await until(timer, () => ++turns > 100, 0);
+      loading.resolve();
+      if (kind === 'deletion') await until(timer, () => store.apps.get('shop') === undefined);
+      else await until(timer, () => store.apps.reservedMiB() === 0);
+
+      expect(host.images.size).toBe(0);
+      expect(store.builds.idsOfRelease('shop', 'r1')).toHaveLength(kind === 'deletion' ? 0 : 2);
+    },
+  );
 
   it('frees the memory of a start that could not begin', async () => {
     const server = await settled();

@@ -395,7 +395,6 @@ export class FakeContainerEngine implements ContainerEngine {
 
   async stopContainer(idOrName: string, options: StopOptions = {}): Promise<void> {
     checkStopTimeout(options.timeoutSeconds ?? DEFAULT_STOP_TIMEOUT_SECONDS);
-    options.signal?.throwIfAborted();
     const container = this.owned(this.host.containers, idOrName, 'Container');
     if (container.state === 'running' || container.state === 'restarting') {
       container.state = 'exited';

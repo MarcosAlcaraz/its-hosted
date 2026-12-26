@@ -38,7 +38,8 @@ export const DEFAULT_RESTORE_TIMEOUT_MS = 3_000;
 export interface GatewayNetworks {
   /**
    * Joins the networks Caddy has not joined yet. Each network, joined or not, must be the release network of the app
-   * and release it comes with. Rejects when one could not be joined or checked, after trying the others.
+   * and release it comes with. Rejects when one could not be joined or checked, after trying the others. When `signal`
+   * aborts, it joins no other and rejects once the join that Docker is making has ended.
    */
   attach(networks: readonly UpstreamNetwork[], signal: AbortSignal): Promise<void>;
 }
@@ -314,7 +315,8 @@ export class Gateway {
 
   /**
    * Stops checking, cancels requests to Caddy and probes, and waits until all of them have ended. A configuration
-   * that is loaded again after a cancelled change is bounded by the restoration's own deadline.
+   * that is loaded again after a cancelled change is bounded by the restoration's own deadline. A network that Docker is
+   * joining is waited for, however long it takes, so nothing changes in Docker once the server has released its lock.
    */
   async stop(): Promise<void> {
     this.#stopping.abort(new GatewayError('GATEWAY_STOPPED', 'The server is stopping.'));

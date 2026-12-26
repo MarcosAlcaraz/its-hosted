@@ -16,7 +16,11 @@ import {
 import { isIP } from 'node:net';
 import { untilAborted } from '../abort.js';
 import { BuildError } from '../builds/builder.js';
-import { BuildsStoppingError, type BuildService } from '../builds/service.js';
+import {
+  BuildQueueFailedError,
+  BuildsStoppingError,
+  type BuildService,
+} from '../builds/service.js';
 import type { Timer } from '../clock.js';
 import type { ContainerEngine, GatewayContainer, ImageSummary } from '../engine/engine.js';
 import { EngineError, isEngineError } from '../engine/errors.js';
@@ -550,15 +554,19 @@ export class AppService {
   async #delete(app: string, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     const record = this.#existing(app);
-    // There are none, unless the store failed before and left a release unfinished. They must have ended at the end.
-    for (const release of this.#store.apps.releases(app)) this.#cancelBuilds(release);
     if (record.state !== 'deleting') {
       const mark = (): void => this.#store.apps.setState(app, 'deleting', this.#now());
       if (!(await this.#gateway.releaseApp(app, mark))) mark();
     }
     await this.#runtime.clean(
       app,
-      { live: undefined, image: () => false, graceful: new Set() },
+      {
+        live: undefined,
+        // There are none, unless the store failed before and left a release unfinished.
+        built: (waiting) => this.#endBuilds(this.#store.apps.releases(app), waiting),
+        image: () => false,
+        graceful: new Set(),
+      },
       signal,
     );
     this.#store.transaction(() => {
@@ -725,6 +733,22 @@ export class AppService {
     }
   }
 
+  /**
+   * Cancels the builds of releases that nobody needs and waits until they have ended. When the build queue has failed,
+   * the store may still call a build unfinished that has ended: nothing runs it, so it is not waited for.
+   */
+  async #endBuilds(releases: readonly ReleaseRecord[], signal: AbortSignal): Promise<void> {
+    for (const release of releases) this.#cancelBuilds(release);
+    const ids = releases.flatMap(({ app, name }) => this.#store.builds.idsOfRelease(app, name));
+    await Promise.all(
+      ids.map((id) =>
+        this.#builds.wait(id, signal).catch((error: unknown) => {
+          if (!(error instanceof BuildQueueFailedError)) throw error;
+        }),
+      ),
+    );
+  }
+
   /** Stores that a release failed. When the store refuses, the release is given up later, with this reason. */
   #fail(release: ReleaseRecord, end: ReleaseEnd): void {
     try {
@@ -806,6 +830,11 @@ export class AppService {
         app,
         {
           live,
+          built: (waiting) =>
+            this.#endBuilds(
+              this.#store.apps.releases(app).filter(({ state }) => state === 'failed'),
+              waiting,
+            ),
           image: (image) => this.#isNeeded(app, image),
           graceful: new Set(kept.filter((r) => r.state === 'retired').map((r) => r.name)),
         },

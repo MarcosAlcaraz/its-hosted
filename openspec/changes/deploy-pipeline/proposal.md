@@ -14,7 +14,7 @@ This joins the pieces: a source becomes a running release, and a bad release nev
 - `app-removal`: explicit deletion by the owner
 
 ### Modified Capabilities
-- None.
+- `private-access`: a stop of the server waits for a network that Docker is joining
 
 ## Dependencies
 - `private-routing`

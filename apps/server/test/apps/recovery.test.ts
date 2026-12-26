@@ -1,16 +1,21 @@
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { Operation, ReleaseState } from '@its-hosted/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { requestDeletion } from '../../src/apps/deletion.js';
 import { RECOVERY_RETRY_MS } from '../../src/apps/service.js';
 import { STOP_SECONDS } from '../../src/apps/runtime.js';
 import { STOP_TIMEOUT_MS } from '../../src/start.js';
 import { EngineError } from '../../src/engine/errors.js';
 import { LABELS } from '../../src/engine/labels.js';
+import { MIGRATIONS } from '../../src/store/migrations.js';
+import { Store } from '../../src/store/store.js';
 import {
   before,
   containers,
   isServed,
   never,
+  newWorld,
   releases,
   startApps,
   stateOf,
@@ -439,6 +444,54 @@ describe('a restart after a crash', () => {
     await until(second.timer, () => second.store.apps.reservedMiB() === 300);
     expect(second.log.text()).toContain('app work failed');
     expect(await containers(second)).toEqual(['r1 api running', 'r1 web running']);
+  });
+});
+
+describe('an upgrade of the database', () => {
+  /** Copies a database into a new one with the schema that a server of an earlier version would have made. */
+  function copyToVersion(version: number, source: string, target: string): void {
+    Store.open(target, { migrations: MIGRATIONS.slice(0, version) }).close();
+    const db = new DatabaseSync(target);
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.prepare('ATTACH ? AS source').run(source);
+    const tables = db
+      .prepare(
+        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+      )
+      .all() as { name: string }[];
+    for (const { name } of tables) {
+      const columns = (db.prepare(`PRAGMA main.table_info(${name})`).all() as { name: string }[])
+        .map((column) => column.name)
+        .join(', ');
+      db.exec(`INSERT INTO main.${name} (${columns}) SELECT ${columns} FROM source.${name}`);
+    }
+    db.close();
+  }
+
+  it('from version 6 checks the live releases again, keeps their traffic and deploys', async () => {
+    const world = newWorld();
+    const open = (name: string): Store => {
+      const store = Store.open(join(world.dir, name));
+      onTestFinished(() => store.close());
+      return store;
+    };
+    const first = await startApps({ world: { ...world, store: open('current.db') } });
+    await first.live();
+    await first.live();
+    const present = (await first.engine.listContainers()).map(({ id }) => id);
+    await first.app.close();
+    copyToVersion(6, join(world.dir, 'current.db'), join(world.dir, 'earlier.db'));
+
+    const store = open('earlier.db');
+    expect(store.schemaVersion).toBe(MIGRATIONS.length);
+    expect(store.apps.live('shop')).toMatchObject({ name: 'r2', checked: false });
+    const second = await startApps({ world: { ...world, store } });
+    await until(second.timer, () => store.apps.live('shop')?.checked === true);
+
+    expect(second.prober.checks).toEqual(['http web', 'http api/healthz']);
+    expect(second.caddy.reaches('r2', 'web')).toBe(true);
+    expect((await second.engine.listContainers()).map(({ id }) => id)).toEqual(present);
+    expect(await second.live()).toBe('r3');
   });
 });
 

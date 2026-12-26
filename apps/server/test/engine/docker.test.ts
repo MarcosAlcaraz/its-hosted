@@ -89,20 +89,9 @@ class StubDocker implements DockerClient {
   afterNetworkInspect: (() => void) | null = null;
   /** Ids of the networks that started containers joined. */
   readonly joined: string[] = [];
-  /** A network request that never gets an answer, as when Docker stalls. `stalled` resolves once it was sent. */
-  stall: 'inspect' | 'connect' | null = null;
-  readonly stalled = Promise.withResolvers<{ abortSignal?: AbortSignal }>();
-  /** The cancel signals the engine passed with each network request. */
-  readonly networkSignals: (AbortSignal | undefined)[] = [];
-
-  private stallIf(
-    kind: 'inspect' | 'connect',
-    options?: { abortSignal?: AbortSignal },
-  ): Promise<never> | null {
-    if (this.stall !== kind) return null;
-    this.stalled.resolve(options ?? {});
-    return new Promise<never>(() => {});
-  }
+  /** Network inspections never get an answer, as when Docker stalls. `stalled` resolves once one was sent. */
+  stall = false;
+  readonly stalled = Promise.withResolvers<void>();
 
   private find(list: StubObject[], idOrName: string): StubObject {
     if (this.failWith) throw this.failWith;
@@ -200,10 +189,11 @@ class StubDocker implements DockerClient {
 
   getNetwork(idOrName: string) {
     return {
-      inspect: async (options?: { abortSignal?: AbortSignal }) => {
-        this.networkSignals.push(options?.abortSignal);
-        const stalled = this.stallIf('inspect', options);
-        if (stalled) return stalled;
+      inspect: async () => {
+        if (this.stall) {
+          this.stalled.resolve();
+          return new Promise<never>(() => {});
+        }
         const n = this.find(this.networks, idOrName);
         const containers = Object.fromEntries((n.containers ?? []).map((c) => [c, {}]));
         this.afterNetworkInspect?.();
@@ -215,15 +205,11 @@ class StubDocker implements DockerClient {
         } as unknown as Docker.NetworkInspectInfo;
       },
       remove: async () => void this.changes.push(`remove network ${idOrName}`),
-      connect: async (options: { Container: string; abortSignal?: AbortSignal }) => {
-        this.networkSignals.push(options.abortSignal);
-        const stalled = this.stallIf('connect', options);
-        if (stalled) return stalled;
+      connect: async (options: { Container: string }) => {
         this.find(this.networks, idOrName);
         this.changes.push(`connect ${options.Container} to ${idOrName}`);
       },
-      disconnect: async (options: { Container: string; abortSignal?: AbortSignal }) => {
-        this.networkSignals.push(options.abortSignal);
+      disconnect: async (options: { Container: string }) => {
         this.find(this.networks, idOrName);
         this.changes.push(`disconnect ${options.Container} from ${idOrName}`);
       },
@@ -876,50 +862,46 @@ describe('DockerContainerEngine gateway networks', () => {
     expect(client.changes).toEqual([]);
   });
 
-  for (const stall of ['inspect', 'connect'] as const) {
-    it(`lets the gateway stop while Docker does not answer a network ${stall}, and joins nothing after`, async () => {
-      const { client, engine, instanceId } = setup();
-      gatewayContainer(client);
-      const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
-      const store = Store.open(':memory:');
-      const timer = fakeTimer();
-      new PortAllocator(store, timer).assign('shop');
-      store.routing.setRoutes('shop', [
-        {
-          path: '/',
-          upstream: { release: 'r1', service: 'web', port: 8080, network: network.id },
-        },
-      ]);
-      const loads: unknown[] = [];
-      const gatewayService = new Gateway({
-        settings: { ...GATEWAY_SETTINGS, container: gateway.container },
-        instanceId,
-        prober: {
-          http: () => Promise.reject(new Error('Not probed here.')),
-          running: () => Promise.reject(new Error('Not probed here.')),
-        },
-        admin: { load: async (config) => void loads.push(config), config: async () => null },
-        networks: engineNetworks(engine, gateway),
-        store,
-        timer,
-      });
-      client.changes.length = 0;
-      client.stall = stall;
-
-      const started = gatewayService.start();
-      const pending = await client.stalled.promise;
-      // What the server does on SIGTERM.
-      await gatewayService.stop();
-      await started;
-      store.close();
-
-      expect(pending.abortSignal?.aborted).toBe(true);
-      expect(client.networkSignals.every((signal) => signal === pending.abortSignal)).toBe(true);
-      expect(client.changes).toEqual([]);
-      expect(loads).toEqual([]);
-      expect(timer.sleeping()).toBe(0);
+  it('lets the gateway stop while Docker does not answer a network inspection, and joins nothing after', async () => {
+    const { client, engine, instanceId } = setup();
+    gatewayContainer(client);
+    const network = await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const store = Store.open(':memory:');
+    const timer = fakeTimer();
+    new PortAllocator(store, timer).assign('shop');
+    store.routing.setRoutes('shop', [
+      {
+        path: '/',
+        upstream: { release: 'r1', service: 'web', port: 8080, network: network.id },
+      },
+    ]);
+    const loads: unknown[] = [];
+    const gatewayService = new Gateway({
+      settings: { ...GATEWAY_SETTINGS, container: gateway.container },
+      instanceId,
+      prober: {
+        http: () => Promise.reject(new Error('Not probed here.')),
+        running: () => Promise.reject(new Error('Not probed here.')),
+      },
+      admin: { load: async (config) => void loads.push(config), config: async () => null },
+      networks: engineNetworks(engine, gateway),
+      store,
+      timer,
     });
-  }
+    client.changes.length = 0;
+    client.stall = true;
+
+    const started = gatewayService.start();
+    await client.stalled.promise;
+    // What the server does on SIGTERM.
+    await gatewayService.stop();
+    await started;
+    store.close();
+
+    expect(client.changes).toEqual([]);
+    expect(loads).toEqual([]);
+    expect(timer.sleeping()).toBe(0);
+  });
 });
 
 describe('DockerContainerEngine logs', () => {

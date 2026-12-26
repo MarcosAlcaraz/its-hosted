@@ -25,6 +25,11 @@ export interface Keep {
   /** The current release: its recorded containers and network stay. */
   live: ReleaseRecord | undefined;
   /**
+   * Waits until no build can add an image any more that does not stay. Called before Docker lists the images, because a
+   * cancelled build may still load its image until it has ended.
+   */
+  built: (signal: AbortSignal) => Promise<void>;
+  /**
    * Whether an image stays. Asked after Docker listed the images, because a release can be accepted and built while
    * the containers are being removed.
    */
@@ -148,6 +153,7 @@ export class ReleaseRuntime {
       networks.filter((network) => live === undefined || network.id !== live.networkId),
       signal,
     );
+    await keep.built(signal);
     const images = await this.images(app, signal);
     await settleAll(
       images
