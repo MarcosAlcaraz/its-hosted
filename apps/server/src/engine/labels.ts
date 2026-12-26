@@ -8,6 +8,11 @@ export const LABELS = {
   service: 'its-hosted.service',
   /** On containers: the id of the release network the container was created on. */
   network: 'its-hosted.network',
+  /**
+   * On volumes: the volume's own name. Volumes have no id, so a removal asks Docker to delete only the volume that
+   * carries this label and the instance label; a volume created later under the same name without them is kept.
+   */
+  volume: 'its-hosted.volume',
 } as const;
 
 export type Labels = Readonly<Record<string, string>>;
@@ -63,6 +68,24 @@ export function ownLabels(instanceId: string, scope?: OwnerScope): Record<string
     if (scope.service !== undefined) labels[LABELS.service] = scope.service;
   }
   return labels;
+}
+
+/** The label set for a volume of this installation. It records the volume name, see `LABELS.volume`. */
+export function ownVolumeLabels(
+  instanceId: string,
+  name: string,
+  scope?: OwnerScope,
+): Record<string, string> {
+  return { ...ownLabels(instanceId, scope), [LABELS.volume]: name };
+}
+
+/** True only when the volume carries this installation's label and a volume label with its own name. */
+export function isOwnedVolume(
+  labels: Labels | null | undefined,
+  instanceId: string,
+  name: string,
+): boolean {
+  return isOwned(labels, instanceId) && labels?.[LABELS.volume] === name;
 }
 
 export interface LabelFilter {

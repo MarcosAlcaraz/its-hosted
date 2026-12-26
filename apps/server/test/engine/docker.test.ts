@@ -7,6 +7,7 @@ import {
   generateInstanceId,
   networkName,
   ownLabels,
+  ownVolumeLabels,
   type DockerClient,
 } from '../../src/engine/index.js';
 import { expectEngineError } from './contract.js';
@@ -21,6 +22,31 @@ interface StubObject {
   /** For containers: the id of the network Docker resolved at creation. */
   networkId?: string;
   containers?: string[];
+  /** For containers: the host config Docker stored, as `docker inspect` reports it. */
+  hostConfig?: Record<string, unknown>;
+  /** For containers: the mounts Docker resolved. */
+  mounts?: unknown[];
+  /** For volumes: a container uses it, so a prune skips it. */
+  inUse?: boolean;
+}
+
+/** What Docker stores for a created container: the options sent, defaults for the rest, normalized capabilities. */
+function storedHostConfig(options: Docker.ContainerCreateOptions): Record<string, unknown> {
+  const sent = options.HostConfig ?? {};
+  return {
+    Binds: null,
+    VolumesFrom: null,
+    Devices: [],
+    DeviceRequests: null,
+    DeviceCgroupRules: null,
+    PidMode: '',
+    UTSMode: '',
+    UsernsMode: '',
+    CgroupParent: '',
+    VolumeDriver: '',
+    ...sent,
+    CapAdd: (sent.CapAdd ?? []).map((capability: string) => `CAP_${capability}`),
+  };
 }
 
 function networkId(): string {
@@ -49,6 +75,9 @@ class StubDocker implements DockerClient {
   failWith: unknown = null;
   /** Runs after a network is inspected, to change the host between the engine's check and its next call. */
   afterNetworkInspect: (() => void) | null = null;
+  /** Runs after a volume is inspected, to change the host between the engine's check and its next call. */
+  afterVolumeInspect: (() => void) | null = null;
+  readonly pruneOptions: unknown[] = [];
 
   private find(list: StubObject[], idOrName: string): StubObject {
     if (this.failWith) throw this.failWith;
@@ -71,6 +100,8 @@ class StubDocker implements DockerClient {
       labels: options.Labels ?? {},
       network: mode,
       networkId: network.id,
+      hostConfig: storedHostConfig(options),
+      mounts: [],
     });
     return { id };
   }
@@ -84,7 +115,8 @@ class StubDocker implements DockerClient {
           Name: `/${c.name}`,
           State: { Status: c.running ? 'running' : 'created', Running: !!c.running },
           Config: { Labels: c.labels, Image: 'img' },
-          HostConfig: { NetworkMode: c.network ?? 'default' },
+          HostConfig: { ...c.hostConfig, NetworkMode: c.network ?? 'default' },
+          Mounts: c.mounts ?? [],
           NetworkSettings: {
             Networks: c.networkId ? { [c.network ?? '']: { NetworkID: c.networkId } } : {},
           },
@@ -146,10 +178,27 @@ class StubDocker implements DockerClient {
     return {
       inspect: async () => {
         const v = this.find(this.volumes, name);
+        this.afterVolumeInspect?.();
         return { Name: v.name, Labels: v.labels } as unknown as Docker.VolumeInspectInfo;
       },
-      remove: async () => void this.changes.push(`remove volume ${name}`),
     };
+  }
+
+  /** Like Docker: deletes every unused volume whose labels match all `label` filters, and reports their names. */
+  async pruneVolumes(options: { filters: { label: string[]; all: ['true'] } }) {
+    if (this.failWith) throw this.failWith;
+    this.pruneOptions.push(options);
+    const matches = (v: StubObject) =>
+      options.filters.label.every((selector) => {
+        const [key = '', value] = selector.split('=');
+        return v.labels?.[key] === value;
+      });
+    const deleted = this.volumes.filter((v) => !v.inUse && matches(v));
+    for (const v of deleted) {
+      this.volumes.splice(this.volumes.indexOf(v), 1);
+      this.changes.push(`remove volume ${v.name}`);
+    }
+    return { VolumesDeleted: deleted.map((v) => v.name) };
   }
 
   async listVolumes(options?: Docker.VolumeListOptions) {
@@ -244,7 +293,7 @@ describe('DockerContainerEngine ownership', () => {
     const { client, engine, instanceId } = setup();
     const labels = ownLabels(instanceId, { app: 'shop', release: 'r1', service: 'web' });
     client.containers.push({ id: 'abc123', name: 'web', labels, running: true });
-    client.volumes.push({ id: 'v', name: 'data', labels });
+    client.volumes.push({ id: 'v', name: 'data', labels: ownVolumeLabels(instanceId, 'data') });
 
     await engine.stopContainer('web');
     await engine.removeContainer('web', { force: true });
@@ -269,8 +318,9 @@ describe('DockerContainerEngine ownership', () => {
       { id: 'n2', name: 'bridge', labels: {} },
     );
     client.volumes.push(
-      { id: 'v1', name: 'mine', labels: mine },
+      { id: 'v1', name: 'mine', labels: ownVolumeLabels(instanceId, 'mine') },
       { id: 'v2', name: 'x', labels: null },
+      { id: 'v3', name: 'unnamed', labels: mine },
     );
     client.images.push(
       { id: 'i1', name: 'mine:1', labels: mine },
@@ -404,6 +454,123 @@ describe('DockerContainerEngine requests', () => {
     await expectEngineError(engine.removeNetwork('n'), 'conflict');
     await expectEngineError(engine.removeNetwork('m'), 'conflict');
     expect(client.changes).toEqual([]);
+  });
+});
+
+describe('DockerContainerEngine volume removal', () => {
+  it('lets Docker delete only the unused volume carrying this installation and volume name', async () => {
+    const { client, engine, instanceId } = setup();
+    client.volumes.push(
+      { id: 'data', name: 'data', labels: ownVolumeLabels(instanceId, 'data') },
+      { id: 'logs', name: 'logs', labels: ownVolumeLabels(instanceId, 'logs') },
+    );
+
+    await engine.removeVolume('data');
+    expect(client.pruneOptions).toEqual([
+      {
+        filters: {
+          label: [`${LABELS.instance}=${instanceId}`, `${LABELS.volume}=data`],
+          all: ['true'],
+        },
+      },
+    ]);
+    expect(client.changes).toEqual(['remove volume data']);
+    expect(client.volumes.map((v) => v.name)).toEqual(['logs']);
+  });
+
+  it('keeps a foreign volume that replaced the checked one before the removal', async () => {
+    const { client, engine, instanceId } = setup();
+    client.volumes.push({ id: 'data', name: 'data', labels: ownVolumeLabels(instanceId, 'data') });
+    const replacement = { id: 'data', name: 'data', labels: { owner: 'someone-else' } };
+    client.afterVolumeInspect = () => {
+      client.volumes.splice(0, client.volumes.length, replacement);
+      client.afterVolumeInspect = null;
+    };
+
+    await expectEngineError(engine.removeVolume('data'), 'not_owned');
+    expect(client.pruneOptions).toHaveLength(1);
+    expect(client.changes).toEqual([]);
+    expect(client.volumes).toEqual([replacement]);
+  });
+
+  it('reports a volume in use as a conflict and keeps it', async () => {
+    const { client, engine, instanceId } = setup();
+    client.volumes.push({
+      id: 'data',
+      name: 'data',
+      labels: ownVolumeLabels(instanceId, 'data'),
+      inUse: true,
+    });
+
+    await expectEngineError(engine.removeVolume('data'), 'conflict');
+    expect(client.changes).toEqual([]);
+  });
+});
+
+describe('DockerContainerEngine start safety', () => {
+  const unsafe: Record<string, (host: Record<string, unknown>, c: StubObject) => void> = {
+    'privileged mode': (host) => (host['Privileged'] = true),
+    'host network': (host, c) => {
+      c.network = 'host';
+    },
+    'a host bind mount': (host) => (host['Binds'] = ['/:/host']),
+    'the Docker socket': (host) =>
+      (host['Mounts'] = [
+        { Type: 'bind', Source: '/var/run/docker.sock', Target: '/var/run/docker.sock' },
+      ]),
+    'a resolved bind mount': (_host, c) => {
+      c.mounts = [{ Type: 'bind', Source: '/etc', Destination: '/host-etc' }];
+    },
+    'volumes of another container': (host) => (host['VolumesFrom'] = ['db']),
+    'a device': (host) => (host['Devices'] = [{ PathOnHost: '/dev/sda' }]),
+    'published ports': (host) => (host['PortBindings'] = { '80/tcp': [{ HostPort: '80' }] }),
+    'all ports published': (host) => (host['PublishAllPorts'] = true),
+    'the host PID namespace': (host) => (host['PidMode'] = 'host'),
+    'the host IPC namespace': (host) => (host['IpcMode'] = 'host'),
+    'the host user namespace': (host) => (host['UsernsMode'] = 'host'),
+    'an added capability': (host) =>
+      (host['CapAdd'] = [...(host['CapAdd'] as string[]), 'CAP_SYS_ADMIN']),
+    'kept capabilities': (host) => (host['CapDrop'] = []),
+    'an unconfined seccomp profile': (host) =>
+      (host['SecurityOpt'] = ['no-new-privileges:true', 'seccomp=unconfined']),
+    'no memory limit': (host) => {
+      host['Memory'] = 0;
+      host['MemorySwap'] = 0;
+    },
+    'unlimited swap': (host) => (host['MemorySwap'] = -1),
+    'no CPU limit': (host) => (host['NanoCpus'] = 0),
+    'no PID limit': (host) => (host['PidsLimit'] = null),
+    'limits above the maximum': (host) => (host['PidsLimit'] = 1_000_000),
+    'another cgroup parent': (host) => (host['CgroupParent'] = '/'),
+    'unrotated logs': (host) => (host['LogConfig'] = { Type: 'json-file', Config: {} }),
+  };
+
+  for (const [name, change] of Object.entries(unsafe)) {
+    it(`never starts an own container with ${name}`, async () => {
+      const { client, engine } = setup();
+      await engine.createNetwork({ app: 'shop', release: 'r1' });
+      const created = await engine.createService(spec);
+      const container = client.containers.find((c) => c.id === created.id);
+      if (!container?.hostConfig) throw new Error('the stub did not store the container');
+      change(container.hostConfig, container);
+      client.changes.length = 0;
+
+      await expectEngineError(engine.startContainer(created.id), 'unsafe_definition');
+      expect(client.changes).toEqual([]);
+    });
+  }
+
+  it('starts an own container whose stored options match the policy', async () => {
+    const { client, engine } = setup();
+    await engine.createNetwork({ app: 'shop', release: 'r1' });
+    const created = await engine.createService(spec);
+    const container = client.containers.find((c) => c.id === created.id);
+    // Anonymous volumes declared by the image live in Docker's storage, not in a host path.
+    if (container) container.mounts = [{ Type: 'volume', Name: 'anonymous', Driver: 'local' }];
+    client.changes.length = 0;
+
+    await engine.startContainer(created.id);
+    expect(client.changes).toEqual([`start ${created.id}`]);
   });
 });
 

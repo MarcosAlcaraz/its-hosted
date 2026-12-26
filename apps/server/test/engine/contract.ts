@@ -5,10 +5,20 @@ import {
   generateInstanceId,
   networkName,
   ownLabels,
+  ownVolumeLabels,
   type ContainerEngine,
   type EngineErrorCode,
   type ServiceSpec,
 } from '../../src/engine/index.js';
+
+export type VolumeLabels = Record<string, string> | ((name: string) => Record<string, string>);
+
+export function resolveVolumeLabels(
+  labels: VolumeLabels | undefined,
+  name: string,
+): Record<string, string> {
+  return typeof labels === 'function' ? labels(name) : (labels ?? {});
+}
 
 /** What a contract run needs from an engine implementation and the host it runs on. */
 export interface EngineFixtures {
@@ -25,8 +35,8 @@ export interface EngineFixtures {
   networkExists(id: string): Promise<boolean>;
   /** Removes a network outside the engine, as another program on the host could. */
   removeHostNetwork(id: string): Promise<void>;
-  /** Creates a volume outside the engine and returns its name. */
-  hostVolume(labels?: Record<string, string>): Promise<string>;
+  /** Creates a volume outside the engine and returns its name. Labels may depend on the name the fixture picks. */
+  hostVolume(labels?: VolumeLabels): Promise<string>;
   volumeExists(name: string): Promise<boolean>;
   /** Creates an image outside the engine (as a build would) and returns its id. */
   hostImage(labels?: Record<string, string>): Promise<string>;
@@ -266,7 +276,9 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
       it('never lists unrelated objects', async () => {
         await engine.createNetwork({ app: 'shop', release: 'r1' });
         const own = await engine.createService(service());
-        const ownVolume = await f.hostVolume(ownLabels(engine.instanceId, { app: 'shop' }));
+        const ownVolume = await f.hostVolume((name) =>
+          ownVolumeLabels(engine.instanceId, name, { app: 'shop' }),
+        );
         const ownImage = await f.hostImage(
           ownLabels(engine.instanceId, { app: 'shop', release: 'r1', service: 'web' }),
         );
@@ -277,6 +289,7 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
         await f.hostNetwork({ labels: ownLabels(otherInstance, { app: 'shop', release: 'r1' }) });
         await f.hostVolume();
         await f.hostVolume(ownLabels(otherInstance));
+        await f.hostVolume(ownLabels(engine.instanceId, { app: 'shop' }));
         await f.hostImage(ownLabels(otherInstance));
 
         expect((await engine.listContainers()).map((c) => c.id)).toEqual([own.id]);
@@ -290,16 +303,19 @@ export function describeEngineContract(name: string, setup: () => Promise<Engine
 
     describe('volumes and images', () => {
       it('removes own volumes and refuses foreign ones', async () => {
-        const own = await f.hostVolume(ownLabels(engine.instanceId, { app: 'shop' }));
+        const own = await f.hostVolume((name) => ownVolumeLabels(engine.instanceId, name));
         const foreign = await f.hostVolume();
-        const other = await f.hostVolume(ownLabels(otherInstance));
+        const other = await f.hostVolume((name) => ownVolumeLabels(otherInstance, name));
+        // The instance label alone is not enough: Docker could not filter the deletion on this volume's name.
+        const unnamed = await f.hostVolume(ownLabels(engine.instanceId, { app: 'shop' }));
+        const misnamed = await f.hostVolume(ownVolumeLabels(engine.instanceId, 'another-volume'));
 
         await engine.removeVolume(own);
         expect(await f.volumeExists(own)).toBe(false);
-        await expectEngineError(engine.removeVolume(foreign), 'not_owned');
-        await expectEngineError(engine.removeVolume(other), 'not_owned');
-        expect(await f.volumeExists(foreign)).toBe(true);
-        expect(await f.volumeExists(other)).toBe(true);
+        for (const name of [foreign, other, unnamed, misnamed]) {
+          await expectEngineError(engine.removeVolume(name), 'not_owned');
+          expect(await f.volumeExists(name)).toBe(true);
+        }
       });
 
       it('removes own images and refuses foreign ones', async () => {

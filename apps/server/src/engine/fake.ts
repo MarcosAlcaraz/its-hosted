@@ -18,6 +18,7 @@ import {
   assertValidInstanceId,
   isOwned,
   isOwnedByRelease,
+  isOwnedVolume,
   labelOrNull,
   matchesFilter,
   ownLabels,
@@ -252,6 +253,14 @@ export class FakeContainerEngine implements ContainerEngine {
 
   async startContainer(idOrName: string): Promise<void> {
     const container = this.owned(this.host.containers, idOrName, 'Container');
+    // Like the Docker engine, which checks the stored options: only containers the policy defined are started.
+    if (!container.definition) {
+      throw new EngineError(
+        'unsafe_definition',
+        `Refused to start container ${idOrName}: it was not created by this installation's policy.`,
+        'Remove the container and create the service again.',
+      );
+    }
     // Like Docker, a container stays bound to the network id it was created on, never to a later one of that name.
     const networkId = container.labels[LABELS.network];
     const network = networkId ? this.host.networks.get(networkId) : undefined;
@@ -291,12 +300,19 @@ export class FakeContainerEngine implements ContainerEngine {
 
   async listVolumes(filter?: LabelFilter): Promise<VolumeSummary[]> {
     return [...this.host.volumes.values()]
-      .filter((volume) => matchesFilter(volume.labels, this.instanceId, filter))
+      .filter(
+        (volume) =>
+          matchesFilter(volume.labels, this.instanceId, filter) &&
+          isOwnedVolume(volume.labels, this.instanceId, volume.name),
+      )
       .map((volume) => ({ name: volume.name, app: volume.labels[LABELS.app] ?? null }));
   }
 
   async removeVolume(name: string): Promise<void> {
-    const volume = this.owned(this.host.volumes, name, 'Volume');
+    const volume = this.host.volumes.get(name);
+    if (!volume) throw new EngineError('not_found', `Volume ${name} does not exist.`);
+    // Like the Docker engine, which deletes a volume only through a prune filtered on these labels.
+    if (!isOwnedVolume(volume.labels, this.instanceId, volume.name)) throw notOwned('Volume', name);
     this.host.volumes.delete(volume.id);
   }
 

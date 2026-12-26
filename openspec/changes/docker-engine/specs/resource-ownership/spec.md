@@ -11,6 +11,10 @@ The engine SHALL list, stop and remove only containers, networks, volumes and im
 - **WHEN** the host runs unrelated containers
 - **THEN** they do not appear in any result
 
+#### Scenario: Replaced volume
+- **WHEN** an own volume is removed and replaced by a volume without this installation's labels after the engine checked it
+- **THEN** the replacement is not deleted and the removal is refused with code `not_owned`
+
 #### Scenario: Image removal
 - **WHEN** an own image is removed
 - **THEN** its untagged parent images are kept

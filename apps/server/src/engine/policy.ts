@@ -186,6 +186,14 @@ export class ContainerPolicy {
     assertSafeDefinition(bound, this.instanceId, this.maximums);
     return bound;
   }
+
+  /**
+   * Checks a container as Docker reports it (`docker inspect`) before it is started, and refuses it with
+   * `unsafe_definition` unless it runs as the policy would have created it. The release network is checked apart.
+   */
+  assertStartable(info: unknown, idOrName: string): void {
+    assertSafeContainer(info, idOrName, this.maximums);
+  }
 }
 
 const RESOURCE_KEYS = ['memoryMiB', 'cpus', 'pids'] as const;
@@ -276,12 +284,7 @@ export function assertSafeDefinition(
   for (const key of Object.keys(host)) {
     if (!ALLOWED_HOST_CONFIG.has(key)) unsafe(`HostConfig.${key} is not allowed`);
   }
-  if (host['Privileged'] !== false) unsafe('privileged mode');
-  if (host['PublishAllPorts'] !== false) unsafe('published ports');
-  if (!isRecord(host['PortBindings']) || Object.keys(host['PortBindings']).length > 0) {
-    unsafe('published ports');
-  }
-  if (host['IpcMode'] !== 'private') unsafe('the IPC namespace must be private');
+  if (!isRecord(host['PortBindings'])) unsafe('published ports');
 
   // Before binding, the definition names its release network; after binding, it names the network id it was checked
   // against, and the network label must carry that same id.
@@ -299,14 +302,46 @@ export function assertSafeDefinition(
     unsafe('the container must join its release network only');
   }
 
+  checkHostConfig(host, maximums, unsafe);
+}
+
+type Refuse = (reason: string) => never;
+
+/** Docker reports added capabilities with a `CAP_` prefix; the policy writes them without it. */
+function capabilityName(value: unknown): string {
+  return typeof value === 'string' ? value.toUpperCase().replace(/^CAP_/, '') : '';
+}
+
+function isEmpty(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (isRecord(value)) return Object.keys(value).length === 0;
+  return false;
+}
+
+/**
+ * The host options shared by a definition and an inspected container: no privileged mode or published ports, a
+ * private IPC namespace, the reduced capability list, `no-new-privileges`, resource limits within the maximum and
+ * rotated logs.
+ */
+function checkHostConfig(
+  host: Record<string, unknown>,
+  maximums: Readonly<ResourceLimits>,
+  refuse: Refuse,
+): void {
+  if (host['Privileged'] !== false) refuse('privileged mode');
+  if (host['PublishAllPorts'] !== false) refuse('published ports');
+  if (!isEmpty(host['PortBindings'])) refuse('published ports');
+  if (host['IpcMode'] !== 'private') refuse('the IPC namespace must be private');
+
   const capDrop = host['CapDrop'];
   if (!Array.isArray(capDrop) || !capDrop.includes('ALL'))
-    unsafe('all capabilities must be dropped');
-  const capAdd = host['CapAdd'];
-  if (!Array.isArray(capAdd)) unsafe('CapAdd must be a list');
+    refuse('all capabilities must be dropped');
+  const capAdd = host['CapAdd'] ?? [];
+  if (!Array.isArray(capAdd)) refuse('CapAdd must be a list');
   for (const capability of capAdd) {
-    if (!(ALLOWED_CAPABILITIES as readonly unknown[]).includes(capability)) {
-      unsafe(`capability ${String(capability)} is not allowed`);
+    if (!(ALLOWED_CAPABILITIES as readonly string[]).includes(capabilityName(capability))) {
+      refuse(`capability ${String(capability)} is not allowed`);
     }
   }
   const securityOpt = host['SecurityOpt'];
@@ -315,21 +350,21 @@ export function assertSafeDefinition(
     securityOpt.length !== 1 ||
     securityOpt[0] !== NO_NEW_PRIVILEGES
   ) {
-    unsafe('security options must be exactly no-new-privileges');
+    refuse('security options must be exactly no-new-privileges');
   }
 
   const memory = host['Memory'];
   const nanoCpus = host['NanoCpus'];
   const pids = host['PidsLimit'];
   if (typeof memory !== 'number' || memory <= 0 || memory > maximums.memoryMiB * MIB) {
-    unsafe('the memory limit is missing or too high');
+    refuse('the memory limit is missing or too high');
   }
-  if (host['MemorySwap'] !== memory) unsafe('swap must not exceed the memory limit');
+  if (host['MemorySwap'] !== memory) refuse('swap must not exceed the memory limit');
   if (typeof nanoCpus !== 'number' || nanoCpus <= 0 || nanoCpus > maximums.cpus * NANO) {
-    unsafe('the CPU limit is missing or too high');
+    refuse('the CPU limit is missing or too high');
   }
   if (typeof pids !== 'number' || pids <= 0 || pids > maximums.pids) {
-    unsafe('the PID limit is missing or too high');
+    refuse('the PID limit is missing or too high');
   }
 
   const log = host['LogConfig'];
@@ -341,6 +376,60 @@ export function assertSafeDefinition(
     typeof logConfig['max-size'] !== 'string' ||
     typeof logConfig['max-file'] !== 'string'
   ) {
-    unsafe('logs must be rotated');
+    refuse('logs must be rotated');
   }
+}
+
+/**
+ * Host options the policy never sets. Docker reports them empty for a container the policy created; any value can
+ * reach the host (mounts, devices, namespaces) or escape the limits (cgroup parent).
+ */
+const MUST_BE_EMPTY = [
+  ['Binds', 'host mounts'],
+  ['Mounts', 'mounts'],
+  ['VolumesFrom', 'volumes of other containers'],
+  ['Tmpfs', 'tmpfs mounts'],
+  ['Devices', 'devices'],
+  ['DeviceRequests', 'devices'],
+  ['DeviceCgroupRules', 'devices'],
+  ['PidMode', 'a shared PID namespace'],
+  ['UTSMode', 'a shared UTS namespace'],
+  ['UsernsMode', 'a shared user namespace'],
+  ['CgroupParent', 'another cgroup parent'],
+  ['Sysctls', 'kernel parameters'],
+  ['VolumeDriver', 'a volume driver'],
+] as const;
+
+/**
+ * Checks a container as Docker stored it before it is started. Ownership labels prove nothing about how a container
+ * runs, so this refuses any option the policy would not have produced. The network is checked by the engine, against
+ * the network the container was created on.
+ */
+export function assertSafeContainer(
+  info: unknown,
+  idOrName: string,
+  maximums: Readonly<ResourceLimits> = DEFAULT_MAXIMUMS,
+): void {
+  const refuse: Refuse = (reason) => {
+    throw new EngineError(
+      'unsafe_definition',
+      `Refused to start container ${idOrName}: ${reason}.`,
+      'Remove the container and create the service again.',
+    );
+  };
+  if (!isRecord(info)) refuse('Docker did not describe it');
+  const host = info['HostConfig'];
+  if (!isRecord(host)) refuse('HostConfig is missing');
+  if (host['NetworkMode'] === 'host') refuse('host network');
+  for (const [key, reason] of MUST_BE_EMPTY) {
+    if (!isEmpty(host[key])) refuse(reason);
+  }
+  // Mounts as Docker resolved them. Only anonymous volumes declared by the image may appear; they live in Docker's
+  // own storage, never in a host path.
+  const mounts = info['Mounts'] ?? [];
+  if (!Array.isArray(mounts)) refuse('mounts');
+  for (const mount of mounts) {
+    if (!isRecord(mount) || mount['Type'] !== 'volume') refuse('host mounts');
+  }
+  checkHostConfig(host, maximums, refuse);
 }

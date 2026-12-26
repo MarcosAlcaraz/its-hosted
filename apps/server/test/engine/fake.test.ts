@@ -6,7 +6,7 @@ import {
   generateInstanceId,
   ownLabels,
 } from '../../src/engine/index.js';
-import { describeEngineContract, expectEngineError } from './contract.js';
+import { describeEngineContract, expectEngineError, resolveVolumeLabels } from './contract.js';
 
 describeEngineContract('fake', async () => {
   const host = new FakeDockerHost();
@@ -20,7 +20,10 @@ describeEngineContract('fake', async () => {
     hostNetwork: async (options) => host.addNetwork(options),
     networkExists: async (id) => host.hasNetwork(id),
     removeHostNetwork: async (id) => void host.networks.delete(id),
-    hostVolume: async (labels) => host.addVolume(labels ? { labels } : {}),
+    hostVolume: async (labels) => {
+      const name = `host-volume-${generateInstanceId()}`;
+      return host.addVolume({ name, labels: resolveVolumeLabels(labels, name) });
+    },
     volumeExists: async (name) => host.hasVolume(name),
     hostImage: async (labels) => host.addImage(labels ? { labels } : {}),
     imageExists: async (id) => host.hasImage(id),

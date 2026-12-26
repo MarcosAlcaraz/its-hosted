@@ -7,7 +7,12 @@ import {
   containerName,
   generateInstanceId,
 } from '../../src/engine/index.js';
-import { describeEngineContract, expectEngineError, type EngineFixtures } from './contract.js';
+import {
+  describeEngineContract,
+  expectEngineError,
+  resolveVolumeLabels,
+  type EngineFixtures,
+} from './contract.js';
 
 // Runs only under `pnpm test:docker`, on a disposable engine (see test/docker/guard.ts).
 const IMAGE = 'busybox:1.37';
@@ -116,9 +121,9 @@ describeEngineContract('docker', async (): Promise<EngineFixtures> => {
     removeHostNetwork: async (id) => {
       await docker.getNetwork(id).remove();
     },
-    hostVolume: async (labels = {}) => {
+    hostVolume: async (labels) => {
       const name = `its-hosted-test-${suffix()}`;
-      await docker.createVolume({ Name: name, Labels: labels });
+      await docker.createVolume({ Name: name, Labels: resolveVolumeLabels(labels, name) });
       host.volumes.add(name);
       return name;
     },

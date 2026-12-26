@@ -11,6 +11,10 @@ Every app container MUST run without privileged mode, host network, host PID or 
 - **WHEN** a service asks for more memory than the server allows per service
 - **THEN** creation is refused with code `limit_exceeded` and no container exists
 
+#### Scenario: Unsafe container at start
+- **WHEN** a start is requested for a container that carries this installation's labels but whose stored configuration has privileged mode, a host mount, a device, a published port, a host namespace, an added capability or a missing limit
+- **THEN** the start is refused with code `unsafe_definition` and the container is not started
+
 ### Requirement: Bounded logs
 App container logs SHALL be rotated so that they cannot fill the disk.
 
