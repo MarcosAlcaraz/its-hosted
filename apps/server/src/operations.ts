@@ -1,0 +1,98 @@
+import { randomBytes } from 'node:crypto';
+import type { Operation } from '@its-hosted/contracts';
+import type { Clock } from './clock.js';
+import { ApiError } from './errors.js';
+import type { Store } from './store/store.js';
+import type { OperationRecord } from './store/operations.js';
+
+export function newOperationId(): string {
+  return `op_${randomBytes(16).toString('hex')}`;
+}
+
+export function toOperation(record: OperationRecord): Operation {
+  const operation: Operation = {
+    id: record.id,
+    kind: record.kind,
+    target: record.target,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+  if (record.status === 'failed') {
+    operation.error = {
+      code: record.errorCode ?? 'internal',
+      message: record.errorMessage ?? 'The operation failed.',
+    };
+  }
+  if (record.result !== undefined) operation.result = record.result;
+  return operation;
+}
+
+/**
+ * Runs long work in the background and keeps its state in the store, so a client can read the
+ * result after reconnecting. The work's result must not contain secret values.
+ */
+export class OperationRunner {
+  readonly #store: Store;
+  readonly #clock: Clock;
+  readonly #onUnexpectedError: (error: unknown) => void;
+
+  constructor(store: Store, clock: Clock, onUnexpectedError: (error: unknown) => void = () => {}) {
+    this.#store = store;
+    this.#clock = clock;
+    this.#onUnexpectedError = onUnexpectedError;
+  }
+
+  get(id: string): Operation | undefined {
+    const record = this.#store.operations.get(id);
+    return record === undefined ? undefined : toOperation(record);
+  }
+
+  /** Marks what the previous process left unfinished as failed with `interrupted`. */
+  interruptUnfinished(): number {
+    return this.#store.operations.interruptUnfinished(this.#now());
+  }
+
+  /** Stores a queued operation and starts `work`. `done` settles when the work has finished. */
+  start(
+    input: { kind: string; target: string; createdBy: string | null },
+    work: () => Promise<unknown>,
+  ): { operation: Operation; done: Promise<void> } {
+    const id = newOperationId();
+    this.#store.operations.insert({ id, ...input, createdAt: this.#now() });
+    const operation = this.get(id);
+    if (operation === undefined) throw new Error(`Operation ${id} was not stored.`);
+    const done = this.#run(id, work);
+    return { operation, done };
+  }
+
+  async #run(id: string, work: () => Promise<unknown>): Promise<void> {
+    await Promise.resolve();
+    try {
+      this.#store.operations.update(id, { status: 'running', updatedAt: this.#now() });
+      const result = await work();
+      this.#store.operations.update(id, {
+        status: 'succeeded',
+        updatedAt: this.#now(),
+        ...(result === undefined ? {} : { result }),
+      });
+    } catch (error) {
+      const known = error instanceof ApiError;
+      if (!known) this.#onUnexpectedError(error);
+      try {
+        this.#store.operations.update(id, {
+          status: 'failed',
+          updatedAt: this.#now(),
+          errorCode: known ? error.code : 'internal',
+          errorMessage: known ? error.message : 'The operation failed.',
+        });
+      } catch (storeError) {
+        this.#onUnexpectedError(storeError);
+      }
+    }
+  }
+
+  #now(): string {
+    return this.#clock.now().toISOString();
+  }
+}

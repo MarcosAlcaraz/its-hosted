@@ -1,0 +1,76 @@
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it } from 'vitest';
+import { MIGRATIONS, type Migration } from '../src/store/migrations.js';
+import { Store, StoreError } from '../src/store/store.js';
+import { tempDir } from './helpers.js';
+
+const TIME = '2026-01-01T00:00:00.000Z';
+
+function tables(path: string): string[] {
+  const db = new DatabaseSync(path, { readOnly: true });
+  const rows = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+    .all() as { name: string }[];
+  db.close();
+  return rows.map((row) => row.name);
+}
+
+describe('Store', () => {
+  it('creates an empty database with every migration applied, in WAL mode', () => {
+    const path = join(tempDir(), 'new.db');
+    const store = Store.open(path);
+
+    expect(store.schemaVersion).toBe(MIGRATIONS.length);
+    expect(store.tokens.list()).toEqual([]);
+    store.close();
+    expect(tables(path)).toEqual(['audit_log', 'operations', 'tokens']);
+    const db = new DatabaseSync(path, { readOnly: true });
+    expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
+    db.close();
+  });
+
+  it('opens an existing database, keeps its data and applies only new migrations', () => {
+    const path = join(tempDir(), 'existing.db');
+    const first = Store.open(path);
+    first.tokens.insert({ name: 'laptop', scope: 'read', hash: 'a'.repeat(64), createdAt: TIME });
+    first.close();
+
+    const next: Migration = {
+      version: MIGRATIONS.length + 1,
+      name: 'add notes',
+      sql: 'CREATE TABLE notes (id INTEGER PRIMARY KEY) STRICT;',
+    };
+    const reopened = Store.open(path, { migrations: [...MIGRATIONS, next] });
+
+    expect(reopened.schemaVersion).toBe(MIGRATIONS.length + 1);
+    expect(reopened.tokens.list().map((t) => t.name)).toEqual(['laptop']);
+    reopened.close();
+    expect(tables(path)).toContain('notes');
+  });
+
+  it('rolls back a failing migration', () => {
+    const path = join(tempDir(), 'broken.db');
+    Store.open(path).close();
+    const broken: Migration = {
+      version: MIGRATIONS.length + 1,
+      name: 'broken',
+      sql: 'CREATE TABLE half (id INTEGER); SELECT * FROM missing_table;',
+    };
+
+    expect(() => Store.open(path, { migrations: [...MIGRATIONS, broken] })).toThrow(StoreError);
+    expect(tables(path)).not.toContain('half');
+    const store = Store.open(path);
+    expect(store.schemaVersion).toBe(MIGRATIONS.length);
+    store.close();
+  });
+
+  it('refuses a database written by a newer server', () => {
+    const path = join(tempDir(), 'newer.db');
+    const db = new DatabaseSync(path);
+    db.exec(`PRAGMA user_version = ${MIGRATIONS.length + 1}`);
+    db.close();
+
+    expect(() => Store.open(path)).toThrow(/newer than this server/);
+  });
+});
