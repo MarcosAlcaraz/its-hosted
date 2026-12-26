@@ -20,4 +20,4 @@ Deploying must work from a local folder, without a git remote or a registry, and
 - `server-core`
 
 ## Impact
-`packages/contracts`, new `packages/packer`, `apps/server/src/sources`.
+`packages/contracts`, `packages/packer`, `apps/server/src/sources`.

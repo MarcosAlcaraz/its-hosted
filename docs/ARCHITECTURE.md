@@ -18,6 +18,7 @@ TypeScript on Node.js 24, pnpm workspace, Fastify, zod, `node:sqlite`, dockerode
 | Path | Content |
 |---|---|
 | `packages/contracts` | zod schemas shared by server, MCP client and panel, including `its-hosted.yaml` |
+| `packages/packer` | File selection and archives for uploads |
 | `apps/server` | API, state, Docker engine, builds, routing, releases, admin CLI |
 | `apps/mcp` | `its-hosted` command: MCP over stdio, packing, SSH tunnel |
 | `apps/panel` | Web panel (milestone 2) |
