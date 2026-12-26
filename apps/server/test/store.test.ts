@@ -30,6 +30,7 @@ describe('Store', () => {
       'gateway_routes',
       'installation',
       'operations',
+      'sources',
       'tokens',
     ]);
     const db = new DatabaseSync(path, { readOnly: true });

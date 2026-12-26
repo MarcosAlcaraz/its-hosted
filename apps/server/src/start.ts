@@ -19,6 +19,8 @@ import { hostSystem, type SystemInfo } from './system.js';
 import { readVersion } from './version.js';
 
 export const DATABASE_FILE = 'its-hosted.db';
+/** Uploaded sources, one folder each, inside the data directory. */
+export const SOURCES_DIR = 'sources';
 
 /** Creates the data directory (owner only). */
 function ensureDataDir(dataDir: string): void {
@@ -103,6 +105,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       clock,
       system: options.system ?? hostSystem(config.dataDir),
       version: readVersion(),
+      sources: { dir: join(config.dataDir, SOURCES_DIR), limits: config.sources },
       ...(options.log === true
         ? {
             log: {

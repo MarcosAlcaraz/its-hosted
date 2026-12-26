@@ -12,6 +12,8 @@ export const ERROR_CODES = [
   'interrupted',
   'no_free_port',
   'internal',
+  'invalid_archive',
+  'source_too_large',
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);

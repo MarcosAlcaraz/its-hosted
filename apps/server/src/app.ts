@@ -11,6 +11,8 @@ import { OperationRunner } from './operations.js';
 import { describeIssue } from './redact.js';
 import { operationRoutes } from './routes/operations.js';
 import { serverRoutes } from './routes/server.js';
+import { sourceRoutes } from './sources/routes.js';
+import { SourceService, type SourceServiceOptions } from './sources/service.js';
 import type { Store } from './store/store.js';
 import type { SystemInfo } from './system.js';
 import { TokenService, type AuthContext } from './tokens.js';
@@ -38,6 +40,8 @@ export interface ServerContext {
   tokens: TokenService;
   operations: OperationRunner;
   system: SystemInfo;
+  /** Uploaded sources. Absent when the app was built without a sources folder. */
+  sources: SourceService | undefined;
   version: string;
   /** When this process started, for the uptime. */
   startedAt: Date;
@@ -63,6 +67,8 @@ export interface AppOptions {
   privatePorts?: PortRange;
   /** The gateway. The app stops it when it closes. */
   gateway?: Gateway | null;
+  /** Enables `POST /v1/sources`, storing sources in `dir`. `rename` is for tests. */
+  sources?: Pick<SourceServiceOptions, 'dir' | 'limits' | 'rename'>;
 }
 
 const BUILT_IN_ROUTES: readonly RouteModule[] = [serverRoutes, operationRoutes];
@@ -81,6 +87,16 @@ export function buildApp(options: AppOptions): FastifyInstance {
       app.log.error({ operationId, error: describeError(error) }, 'operation failed'),
     ),
     system: options.system,
+    sources:
+      options.sources === undefined
+        ? undefined
+        : new SourceService({
+            store: options.store,
+            clock: options.clock,
+            ...options.sources,
+            onUnexpectedError: (error) =>
+              app.log.error({ error: describeError(error) }, 'source cleanup failed'),
+          }),
     version: options.version,
     startedAt: options.clock.now(),
     ports: new PortAllocator(options.store, options.clock, options.privatePorts),
@@ -91,6 +107,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
   app.addHook('onClose', async () => {
     await Promise.all([context.operations.stop(), context.gateway?.stop()]);
   });
+  const sources = context.sources;
+  if (sources !== undefined) {
+    app.addHook('onReady', () => sources.start());
+    // Before the server waits for open requests, so a slow upload does not hold the shutdown.
+    app.addHook('preClose', () => sources.stop());
+  }
 
   installErrorHandlers(app);
   app.decorateRequest('auth', null);
@@ -106,7 +128,9 @@ export function buildApp(options: AppOptions): FastifyInstance {
       installAudit(v1, context);
       // Its own handler, so unknown routes also need a token and leave an audit record.
       v1.setNotFoundHandler(notFound);
-      for (const routes of [...BUILT_IN_ROUTES, ...(options.routes ?? [])]) routes(v1, context);
+      const builtIn =
+        sources === undefined ? BUILT_IN_ROUTES : [...BUILT_IN_ROUTES, sourceRoutes(sources)];
+      for (const routes of [...builtIn, ...(options.routes ?? [])]) routes(v1, context);
     },
     { prefix: '/v1' },
   );

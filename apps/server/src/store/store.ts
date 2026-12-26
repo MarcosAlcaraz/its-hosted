@@ -4,6 +4,7 @@ import { InstallationRepository } from './installation.js';
 import { MIGRATIONS, type Migration } from './migrations.js';
 import { OperationRepository } from './operations.js';
 import { RoutingRepository } from './routing.js';
+import { SourceRepository } from './sources.js';
 import { TokenRepository } from './tokens.js';
 
 export class StoreError extends Error {
@@ -31,6 +32,7 @@ export class Store {
   readonly operations: OperationRepository;
   readonly routing: RoutingRepository;
   readonly installation: InstallationRepository;
+  readonly sources: SourceRepository;
   readonly #db: DatabaseSync;
 
   private constructor(db: DatabaseSync) {
@@ -40,6 +42,7 @@ export class Store {
     this.operations = new OperationRepository(db);
     this.routing = new RoutingRepository(db);
     this.installation = new InstallationRepository(db);
+    this.sources = new SourceRepository(db);
   }
 
   /** Opens or creates the database at `path` (or `:memory:`) and applies pending migrations. */

@@ -56,6 +56,22 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 2,
+    name: 'sources',
+    sql: `
+      CREATE TABLE sources (
+        id TEXT PRIMARY KEY,
+        digest TEXT NOT NULL,
+        file_count INTEGER NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX sources_last_used ON sources (last_used_at);
+    `,
+  },
+  {
+    version: 3,
     name: 'gateway routing',
     sql: `
       -- A private port belongs to its app until the app is deleted.
@@ -78,7 +94,7 @@ export const MIGRATIONS: readonly Migration[] = [
     `,
   },
   {
-    version: 3,
+    version: 4,
     name: 'installation',
     sql: `
       -- One row: the id in the labels of every Docker object of this installation. Set at the first start, never changed.

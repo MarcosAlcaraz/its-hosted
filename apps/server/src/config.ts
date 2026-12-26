@@ -66,6 +66,23 @@ const portRange = z.string().transform((value, context) => {
   return range;
 });
 
+const count = (fallback: number) =>
+  z
+    .string()
+    .regex(/^\d{1,15}$/, { error: 'expected a positive integer' })
+    .transform(Number)
+    .refine((value) => value >= 1, { error: 'expected a positive integer' })
+    .default(fallback);
+
+const MIB = 1024 * 1024;
+
+/** Defaults for uploaded sources. */
+export const DEFAULT_SOURCE_LIMITS = Object.freeze({
+  maxUploadBytes: 500 * MIB,
+  maxExtractedBytes: 2048 * MIB,
+  maxFiles: 50_000,
+});
+
 const ConfigSchema = z.object({
   ITS_HOSTED_API_HOST: ip.default('127.0.0.1'),
   ITS_HOSTED_API_PORT: port.default(8470),
@@ -92,6 +109,9 @@ const ConfigSchema = z.object({
   // Where the private ports are published, and the edge network. They decide which clients the gateway refuses.
   ITS_HOSTED_PRIVATE_BIND: privateBindAddress.default('127.0.0.1'),
   ITS_HOSTED_EDGE_SUBNET: subnet.default('10.237.10.0/24'),
+  ITS_HOSTED_SOURCE_MAX_BYTES: count(DEFAULT_SOURCE_LIMITS.maxUploadBytes),
+  ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES: count(DEFAULT_SOURCE_LIMITS.maxExtractedBytes),
+  ITS_HOSTED_SOURCE_MAX_FILES: count(DEFAULT_SOURCE_LIMITS.maxFiles),
 });
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -103,6 +123,17 @@ export interface Config {
   privatePorts: PortRange;
   /** `null` when no gateway is configured. */
   gateway: GatewaySettings | null;
+  sources: SourceLimits;
+}
+
+/** Limits for one uploaded archive. */
+export interface SourceLimits {
+  /** Compressed size of the upload. */
+  maxUploadBytes: number;
+  /** Sum of the extracted file sizes. */
+  maxExtractedBytes: number;
+  /** Files and folders in the archive. */
+  maxFiles: number;
 }
 
 export interface ConfigIssue {
@@ -170,5 +201,10 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
               ? {}
               : { container: values.ITS_HOSTED_GATEWAY_CONTAINER }),
           },
+    sources: {
+      maxUploadBytes: values.ITS_HOSTED_SOURCE_MAX_BYTES,
+      maxExtractedBytes: values.ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES,
+      maxFiles: values.ITS_HOSTED_SOURCE_MAX_FILES,
+    },
   };
 }
