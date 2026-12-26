@@ -13,6 +13,10 @@ export const ERROR_CODES = [
   'internal',
   'invalid_archive',
   'source_too_large',
+  'invalid_manifest',
+  'build_failed',
+  'build_timeout',
+  'low_disk',
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);

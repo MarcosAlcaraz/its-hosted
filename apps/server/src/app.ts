@@ -2,6 +2,8 @@ import { scopeAllows, type Scope } from '@its-hosted/contracts';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { z } from 'zod';
 import { installAudit, isRead } from './audit.js';
+import { buildRoutes } from './builds/routes.js';
+import { BuildService, type BuildServiceOptions } from './builds/service.js';
 import type { Clock } from './clock.js';
 import { ApiError, installErrorHandlers, notFound } from './errors.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
@@ -40,6 +42,8 @@ export interface ServerContext {
   system: SystemInfo;
   /** Uploaded sources. Absent when the app was built without a sources folder. */
   sources: SourceService | undefined;
+  /** The build queue. Absent when the app was built without sources or a builder. */
+  builds: BuildService | undefined;
   version: string;
   /** When this process started, for the uptime. */
   startedAt: Date;
@@ -59,6 +63,8 @@ export interface AppOptions {
   routes?: readonly RouteModule[];
   /** Enables `POST /v1/sources`, storing sources in `dir`. `rename` is for tests. */
   sources?: Pick<SourceServiceOptions, 'dir' | 'limits' | 'rename'>;
+  /** Enables the build queue and `GET /v1/builds/:id[/log]`. Needs `sources`. */
+  builds?: Pick<BuildServiceOptions, 'builder' | 'instanceId' | 'settings'>;
 }
 
 const BUILT_IN_ROUTES: readonly RouteModule[] = [serverRoutes, operationRoutes];
@@ -87,9 +93,23 @@ export function buildApp(options: AppOptions): FastifyInstance {
             onUnexpectedError: (error) =>
               app.log.error({ error: describeError(error) }, 'source cleanup failed'),
           }),
+    builds: undefined,
     version: options.version,
     startedAt: options.clock.now(),
   };
+  if (options.builds !== undefined) {
+    const sourceService = context.sources;
+    if (sourceService === undefined) throw new Error('Builds need sources.');
+    context.builds = new BuildService({
+      store: options.store,
+      clock: options.clock,
+      system: options.system,
+      sourcePath: (id) => sourceService.pathOf(id),
+      ...options.builds,
+      onUnexpectedError: (error) =>
+        app.log.error({ error: describeError(error) }, 'build failed unexpectedly'),
+    });
+  }
 
   // Closing the app waits for running work, so the store and the server lock outlive it.
   app.addHook('onClose', () => context.operations.stop());
@@ -98,6 +118,12 @@ export function buildApp(options: AppOptions): FastifyInstance {
     app.addHook('onReady', () => sources.start());
     // Before the server waits for open requests, so a slow upload does not hold the shutdown.
     app.addHook('preClose', () => sources.stop());
+  }
+  const builds = context.builds;
+  if (builds !== undefined) {
+    app.addHook('onReady', async () => builds.start());
+    // Running builds end before the operations that wait for them and before the store closes.
+    app.addHook('preClose', () => builds.stop());
   }
 
   installErrorHandlers(app);
@@ -114,8 +140,11 @@ export function buildApp(options: AppOptions): FastifyInstance {
       installAudit(v1, context);
       // Its own handler, so unknown routes also need a token and leave an audit record.
       v1.setNotFoundHandler(notFound);
-      const builtIn =
-        sources === undefined ? BUILT_IN_ROUTES : [...BUILT_IN_ROUTES, sourceRoutes(sources)];
+      const builtIn = [
+        ...BUILT_IN_ROUTES,
+        ...(sources === undefined ? [] : [sourceRoutes(sources)]),
+        ...(builds === undefined ? [] : [buildRoutes(builds)]),
+      ];
       for (const routes of [...builtIn, ...(options.routes ?? [])]) routes(v1, context);
     },
     { prefix: '/v1' },

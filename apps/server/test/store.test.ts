@@ -24,7 +24,15 @@ describe('Store', () => {
     expect(store.schemaVersion).toBe(MIGRATIONS.length);
     expect(store.tokens.list()).toEqual([]);
     store.close();
-    expect(tables(path)).toEqual(['audit_log', 'operations', 'sources', 'tokens']);
+    expect(tables(path)).toEqual([
+      'audit_log',
+      'build_logs',
+      'builds',
+      'operations',
+      'settings',
+      'sources',
+      'tokens',
+    ]);
     const db = new DatabaseSync(path, { readOnly: true });
     expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
     db.close();

@@ -2,8 +2,11 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, type RouteModule } from './app.js';
+import type { Builder } from './builds/builder.js';
+import { BuildxBuilder } from './builds/buildx.js';
 import { systemClock, type Clock } from './clock.js';
 import { ConfigError, loadConfig, type Config } from './config.js';
+import { generateInstanceId } from './engine/labels.js';
 import { ServerLock, ServerLockedError } from './lock.js';
 import { unexpectedFailure, type LogStream } from './logging.js';
 import { Store } from './store/store.js';
@@ -13,6 +16,9 @@ import { readVersion } from './version.js';
 export const DATABASE_FILE = 'its-hosted.db';
 /** Uploaded sources, one folder each, inside the data directory. */
 export const SOURCES_DIR = 'sources';
+/** The setting that holds the random id of this installation, created at the first start. */
+export const INSTANCE_ID_SETTING = 'instance_id';
+const MIB = 1024 * 1024;
 
 /** Creates the data directory (owner only). */
 function ensureDataDir(dataDir: string): void {
@@ -33,6 +39,8 @@ export interface PrepareOptions {
   log?: boolean;
   /** Where log lines go when `log` is on. Defaults to standard output. */
   logStream?: LogStream;
+  /** Replaces `docker buildx`. For tests. */
+  builder?: (instanceId: string) => Builder;
 }
 
 export interface PreparedServer {
@@ -54,12 +62,36 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
   try {
     store = openDataStore(config.dataDir);
     store.operations.interruptUnfinished(clock.now().toISOString());
+    const opened = store;
+    const instanceId = store.transaction(() =>
+      opened.settings.getOrCreate(INSTANCE_ID_SETTING, generateInstanceId),
+    );
+    const builds = config.builds;
+    const builder =
+      options.builder?.(instanceId) ??
+      new BuildxBuilder({
+        instanceId,
+        limits: {
+          cpus: builds.cpus,
+          memoryMiB: builds.memoryMiB,
+          timeoutMs: builds.timeoutSeconds * 1000,
+          cacheMaxBytes: builds.cacheMaxMiB * MIB,
+        },
+      });
     const app = buildApp({
       store,
       clock,
       system: options.system ?? hostSystem(config.dataDir),
       version: readVersion(),
       sources: { dir: join(config.dataDir, SOURCES_DIR), limits: config.sources },
+      builds: {
+        builder,
+        instanceId,
+        settings: {
+          concurrency: builds.concurrency,
+          minFreeDiskBytes: builds.minFreeDiskMiB * MIB,
+        },
+      },
       ...(options.log === true
         ? {
             log: {
@@ -70,7 +102,6 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
         : {}),
       ...(options.routes === undefined ? {} : { routes: options.routes }),
     });
-    const opened = store;
     return {
       app,
       store: opened,

@@ -70,4 +70,46 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX sources_last_used ON sources (last_used_at);
     `,
   },
+  {
+    version: 3,
+    name: 'builds',
+    sql: `
+      CREATE TABLE settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE builds (
+        id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL UNIQUE,
+        app TEXT NOT NULL,
+        release TEXT NOT NULL,
+        service TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        context TEXT NOT NULL,
+        dockerfile TEXT NOT NULL,
+        image TEXT NOT NULL,
+        status TEXT NOT NULL
+          CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+        image_id TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT,
+        error_message TEXT,
+        failure TEXT,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT
+      ) STRICT;
+      CREATE INDEX builds_unfinished ON builds (status, seq)
+        WHERE status IN ('queued', 'running');
+      CREATE INDEX builds_release ON builds (app, release);
+
+      CREATE TABLE build_logs (
+        build_id TEXT PRIMARY KEY REFERENCES builds (id) ON DELETE CASCADE,
+        text TEXT NOT NULL,
+        omitted_bytes INTEGER NOT NULL
+      ) STRICT;
+    `,
+  },
 ];
