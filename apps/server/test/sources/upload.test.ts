@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { SourceUploadedSchema, type ErrorBody } from '@its-hosted/contracts';
 import { describe, expect, it } from 'vitest';
 import type { SourceLimits } from '../../src/config.js';
+import { MAX_PATH_BYTES } from '../../src/sources/extract.js';
 import { tempDir, testServer } from '../helpers.js';
 import { archiveOf, type TestEntry } from './archive.js';
 
@@ -238,6 +239,25 @@ describe('POST /v1/sources', () => {
     // Only the accepted source is left: the refused one created nothing that stayed.
     expect(store.sources.ids()).toEqual([kept]);
     expect(contents().filter((name) => !name.startsWith(`${kept}`))).toEqual([]);
+  });
+
+  it('refuses overlong and overdeep paths before building their folders', async () => {
+    const { upload, contents, store } = setup({ ...LIMITS, maxFiles: 5 });
+    // A PAX path of 30 000 short parts: refused on its length, before it is split.
+    const long = await upload(archiveOf([{ path: `${'a/'.repeat(30_000)}f.txt`, body: 'x' }]));
+    expect(long.statusCode).toBe(400);
+    const error = errorOf(long.body);
+    expect(error).toMatchObject({ code: 'invalid_archive' });
+    expect(error.message).toContain(`${MAX_PATH_BYTES} bytes`);
+    expect(error.message).not.toContain('a/a/');
+
+    // Short enough, but 2 000 folders deep: refused on the file budget before any folder is made.
+    const deep = await upload(archiveOf([{ path: `${'a/'.repeat(2_000)}f.txt`, body: 'x' }]));
+    expect(deep.statusCode).toBe(413);
+    expect(errorOf(deep.body).code).toBe('source_too_large');
+
+    expect(contents()).toEqual([]);
+    expect(store.sources.ids()).toEqual([]);
   });
 
   it('needs the deploy scope and the gzip media type', async () => {

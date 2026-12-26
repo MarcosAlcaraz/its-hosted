@@ -33,6 +33,8 @@ const MAX_META_ENTRY = 64 * 1024;
 const ENTRY_OVERHEAD = 4 * 1024;
 const END_OVERHEAD = 1024 * 1024;
 const MAX_NAME_BYTES = 255;
+/** Linux's `PATH_MAX` less its final NUL. A longer path cannot be created, so it is not split. */
+export const MAX_PATH_BYTES = 4095;
 
 const FILE_TYPES = new Set(['File', 'OldFile']);
 const LINK_TYPES = new Set(['Link', 'SymbolicLink']);
@@ -161,6 +163,10 @@ class EntryWriter {
           : 'The archive contains an entry that is not a regular file or folder.',
       );
     }
+    // Checked before the path is split, so a long PAX path costs no more than its own length.
+    if (Buffer.byteLength(entry.path) > MAX_PATH_BYTES) {
+      throw invalid(`The archive contains a path longer than ${MAX_PATH_BYTES} bytes.`);
+    }
     const path = confinedPath(entry.path);
     if (path === undefined) {
       throw invalid('The archive contains an absolute path or a path that leaves its folder.');
@@ -176,14 +182,26 @@ class EntryWriter {
     }
 
     // Every folder the entry needs counts as one of the files and folders, named or not, and is
-    // counted before anything is created.
+    // counted before anything is created. A path deeper than the budget left is refused before
+    // any prefix is built; each new prefix is then counted as soon as it is found, and grows the
+    // previous one, so the work stays linear in the path's length.
     const parts = path.split('/');
+    const depth = isFile ? parts.length - 1 : parts.length;
+    const added = isFile ? 1 : 0;
+    const remaining = this.#limits.maxFiles - this.entries;
+    // At most every folder made so far is one of its prefixes; the others are all new.
+    const fewestNew = Math.max(0, depth - this.#folders.size) + added;
+    if (fewestNew > remaining) this.#count(fewestNew);
     const folders: string[] = [];
-    for (let depth = 1; depth <= (isFile ? parts.length - 1 : parts.length); depth += 1) {
-      const folder = parts.slice(0, depth).join('/');
-      if (!this.#folders.has(folder)) folders.push(folder);
+    let folder = '';
+    for (let index = 0; index < depth; index += 1) {
+      folder = index === 0 ? parts[0]! : `${folder}/${parts[index]!}`;
+      if (!this.#folders.has(folder)) {
+        folders.push(folder);
+        if (folders.length + added > remaining) this.#count(folders.length + added);
+      }
     }
-    this.#count(folders.length + (isFile ? 1 : 0));
+    this.#count(folders.length + added);
     if (isFile) {
       this.bytes += entry.size;
       if (this.bytes > this.#limits.maxExtractedBytes) {

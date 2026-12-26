@@ -1,8 +1,16 @@
-import { readFileSync, utimesSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { linkSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
+import { Writable } from 'node:stream';
 import { entries } from 'tar';
 import { describe, expect, it, vi } from 'vitest';
-import { ARCHIVE_MTIME, packFolder, type PackedArchive } from '../src/index.js';
+import {
+  ARCHIVE_MTIME,
+  packFolder,
+  selectFiles,
+  writeArchive,
+  type PackedArchive,
+} from '../src/index.js';
 import { tempDir, writeTree } from './helpers.js';
 
 const LONG_PATH = `${'nested-folder/'.repeat(10)}file-with-a-long-name.txt`;
@@ -106,4 +114,45 @@ describe('packFolder', () => {
     ).rejects.toThrow('network down');
     expect(() => readFileSync(path)).toThrow();
   });
+});
+
+describe('writeArchive', () => {
+  /** Selects the files, lets `replace` change the folder, then packs into memory. */
+  async function packAfter(root: string, replace: () => void): Promise<Buffer> {
+    const selection = await selectFiles(root);
+    replace();
+    const chunks: Buffer[] = [];
+    const sink = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        chunks.push(chunk);
+        callback();
+      },
+    });
+    await writeArchive(selection, sink);
+    return Buffer.concat(chunks);
+  }
+
+  it('refuses a file replaced by a hard link to a secret after selection', async () => {
+    const root = tempDir();
+    // The same size, so only the link count can tell them apart.
+    writeTree(root, { '.env': 'SECRET=1\n', 'config.txt': 'harmless\n' });
+    const packed = packAfter(root, () => {
+      rmSync(join(root, 'config.txt'));
+      linkSync(join(root, '.env'), join(root, 'config.txt'));
+    });
+    await expect(packed).rejects.toMatchObject({ code: 'changed', paths: ['config.txt'] });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a file replaced by a pipe after selection instead of waiting for a writer',
+    async () => {
+      const root = tempDir();
+      writeTree(root, { 'a.txt': 'a', 'b.txt': 'b' });
+      const packed = packAfter(root, () => {
+        rmSync(join(root, 'b.txt'));
+        execFileSync('mkfifo', [join(root, 'b.txt')]);
+      });
+      await expect(packed).rejects.toMatchObject({ code: 'changed', paths: ['b.txt'] });
+    },
+  );
 });

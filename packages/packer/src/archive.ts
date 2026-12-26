@@ -49,19 +49,32 @@ function changed(file: SelectedFile): PackError {
   return new PackError('changed', 'A file changed while it was packed. Pack again.', [file.path]);
 }
 
+/**
+ * `O_NONBLOCK` makes opening a pipe return at once instead of waiting for a writer, so a file
+ * replaced by one is refused by the check below rather than hanging. It changes nothing for a
+ * regular file. Where the platform has no such flag (Windows), there are no pipes to open either.
+ */
+const OPEN_FLAGS =
+  constants.O_RDONLY |
+  constants.O_NOFOLLOW |
+  (constants.O_NONBLOCK ?? 0) |
+  (constants.O_NOCTTY ?? 0);
+
 /** Reads one file without following a link, and checks it is the file that was selected. */
 async function* fileBlocks(root: string, file: SelectedFile): AsyncGenerator<Uint8Array> {
   let handle;
   try {
-    handle = await open(join(root, file.path), constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(join(root, file.path), OPEN_FLAGS);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ELOOP' || code === 'ENOENT') throw changed(file);
+    if (code === 'ELOOP' || code === 'ENOENT' || code === 'ENXIO') throw changed(file);
     throw error;
   }
   try {
     const stats = await handle.stat();
-    if (!stats.isFile() || stats.size !== file.size) throw changed(file);
+    // Checked on the open file: still a regular file of the selected size, with no other name
+    // that a hard link to a secret could have added since the selection.
+    if (!stats.isFile() || stats.nlink !== 1 || stats.size !== file.size) throw changed(file);
     yield* headerBlocks(file);
     let remaining = file.size;
     while (remaining > 0) {

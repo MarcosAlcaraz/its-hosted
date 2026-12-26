@@ -85,7 +85,8 @@ function isIgnored(stack: readonly Rules[], path: string, isDirectory: boolean):
 
 /**
  * Chooses the files of a project to upload. The fixed exclusions come first, so `!.env` in an
- * ignore file cannot bring a secret back. Links, sockets, pipes and devices are refused.
+ * ignore file cannot bring a secret back. Symbolic and hard links, sockets, pipes and devices are
+ * refused.
  */
 export async function selectFiles(root: string): Promise<Selection> {
   const rootStats = await lstat(root).catch(() => undefined);
@@ -122,7 +123,11 @@ export async function selectFiles(root: string): Promise<Selection> {
         links.push(path);
       } else if (entry.isFile()) {
         const stats = await lstat(join(dir, entry.name));
-        files.push({ path, size: stats.size, executable: (stats.mode & 0o111) !== 0 });
+        // A hard link can give `.env` or a key an ordinary name; a file with more than one name
+        // is refused like any other link, so the fixed exclusions cannot be bypassed.
+        if (!stats.isFile()) special.push(path);
+        else if (stats.nlink !== 1) links.push(path);
+        else files.push({ path, size: stats.size, executable: (stats.mode & 0o111) !== 0 });
       } else {
         special.push(path);
       }
@@ -136,7 +141,7 @@ export async function selectFiles(root: string): Promise<Selection> {
   if (links.length > 0) {
     throw new PackError(
       'links',
-      'The project contains links. They are refused instead of resolved: replace them with the files, or ignore them.',
+      'The project contains symbolic or hard links. They are refused instead of resolved: replace them with copies of the files, or ignore them.',
       links,
     );
   }

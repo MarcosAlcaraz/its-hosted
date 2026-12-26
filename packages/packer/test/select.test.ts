@@ -1,4 +1,4 @@
-import { mkdirSync, symlinkSync } from 'node:fs';
+import { linkSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { PackError, selectFiles } from '../src/index.js';
@@ -100,6 +100,15 @@ describe('selectFiles', () => {
     expect(error).toBeInstanceOf(PackError);
     expect(error).toMatchObject({ code: 'links', paths: ['alias.js', 'passwd'] });
     expect((error as Error).message).toContain('First: alias.js, passwd.');
+  });
+
+  it('refuses a hard link that gives a secret an ordinary name', async () => {
+    const root = tempDir();
+    writeTree(root, { 'app.js': '', '.env': 'SECRET=1\n' });
+    linkSync(join(root, '.env'), join(root, 'config.txt'));
+    const error = await selectFiles(root).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(PackError);
+    expect(error).toMatchObject({ code: 'links', paths: ['config.txt'] });
   });
 
   it('refuses an empty selection and a missing folder', async () => {
