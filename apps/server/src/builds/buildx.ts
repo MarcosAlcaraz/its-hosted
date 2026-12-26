@@ -34,7 +34,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const CPU_PERIOD = 100_000;
 const MIB = 1024 * 1024;
 /** Time a process gets to end after `SIGTERM`, before it is killed. */
-export const KILL_GRACE_MS = 10_000;
+export const KILL_GRACE_MS = 3_000;
 /** How often `recover` looks again at a command a previous server left running. */
 export const RECOVER_POLL_MS = 100;
 const IMAGE_ID = /^sha256:[0-9a-f]{64}$/;

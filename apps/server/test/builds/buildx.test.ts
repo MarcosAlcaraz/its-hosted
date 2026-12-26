@@ -23,8 +23,12 @@ import {
   systemTimers,
   type Timers,
 } from '../../src/builds/buildx.js';
-import { tempDir } from '../helpers.js';
-import { IMAGE_ID, INSTANCE_ID } from './fakes.js';
+import { BuildService } from '../../src/builds/service.js';
+import { DEFAULT_RESTORE_TIMEOUT_MS } from '../../src/gateway/gateway.js';
+import { STOP_TIMEOUT_MS } from '../../src/start.js';
+import { Store } from '../../src/store/store.js';
+import { fakeClock, fakeSystem, tempDir } from '../helpers.js';
+import { addSource, IMAGE_ID, INSTANCE_ID } from './fakes.js';
 
 const TIMEOUT_MS = 900_000;
 const LIMITS = { cpus: 2, memoryMiB: 2048, timeoutMs: TIMEOUT_MS, cacheMaxBytes: 10 * 1024 ** 3 };
@@ -694,6 +698,47 @@ describe.concurrent('BuildxBuilder', { timeout: 20_000 }, () => {
     fire(KILL_GRACE_MS);
     await expect(result).rejects.toBe(reason);
     expect(alive(recorded().at(-1)?.pid ?? 0)).toBe(false);
+  });
+
+  it('ends a build that ignores SIGTERM and stores it before the server has to stop', async () => {
+    // Builds stop first and the gateway next: both have to fit before the process exits.
+    expect(KILL_GRACE_MS + DEFAULT_RESTORE_TIMEOUT_MS).toBeLessThan(STOP_TIMEOUT_MS);
+
+    const { builder, recorded, fire, pending } = setup({
+      ...ready,
+      build: 'hang',
+      ignoreSigterm: true,
+    });
+    const store = Store.open(':memory:');
+    const dir = tempDir();
+    const source = addSource(store, dir);
+    const service = new BuildService({
+      store,
+      clock: fakeClock(),
+      system: fakeSystem,
+      builder,
+      instanceId: INSTANCE_ID,
+      sourcesDir: dir,
+      copiesDir: tempDir(),
+      settings: { concurrency: 1, minFreeDiskBytes: 0 },
+    });
+    await service.start();
+    const { id } = service.enqueue({
+      manifest: source.manifest(),
+      service: 'web',
+      release: 'r1',
+      sourceId: source.id,
+      createdBy: null,
+    });
+    await vi.waitFor(() => expect(service.log(id)?.text).toContain('started'), 15_000);
+
+    const stopped = service.stop();
+    await vi.waitFor(() => expect([...pending].map((timer) => timer.ms)).toContain(KILL_GRACE_MS));
+    fire(KILL_GRACE_MS);
+    await stopped;
+    expect(alive(recorded().at(-1)?.pid ?? 0)).toBe(false);
+    expect(store.builds.get(id)).toMatchObject({ status: 'failed', errorCode: 'interrupted' });
+    store.close();
   });
 
   it('fails a build that exits with an error with build_failed', async () => {

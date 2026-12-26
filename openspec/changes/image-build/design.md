@@ -73,8 +73,9 @@ Developers should not need Docker or a registry, and a build must not starve a m
   no way to load only when the tag is free. The 128 random bits make the tag new for every build, so no image has it
   before, whatever its labels. The deploy pipeline reads the tag from the build and never derives it. App and service names must end with a letter or digit to form a valid tag.
 - `docker buildx` runs with an argument array, with only `PATH`, `HOME`, `TMPDIR` and the `DOCKER_*` variables of the
-  server's environment, and the server's own `BUILDX_CONFIG`. A timeout or abort sends `SIGTERM` to its process group and `SIGKILL` after 10
-  seconds. `--allow` is never passed and BuildKit runs without `--allow-insecure-entitlement`, so it refuses
+  server's environment, and the server's own `BUILDX_CONFIG`. A timeout or abort sends `SIGTERM` to its process group and `SIGKILL` after 3
+  seconds: with the gateway's own 3 seconds to restore its routes, that fits in the 8 seconds the server takes at most to stop,
+  so a build has ended and is stored before the server releases its lock. `--allow` is never passed and BuildKit runs without `--allow-insecure-entitlement`, so it refuses
   `RUN --network=host` and `RUN --security=insecure` (a `test:docker` test proves both refusals). The id written with `--iidfile` is stored as `imageId`; with Docker's containerd
   image store it may be the config digest rather than the id Docker shows, so the deploy pipeline checks how it resolves
   before relying on it.
