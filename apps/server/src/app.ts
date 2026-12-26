@@ -6,6 +6,7 @@ import type { Clock } from './clock.js';
 import { ApiError, installErrorHandlers } from './errors.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
 import { OperationRunner } from './operations.js';
+import { describeIssue } from './redact.js';
 import { operationRoutes } from './routes/operations.js';
 import { serverRoutes } from './routes/server.js';
 import type { Store } from './store/store.js';
@@ -124,6 +125,7 @@ function authenticate(v1: FastifyInstance, context: ServerContext): void {
         'Ask the server admin for a token with that scope.',
       );
     }
+    context.tokens.markUsed(auth);
   });
 }
 
@@ -133,9 +135,7 @@ function validateBody(v1: FastifyInstance): void {
     if (schema === undefined) return;
     const parsed = schema.safeParse(request.body ?? {}, { reportInput: false });
     if (!parsed.success) {
-      const details = parsed.error.issues
-        .map((issue) => `${issue.path.join('.') || 'body'}: ${issue.message}`)
-        .join('; ');
+      const details = parsed.error.issues.map((issue) => describeIssue(schema, issue)).join('; ');
       throw new ApiError(400, 'invalid_request', 'The request body is not valid.', details);
     }
     request.body = parsed.data;

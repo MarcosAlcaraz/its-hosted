@@ -28,7 +28,7 @@ describe('authentication', () => {
   });
 
   it('answers 403 forbidden to a read token on a deploy route, and nothing changes', async () => {
-    const { app, bearer } = testServer([deployRoute]);
+    const { app, store, bearer } = testServer([deployRoute]);
     const before = deployments;
 
     const response = await app.inject({
@@ -40,6 +40,7 @@ describe('authentication', () => {
     expect(response.statusCode).toBe(403);
     expect(response.json().error.code).toBe('forbidden');
     expect(deployments).toBe(before);
+    expect(store.tokens.list().map((t) => t.lastUsedAt)).toEqual([null]);
   });
 
   it('lets a deploy token call read and deploy routes', async () => {

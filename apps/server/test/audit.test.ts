@@ -212,6 +212,29 @@ describe('audit log', () => {
     }
   });
 
+  it('never repeats client data in a validation error', async () => {
+    const StrictBody = z.strictObject({
+      app: z.string(),
+      services: z.array(z.object({ port: z.number() })),
+      env: z.record(z.string(), z.number()),
+    });
+    const strictRoute: RouteModule = (v1) => {
+      v1.post('/strict', { config: { scope: 'deploy', body: StrictBody } }, () => ({ ok: true }));
+    };
+    const { app, bearer } = testServer([strictRoute]);
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/v1/strict',
+      headers: { authorization: bearer('laptop', 'deploy') },
+      payload: { app: 's3cret', services: [{ port: 's3cret' }], env: { s3cret: 'x' }, s3cret: 1 },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.body).not.toContain('s3cret');
+    expect(response.json().error.hint).toMatch(/services\.0\.port: .*env\.\*: .*body: has unknown/);
+  });
+
   it('refuses asynchronous work without running it', async () => {
     const work = vi.fn();
     const asyncRoute: RouteModule = (v1, context) => {

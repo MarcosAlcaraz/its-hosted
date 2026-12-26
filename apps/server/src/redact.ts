@@ -94,3 +94,29 @@ export function redact(schema: z.ZodType, value: unknown): unknown {
   }
   return REDACTED;
 }
+
+/** The path of an issue. Names the schema does not declare come from the client: they become `*`. */
+function safePath(schema: z.ZodType, path: readonly PropertyKey[]): string {
+  let current: z.ZodType | undefined = schema;
+  const names = path.map((segment) => {
+    let def: SchemaDef | undefined = current === undefined ? undefined : defOf(current);
+    while (def !== undefined && (def.innerType ?? def.in) !== undefined) {
+      def = defOf((def.innerType ?? def.in) as z.ZodType);
+    }
+    if (typeof segment === 'number') {
+      current = def?.element;
+      return String(segment);
+    }
+    const name = String(segment);
+    const declared = def?.shape !== undefined && Object.hasOwn(def.shape, name);
+    current = declared ? def?.shape?.[name] : undefined;
+    return declared ? name : '*';
+  });
+  return names.join('.') || 'body';
+}
+
+/** Describes a validation issue without repeating anything the client sent. */
+export function describeIssue(schema: z.ZodType, issue: z.core.$ZodIssue): string {
+  const message = issue.code === 'unrecognized_keys' ? 'has unknown fields' : issue.message;
+  return `${safePath(schema, issue.path)}: ${message}`;
+}

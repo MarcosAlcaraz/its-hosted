@@ -71,7 +71,10 @@ export class TokenService {
     return this.#store.tokens.revoke(name, this.#clock.now().toISOString());
   }
 
-  /** Resolves an `Authorization` header. Returns `null` for a missing, unknown or revoked token. */
+  /**
+   * Resolves an `Authorization` header. Returns `null` for a missing, unknown or revoked token.
+   * It changes nothing: call `markUsed` once the request is allowed.
+   */
   authenticate(header: string | undefined): AuthContext | null {
     const match = /^Bearer +(\S+) *$/i.exec(header ?? '');
     const token = match?.[1];
@@ -80,7 +83,10 @@ export class TokenService {
     const record = this.#store.tokens.findActiveByHash(hash);
     if (record === undefined) return null;
     if (!timingSafeEqual(Buffer.from(record.hash, 'hex'), Buffer.from(hash, 'hex'))) return null;
-    this.#store.tokens.touch(record.id, this.#clock.now().toISOString());
     return { tokenId: record.id, tokenName: record.name, scope: record.scope };
+  }
+
+  markUsed(auth: AuthContext): void {
+    this.#store.tokens.touch(auth.tokenId, this.#clock.now().toISOString());
   }
 }
