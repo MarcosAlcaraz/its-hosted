@@ -20,8 +20,8 @@ limits:
   costUsdPerChange: 1000
   costUsdPerRun: 1000
 run:
-  concurrency: 2
-  dependencies: wait
+  concurrency: 4
+  dependencies: stack
 sandbox:
   network:
     - registry.npmjs.org

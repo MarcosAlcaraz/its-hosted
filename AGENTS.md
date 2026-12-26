@@ -20,6 +20,11 @@ Read `docs/PRODUCT.md`, `docs/ARCHITECTURE.md` and the change you are working on
 7. Nothing specific to one installation (hosts, domains, addresses, names) goes in this repository.
 
 ## Tests
+- Test for evidence, not for repetition. While you work, run only the test files related to your edit
+  (`pnpm exec vitest run <path>`). Run the full checks once at the end, and again only if you changed code after a failure.
+- Cover each scenario of the spec once, at the lowest level that proves it. Do not repeat it at other levels.
+- No real sleeps or long timeouts: inject the clock. The whole `pnpm test` suite should stay under 60 seconds.
+- Browser tests only for a few critical flows, once per change and in CI.
 - `pnpm test` runs without Docker or network, using the fakes.
 - `pnpm test:docker` needs a disposable Docker engine and runs in CI. Never run it on a machine with real services.
 - Do not copy code from other products. Ideas are fine; cite the public source in the design.
