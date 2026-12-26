@@ -99,6 +99,28 @@ describe('ContainerPolicy defaults', () => {
   });
 });
 
+describe('ContainerPolicy errors', () => {
+  it('never repeat a key or value the caller sent', () => {
+    const inputs = [
+      { ...base, 's3cret-key': 'x' },
+      { ...base, env: { 's3cret-key': 'x' } },
+      { ...base, env: { KEY: 's3cret\0' } },
+      { ...base, resources: { 's3cret-key': 1 } },
+      { ...base, image: 's3cret image' },
+    ];
+    for (const input of inputs) {
+      let error: unknown;
+      try {
+        policy.build(input);
+      } catch (reason) {
+        error = reason;
+      }
+      expect(error).toMatchObject({ code: 'invalid_spec' });
+      expect((error as Error).message).not.toContain('s3cret');
+    }
+  });
+});
+
 describe('ContainerPolicy resources', () => {
   it('applies requested resources within the maximum', () => {
     const host = policy.build({

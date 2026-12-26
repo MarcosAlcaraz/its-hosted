@@ -67,7 +67,7 @@ export const DEFAULT_MAXIMUMS: Readonly<ResourceLimits> = Object.freeze({
   pids: 1024,
 });
 
-/** Validates an untrusted service description. Error messages name fields, never values. */
+/** Validates an untrusted service description. Error messages name declared fields, never values or keys the caller chose. */
 export function parseServiceSpec(input: unknown): z.output<typeof serviceSpecSchema> {
   return parseWith(serviceSpecSchema, input, 'service');
 }
@@ -87,14 +87,19 @@ export function checkStopTimeout(seconds: number): void {
   }
 }
 
+/** The path of an issue. Every name in it is a field of the schema, except the keys of `env`. */
+function describePath(path: readonly PropertyKey[]): string {
+  return path.map((part, index) => (index > 0 && path[0] === 'env' ? '*' : String(part))).join('.');
+}
+
 function parseWith<T extends z.ZodType>(schema: T, input: unknown, subject: string): z.output<T> {
   const result = schema.safeParse(input);
   if (!result.success) {
     const problems = result.error.issues.map((issue) => {
-      const path = issue.path.map(String).join('.');
+      const path = describePath(issue.path);
+      // Unknown and invalid keys are the caller's text: they could be a secret sent in the wrong place.
       if (issue.code === 'unrecognized_keys') {
-        const keys = issue.keys.join(', ');
-        return `${path ? `${path}: ` : ''}unsupported option(s): ${keys}`;
+        return `${path || subject}: has unsupported options`;
       }
       return `${path || subject}: ${issue.message}`;
     });
