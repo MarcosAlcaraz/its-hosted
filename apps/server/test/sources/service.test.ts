@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import type { SourceLimits } from '../../src/config.js';
-import { extractArchive, SourceError } from '../../src/sources/extract.js';
+import { extractArchive, SourceError, writeAll } from '../../src/sources/extract.js';
 import {
   SOURCE_TTL_MS,
   SourceService,
@@ -107,5 +107,23 @@ describe('SourceService', () => {
     );
     expect(error).toBeInstanceOf(SourceError);
     expect(error).toMatchObject({ code: 'source_too_large' });
+  });
+});
+
+describe('writeAll', () => {
+  it('writes the rest after a short write and fails when a write makes no progress', async () => {
+    const received: Buffer[] = [];
+    const short = {
+      write: async (data: Uint8Array, offset: number, length: number) => {
+        const taken = Math.min(3, length);
+        received.push(Buffer.from(data.subarray(offset, offset + taken)));
+        return { bytesWritten: taken };
+      },
+    };
+    await writeAll(short, Buffer.from('hello, world'));
+    expect(Buffer.concat(received).toString('utf8')).toBe('hello, world');
+
+    const stuck = { write: async () => ({ bytesWritten: 0 }) };
+    await expect(writeAll(stuck, Buffer.from('x'))).rejects.toThrow('could not be written');
   });
 });

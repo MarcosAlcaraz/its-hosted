@@ -1,5 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { SourceUploadedSchema, type ErrorBody } from '@its-hosted/contracts';
 import { describe, expect, it } from 'vitest';
@@ -27,7 +29,7 @@ function setup(limits: SourceLimits = LIMITS) {
   /** Everything under the sources folder, staging included. */
   const contents = (): string[] =>
     readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((name) => name !== '.staging');
-  return { ...server, dir, upload, contents };
+  return { ...server, dir, deploy, upload, contents };
 }
 
 function errorOf(body: string): ErrorBody['error'] {
@@ -36,7 +38,8 @@ function errorOf(body: string): ErrorBody['error'] {
 
 describe('POST /v1/sources', () => {
   it('extracts a valid archive and records the new source', async () => {
-    const { upload, dir, store } = setup();
+    // The root entry, 3 files, `web/` and the 30 folders of the deep path.
+    const { upload, dir, store } = setup({ ...LIMITS, maxFiles: 35 });
     const payload = archiveOf([
       { path: './', type: 'Directory' },
       { path: './its-hosted.yaml', body: 'name: demo\n' },
@@ -143,6 +146,22 @@ describe('POST /v1/sources', () => {
         { path: 'a/', type: 'Directory' },
       ],
     ],
+    [
+      'a repeated root folder',
+      [
+        { path: './', type: 'Directory' },
+        { path: './', type: 'Directory' },
+        { path: 'a', body: 'x' },
+      ],
+    ],
+    [
+      'the root folder in other spellings',
+      [
+        { path: '.', type: 'Directory' },
+        { path: './/./', type: 'Directory' },
+        { path: 'a', body: 'x' },
+      ],
+    ],
     ['no files', [{ path: 'empty/', type: 'Directory' }]],
   ])('refuses %s with invalid_archive and leaves no files', async (_name, entries) => {
     const { upload, contents, store } = setup();
@@ -196,6 +215,31 @@ describe('POST /v1/sources', () => {
     expect(contents()).toEqual([]);
   });
 
+  it('counts the folders a path needs, named or not, against the file limit', async () => {
+    const { upload, contents, store } = setup({ ...LIMITS, maxFiles: 5 });
+    // Four folders and one file; naming a folder that already exists adds nothing.
+    const fits = await upload(
+      archiveOf([
+        { path: 'a/b/c/d/f.txt', body: 'x' },
+        { path: 'a/b/', type: 'Directory' },
+      ]),
+    );
+    expect(fits.statusCode).toBe(201);
+    const [kept] = store.sources.ids();
+
+    const deep = await upload(
+      archiveOf([
+        { path: 'first.txt', body: 'x' },
+        { path: `${'d/'.repeat(200)}f.txt`, body: 'x' },
+      ]),
+    );
+    expect(deep.statusCode).toBe(413);
+    expect(errorOf(deep.body).code).toBe('source_too_large');
+    // Only the accepted source is left: the refused one created nothing that stayed.
+    expect(store.sources.ids()).toEqual([kept]);
+    expect(contents().filter((name) => !name.startsWith(`${kept}`))).toEqual([]);
+  });
+
   it('needs the deploy scope and the gzip media type', async () => {
     const { app, bearer, upload, contents } = setup();
     const payload = archiveOf([{ path: 'a', body: 'x' }]);
@@ -209,6 +253,94 @@ describe('POST /v1/sources', () => {
     const json = await upload(Buffer.from('{}'), { 'content-type': 'application/json' });
     expect(json.statusCode).toBe(415);
     expect(errorOf(json.body).code).toBe('unsupported_media_type');
+    expect(contents()).toEqual([]);
+  });
+});
+
+interface Answer {
+  status: number;
+  headers: IncomingHttpHeaders;
+  error: ErrorBody['error'];
+}
+
+/**
+ * Sends `first` as the first chunk of a chunked upload over a real connection and never sends the
+ * rest. Resolves with the answer, which must arrive on the open connection.
+ */
+function partialUpload(port: number, authorization: string, first: Buffer): Promise<Answer> {
+  return new Promise((resolve, reject) => {
+    const client = httpRequest({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: '/v1/sources',
+      headers: { authorization, 'content-type': 'application/gzip' },
+    });
+    client.on('error', reject);
+    client.on('response', (response) => {
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => {
+        // Errors from writing the unsent rest after the answer do not matter.
+        client.off('error', reject);
+        client.on('error', () => {});
+        client.destroy();
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          error: errorOf(Buffer.concat(chunks).toString('utf8')),
+        });
+      });
+    });
+    client.flushHeaders();
+    client.write(first);
+  });
+}
+
+describe('POST /v1/sources over a real connection', () => {
+  async function listening() {
+    const server = setup();
+    let reached!: () => void;
+    const handled = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    server.app.addHook('preHandler', async () => {
+      reached();
+    });
+    await server.app.listen({ host: '127.0.0.1', port: 0 });
+    const { port } = server.app.server.address() as AddressInfo;
+    return { ...server, port, handled };
+  }
+
+  it('answers a refused upload before the body ends and then closes the connection', async () => {
+    const { port, deploy, contents, store } = await listening();
+    const answer = await partialUpload(
+      port,
+      deploy,
+      Buffer.from('not gzip at all, and more is coming'),
+    );
+
+    expect(answer.status).toBe(400);
+    expect(answer.error.code).toBe('invalid_archive');
+    expect(answer.headers.connection).toBe('close');
+    expect(contents()).toEqual([]);
+    expect(store.audit.list().at(-1)).toMatchObject({ outcome: 'failed', status: 400 });
+  });
+
+  it('answers 503 interrupted when the server stops during an upload', async () => {
+    const { app, port, deploy, handled, contents } = await listening();
+    const archive = archiveOf([{ path: 'a.txt', body: randomBytes(64 * 1024).toString('hex') }]);
+    const answering = partialUpload(port, deploy, archive.subarray(0, 1024));
+    await handled;
+
+    const closing = app.close();
+    const answer = await answering;
+    await closing;
+
+    expect(answer.status).toBe(503);
+    expect(answer.error.code).toBe('interrupted');
+    expect(answer.headers.connection).toBe('close');
     expect(contents()).toEqual([]);
   });
 });

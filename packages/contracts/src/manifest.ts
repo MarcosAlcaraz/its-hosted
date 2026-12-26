@@ -112,10 +112,14 @@ export const ManifestSchema = z
         message: `expected ${MIN_SERVICES} to ${MAX_SERVICES} services, found ${names.length}`,
       });
     }
+    // Only checked names and routes are repeated in the message. The others have issues of
+    // their own, and their text is the author's, which may hold anything.
     const byRoute = new Map<string, string[]>();
     for (const name of names) {
       const route = manifest.services[name]?.route;
-      if (route !== undefined) byRoute.set(route, [...(byRoute.get(route) ?? []), name]);
+      if (route === undefined || !NAME_PATTERN.test(name)) continue;
+      if (!RouteSchema.safeParse(route).success) continue;
+      byRoute.set(route, [...(byRoute.get(route) ?? []), name]);
     }
     for (const [route, owners] of byRoute) {
       if (owners.length > 1) {
@@ -142,17 +146,57 @@ export class ManifestError extends Error {
   }
 }
 
-function describePath(path: readonly PropertyKey[]): string {
-  return path.map(String).join('.') || '(top level)';
+interface Location {
+  /** The path, with each key the schema does not declare or accept shown as `*`. */
+  where: string;
+  /** The schema at that path, unknown after a `*`. */
+  schema: z.ZodType | undefined;
 }
 
-/** Readable messages that never quote what the field held. */
+/**
+ * Names a place in the manifest. Keys are the author's text: only field names the schema declares
+ * and record keys that pass the schema's own key check (service and variable names) are shown.
+ */
+function locate(path: readonly PropertyKey[]): Location {
+  let schema: z.ZodType | undefined = ManifestSchema;
+  const names: string[] = [];
+  for (const segment of path) {
+    let inner: z.ZodType | undefined = schema;
+    while (inner instanceof z.ZodOptional) inner = inner.unwrap() as z.ZodType;
+    let next: z.ZodType | undefined;
+    let name = typeof segment === 'number' ? String(segment) : '*';
+    if (typeof segment === 'string' && inner instanceof z.ZodObject) {
+      next = Object.hasOwn(inner.shape, segment) ? (inner.shape[segment] as z.ZodType) : undefined;
+    } else if (typeof segment === 'string' && inner instanceof z.ZodRecord) {
+      const accepted = z.safeParse(inner.keyType, segment).success;
+      next = accepted ? (inner.valueType as z.ZodType) : undefined;
+    }
+    if (next !== undefined) name = String(segment);
+    names.push(name);
+    schema = next;
+  }
+  return { where: names.join('.') || '(top level)', schema };
+}
+
+/** The declared fields of an object schema, to list next to an unknown one. */
+function knownFields(schema: z.ZodType | undefined): string {
+  let inner = schema;
+  while (inner instanceof z.ZodOptional) inner = inner.unwrap() as z.ZodType;
+  return inner instanceof z.ZodObject
+    ? ` (known fields: ${Object.keys(inner.shape).join(', ')})`
+    : '';
+}
+
+/**
+ * Readable messages that never quote what the manifest held: not its values and not keys the
+ * schema does not accept, which are only counted.
+ */
 function describe(issue: z.core.$ZodIssue): string {
-  const where = describePath(issue.path);
+  const { where, schema } = locate(issue.path);
   if (issue.code === 'unrecognized_keys') {
-    return issue.keys
-      .map((key) => `${describePath([...issue.path, key])}: is not a known field`)
-      .join('\n  ');
+    const count =
+      issue.keys.length === 1 ? 'a field that is' : `${issue.keys.length} fields that are`;
+    return `${where}: has ${count} not known${knownFields(schema)}`;
   }
   if (issue.code === 'invalid_key') {
     return `${where}: is not a valid name: ${issue.issues[0]?.message ?? 'not valid'}`;

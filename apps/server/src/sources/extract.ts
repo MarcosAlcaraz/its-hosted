@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { mkdir, open, type FileHandle } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { Transform, type Readable } from 'node:stream';
+import { join } from 'node:path';
+import { PassThrough, Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Parser, type EntryData } from 'tar';
@@ -57,14 +57,36 @@ export function confinedPath(raw: string): string | undefined {
   return parts.join('/');
 }
 
+/** The part of `FileHandle` that writes. */
+export interface ChunkWriter {
+  write(data: Uint8Array, offset: number, length: number): Promise<{ bytesWritten: number }>;
+}
+
+/**
+ * Writes all of `data` at the file's position. A write may take fewer bytes than it was given,
+ * so it is repeated with the rest; a write that takes nothing fails instead of looping.
+ */
+export async function writeAll(file: ChunkWriter, data: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < data.length) {
+    const { bytesWritten } = await file.write(data, offset, data.length - offset);
+    if (!(bytesWritten > 0)) throw new Error('A file of the source could not be written.');
+    offset += bytesWritten;
+  }
+}
+
 /** Writes the entries of a plain tar stream into `dir`, checking every entry and every limit. */
 class EntryWriter {
   readonly #dir: string;
   readonly #limits: SourceLimits;
   readonly #parser = new Parser({ strict: true, maxMetaEntrySize: MAX_META_ENTRY });
+  /** Paths named by an entry of the archive, `''` for the folder itself. Each may appear once. */
   readonly #paths = new Set<string>();
+  /** Folders created so far, named by an entry or needed by one. */
+  readonly #folders = new Set<string>();
   #file: FileHandle | undefined;
   #ended = false;
+  /** Files and folders created, plus the entry for the folder itself if there is one. */
   entries = 0;
   files = 0;
   bytes = 0;
@@ -112,7 +134,7 @@ class EntryWriter {
           await this.#open(event.entry);
           break;
         case 'body':
-          if (this.#file !== undefined) await this.#file.write(event.data);
+          if (this.#file !== undefined) await writeAll(this.#file, event.data);
           break;
         case 'entryEnd':
           await this.#close();
@@ -143,34 +165,52 @@ class EntryWriter {
     if (path === undefined) {
       throw invalid('The archive contains an absolute path or a path that leaves its folder.');
     }
-    // `./` stands for the folder itself.
-    if (path === '' && !isFile) return;
-    if (path === '') throw invalid('The archive contains an entry without a name.');
+    if (path === '' && isFile) throw invalid('The archive contains an entry without a name.');
+    if (!isFile && entry.size > 0) throw invalid('The archive contains a folder with content.');
+    // `./`, `.` and their other spellings stand for the folder itself: one entry, like any path.
     if (this.#paths.has(path)) throw invalid('The archive contains the same path twice.');
     this.#paths.add(path);
-
-    this.entries += 1;
-    if (this.entries > this.#limits.maxFiles) {
-      throw tooLarge(`The archive has more than ${this.#limits.maxFiles} files and folders.`);
-    }
-    const target = join(this.#dir, path);
-    if (!isFile) {
-      if (entry.size > 0) throw invalid('The archive contains a folder with content.');
-      await conflictsAreInvalid(mkdir(target, { recursive: true, mode: 0o755 }));
+    if (path === '') {
+      this.#count(1);
       return;
     }
-    this.bytes += entry.size;
-    if (this.bytes > this.#limits.maxExtractedBytes) {
-      throw tooLarge(
-        `The extracted files are larger than ${this.#limits.maxExtractedBytes} bytes.`,
-      );
+
+    // Every folder the entry needs counts as one of the files and folders, named or not, and is
+    // counted before anything is created.
+    const parts = path.split('/');
+    const folders: string[] = [];
+    for (let depth = 1; depth <= (isFile ? parts.length - 1 : parts.length); depth += 1) {
+      const folder = parts.slice(0, depth).join('/');
+      if (!this.#folders.has(folder)) folders.push(folder);
     }
+    this.#count(folders.length + (isFile ? 1 : 0));
+    if (isFile) {
+      this.bytes += entry.size;
+      if (this.bytes > this.#limits.maxExtractedBytes) {
+        throw tooLarge(
+          `The extracted files are larger than ${this.#limits.maxExtractedBytes} bytes.`,
+        );
+      }
+    }
+    // One at a time, without `recursive`, so only counted folders are made.
+    for (const folder of folders) {
+      await conflictsAreInvalid(mkdir(join(this.#dir, folder), { mode: 0o755 }));
+      this.#folders.add(folder);
+    }
+    if (!isFile) return;
+
     this.files += 1;
-    await conflictsAreInvalid(mkdir(dirname(target), { recursive: true, mode: 0o755 }));
     // Nothing in the folder is a link, so the path cannot lead outside it; the flags make sure.
     const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
     const mode = ((entry.mode ?? 0) & 0o111) !== 0 ? 0o755 : 0o644;
-    this.#file = await conflictsAreInvalid(open(target, flags, mode));
+    this.#file = await conflictsAreInvalid(open(join(this.#dir, path), flags, mode));
+  }
+
+  #count(added: number): void {
+    this.entries += added;
+    if (this.entries > this.#limits.maxFiles) {
+      throw tooLarge(`The archive has more than ${this.#limits.maxFiles} files and folders.`);
+    }
   }
 }
 
@@ -195,9 +235,38 @@ function errorCode(error: unknown): string {
 }
 
 /**
+ * Reads `input` into a stream of its own that a failed pipeline may destroy. `input` itself is
+ * never destroyed, resumed or drained: on failure the caller decides what happens to the rest,
+ * such as an HTTP request whose connection must survive until the answer is sent.
+ */
+function detached(input: Readable): { stream: PassThrough; release: () => void } {
+  const stream = new PassThrough();
+  const onError = (error: Error): void => {
+    stream.destroy(error);
+  };
+  const onClose = (): void => {
+    if (!input.readableEnded) {
+      stream.destroy(Object.assign(new Error('The upload ended early.'), { code: 'ECONNRESET' }));
+    }
+  };
+  input.on('error', onError);
+  input.on('close', onClose);
+  input.pipe(stream);
+  return {
+    stream,
+    release: () => {
+      input.unpipe(stream);
+      input.off('error', onError);
+      input.off('close', onClose);
+    },
+  };
+}
+
+/**
  * Streams a gzip-compressed tar into the empty folder `dir`. Only regular files and folders are
  * accepted; links, devices, absolute paths, `..` and repeated paths are refused. Stops as soon as
- * a limit is passed. On failure the caller removes `dir`, which may hold part of the archive.
+ * a limit is passed. On failure the caller removes `dir`, which may hold part of the archive, and
+ * handles what is left of `input`, which is paused but neither destroyed nor drained.
  */
 export async function extractArchive(
   input: Readable,
@@ -223,9 +292,10 @@ export async function extractArchive(
     },
   });
 
+  const source = detached(input);
   try {
     await pipeline(
-      input,
+      source.stream,
       measure,
       createGunzip(),
       async (source: AsyncIterable<Buffer>) => {
@@ -249,6 +319,8 @@ export async function extractArchive(
     if (code.startsWith('Z_')) throw invalid('The upload is not a valid gzip file.');
     if (CLOSED_EARLY.has(code)) throw invalid('The upload ended early.');
     throw error;
+  } finally {
+    source.release();
   }
   return {
     digest: `sha256:${hash.digest('hex')}`,

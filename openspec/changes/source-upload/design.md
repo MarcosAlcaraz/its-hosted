@@ -21,6 +21,9 @@ Deploying must work from a local folder, without a git remote or a registry, and
 - Services are keyed by name under `services`. Paths in the manifest (`path`, and `dockerfile` relative to it) cannot be
   absolute or contain `..`. `route` and `health` need a `port`. `resources` uses the engine's names (`memoryMiB`, `cpus`,
   `pids`). The loader reports YAML errors by line, column and code only, never the text around them, which may hold a value.
+  Validation messages name only declared fields and keys that pass their own check (service and variable names). Other
+  keys appear as `*` or are counted ("has 2 fields that are not known"), and a repeated route is reported only when the
+  route and the service names are valid, so a message never repeats text the schema did not accept.
 - `.gitignore` and `.dockerignore` are read in every folder and apply to that folder and below, with git's precedence (deeper
   and later rules win). Both use gitignore rules, so a `.dockerignore` pattern without `/` also matches in subfolders, which
   can leave out more than Docker would. The preview lists the files that look like secrets and stayed local.
@@ -31,9 +34,14 @@ Deploying must work from a local folder, without a git remote or a registry, and
 - `POST /v1/sources` (scope `deploy`) takes `application/gzip` and streams it: compressed bytes are counted and hashed,
   then decompressed and parsed entry by entry. The extracted size and file count are checked from each header before its
   body is written, and the decompressed tar is also capped (extracted limit plus 4 KiB per entry), so headers and padding
-  cannot be used to inflate it. Entries are written with `O_EXCL | O_NOFOLLOW` into a new folder under `sources/.staging`,
+  cannot be used to inflate it. The file count covers every file and folder created, including the parent folders a
+  path needs without naming them; folders are made one at a time, after counting. `./` and its other spellings stand for
+  the folder itself: allowed once, counted like any entry, refused as a repeated path. Each chunk is written until the
+  file has taken all of it. Entries are written with `O_EXCL | O_NOFOLLOW` into a new folder under `sources/.staging`,
   then the folder is renamed to `sources/<id>`, with a random id that never changes, and recorded with `reply.audited`.
-  On any failure the folder is removed before the answer. Answers: `201`, `400 invalid_archive`, `413 source_too_large`.
+  On any failure the folder is removed before the answer. The extractor reads the request through a stream of its own,
+  so a failed extraction never destroys the request and its connection: a refusal sent before the body ends carries
+  `Connection: close`, the unread rest is read and dropped, and the connection closes once the answer is sent. Answers: `201`, `400 invalid_archive`, `413 source_too_large`.
   Error texts are fixed: entry names never appear in answers, logs or the audit log.
 - Server limits: `ITS_HOSTED_SOURCE_MAX_BYTES`, `ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES`, `ITS_HOSTED_SOURCE_MAX_FILES`.
 - A source unused for 24 hours is removed by an hourly sweep that reads the injected clock: its record is deleted in one

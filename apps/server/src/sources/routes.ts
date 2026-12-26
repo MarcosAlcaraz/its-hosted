@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { SOURCE_MEDIA_TYPE, type SourceUploaded } from '@its-hosted/contracts';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { RouteModule } from '../app.js';
 import { ApiError } from '../errors.js';
 import { SourceError } from './extract.js';
@@ -26,6 +26,22 @@ function toApiError(error: unknown): unknown {
     );
   }
   return error;
+}
+
+function ignore(): void {}
+
+/**
+ * Called when an upload is refused before its body was read to the end. The request stream is
+ * still open, so the answer can be sent on its connection; that connection is then closed instead
+ * of reused, because the rest of the body would be read as the next request. Until then the rest
+ * is read and dropped, so the client is not blocked and closing does not reset the connection
+ * with unread data, which could lose the answer.
+ */
+function refuseRest(body: Readable, reply: FastifyReply): void {
+  if (body.readableEnded) return;
+  reply.header('connection', 'close');
+  body.on('error', ignore);
+  body.resume();
 }
 
 /**
@@ -62,20 +78,18 @@ export function sourceRoutes(service: SourceService): RouteModule {
               `Send the archive with "Content-Type: ${SOURCE_MEDIA_TYPE}".`,
             );
           }
-          const declared = Number(request.headers['content-length']);
-          if (Number.isFinite(declared) && declared > service.limits.maxUploadBytes) {
-            throw toApiError(
-              new SourceError(
-                'source_too_large',
-                `The upload is larger than ${service.limits.maxUploadBytes} bytes.`,
-              ),
-            );
-          }
-
           let received;
           try {
+            const declared = Number(request.headers['content-length']);
+            if (Number.isFinite(declared) && declared > service.limits.maxUploadBytes) {
+              throw new SourceError(
+                'source_too_large',
+                `The upload is larger than ${service.limits.maxUploadBytes} bytes.`,
+              );
+            }
             received = await service.receive(body);
           } catch (error) {
+            refuseRest(body, reply);
             throw toApiError(error);
           }
           created.set(request, received.id);

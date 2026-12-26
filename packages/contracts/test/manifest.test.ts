@@ -41,17 +41,62 @@ describe('parseManifest', () => {
     expect(manifest.services.api).toMatchObject({ route: '/api', health: '/healthz' });
   });
 
-  it('refuses unknown fields and names them', () => {
+  it('refuses unknown fields and says where they are', () => {
     const issues = issuesOf(
       TWO_SERVICES.replace('    port: 3000', '    port: 3000\n    replicas: 3'),
     );
-    expect(issues).toEqual(['services.web.replicas: is not a known field']);
+    expect(issues).toEqual([
+      'services.web: has a field that is not known (known fields: path, dockerfile, port, route, health, resources, env)',
+    ]);
+  });
+
+  it('never repeats keys it does not accept', () => {
+    const marker = 'ghp_SENSITIVE_MARKER';
+    const issues = issuesOf(`
+name: shop
+${marker}: 1
+"x\\e[31m${marker}": 2
+env:
+  "1${marker}": a
+services:
+  Web_${marker}:
+    path: .
+    dockerfile: Dockerfile
+  web:
+    path: .
+    dockerfile: Dockerfile
+    ${marker}: 3
+    env:
+      "bad name ${marker}": b
+`);
+    const text = issues.join('\n');
+    expect(text).not.toContain('SENSITIVE');
+    expect(text).not.toContain('\u001b');
+    expect(issues).toEqual([
+      expect.stringMatching(/^env\.\*: is not a valid name: variable names use/),
+      expect.stringMatching(/^services\.\*: is not a valid name: expected 2 to 31 lowercase/),
+      expect.stringMatching(/^services\.web\.env\.\*: is not a valid name: variable names use/),
+      expect.stringMatching(/^services\.web: has a field that is not known/),
+      '(top level): has 2 fields that are not known (known fields: name, env, services)',
+    ]);
   });
 
   it('refuses a repeated route and names both services', () => {
     const issues = issuesOf(TWO_SERVICES.replace('route: /api', 'route: /'));
     expect(issues).toHaveLength(1);
     expect(issues[0]).toMatch(/^services: route "\/" is used by web and api/);
+  });
+
+  it('does not repeat a route that is not valid, even when two services share it', () => {
+    const route = '"/a b SENSITIVE_MARKER\\e"';
+    const issues = issuesOf(
+      TWO_SERVICES.replace('route: /api', `route: ${route}`).replace('route: /', `route: ${route}`),
+    );
+    expect(issues.join('\n')).not.toContain('SENSITIVE');
+    expect(issues).toEqual([
+      expect.stringMatching(/^services\.web\.route: expected a path such as/),
+      expect.stringMatching(/^services\.api\.route: expected a path such as/),
+    ]);
   });
 
   it('refuses a secret-looking variable without showing its value', () => {
@@ -97,7 +142,7 @@ services:
     ]);
     expect(issuesOf('name: shop\n')).toEqual(['services: is required']);
     expect(issuesOf('name: shop\nservices:\n  Web: { path: ., dockerfile: Dockerfile }\n')).toEqual(
-      [expect.stringMatching(/^services\.Web: is not a valid name: expected 2 to 31 lowercase/)],
+      [expect.stringMatching(/^services\.\*: is not a valid name: expected 2 to 31 lowercase/)],
     );
   });
 
