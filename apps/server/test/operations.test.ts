@@ -1,5 +1,6 @@
 import { OperationSchema, ServerStatusSchema } from '@its-hosted/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { ServerContext } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import { ApiError } from '../src/errors.js';
 import { OperationRunner } from '../src/operations.js';
@@ -96,6 +97,45 @@ describe('operations', () => {
     }
     // Closing releases the data directory for the next server.
     await prepareServer(config, { clock, system: fakeSystem }).close();
+  });
+
+  it('asks running work to stop and keeps the data directory until it has', async () => {
+    const config = loadConfig({ ITS_HOSTED_DATA_DIR: tempDir() });
+    const clock = fakeClock();
+    let finish = (): void => {};
+    let operations: ServerContext['operations'] | undefined;
+    const first = prepareServer(config, {
+      clock,
+      system: fakeSystem,
+      routes: [(_v1, context) => void (operations = context.operations)],
+    });
+    await first.app.ready();
+    let aborted = false;
+    const { operation } = operations!.start(
+      { kind: 'deploy', target: 'shop', createdBy: null },
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => (aborted = true));
+          finish = () => reject(new Error('stopped'));
+        }),
+    );
+    await Promise.resolve();
+
+    const closed = first.close();
+    await vi.waitFor(() => expect(aborted).toBe(true));
+    expect(() => prepareServer(config, { clock, system: fakeSystem })).toThrow(/already using/);
+    expect(() =>
+      operations!.start({ kind: 'deploy', target: 'shop', createdBy: null }, async () => {}),
+    ).toThrow(/stopping/);
+
+    finish();
+    await closed;
+    const second = prepareServer(config, { clock, system: fakeSystem });
+    expect(second.store.operations.get(operation.id)).toMatchObject({
+      status: 'failed',
+      errorCode: 'interrupted',
+    });
+    await second.close();
   });
 
   it('stores the result of finished work and a safe error for failed work', async () => {

@@ -28,6 +28,14 @@ export function toOperation(record: OperationRecord): Operation {
   return operation;
 }
 
+const INTERRUPTED_MESSAGE = 'The server stopped before the operation finished.';
+
+/**
+ * Long work. `signal` aborts when the server stops: the work must then end soon, because the
+ * server keeps its data directory until all work has ended.
+ */
+export type OperationWork = (signal: AbortSignal) => Promise<unknown>;
+
 /** Called with an error that is not an `ApiError`. Log only `describeError(error)`. */
 export type UnexpectedErrorHandler = (error: unknown, operationId: string) => void;
 
@@ -42,6 +50,8 @@ export class OperationRunner {
   readonly #store: Store;
   readonly #clock: Clock;
   readonly #onUnexpectedError: UnexpectedErrorHandler;
+  readonly #active = new Set<Promise<void>>();
+  readonly #stopping = new AbortController();
 
   constructor(store: Store, clock: Clock, onUnexpectedError: UnexpectedErrorHandler = () => {}) {
     this.#store = store;
@@ -62,23 +72,32 @@ export class OperationRunner {
   /** Stores a queued operation and starts `work`. `done` settles when the work has finished. */
   start(
     input: { kind: string; target: string; createdBy: string | null },
-    work: () => Promise<unknown>,
+    work: OperationWork,
   ): { operation: Operation; done: Promise<void> } {
+    if (this.#stopping.signal.aborted) throw new Error('The server is stopping.');
     const id = newOperationId();
     this.#store.operations.insert({ id, ...input, createdAt: this.#now() });
     const operation = this.get(id);
     if (operation === undefined) throw new Error(`Operation ${id} was not stored.`);
-    const done = this.#run(id, work);
+    const done = this.#run(id, work).finally(() => this.#active.delete(done));
+    this.#active.add(done);
     return { operation, done };
   }
 
-  async #run(id: string, work: () => Promise<unknown>): Promise<void> {
+  /** Asks the running work to stop and waits until all of it has. No new work can start. */
+  async stop(): Promise<void> {
+    this.#stopping.abort();
+    await Promise.all(this.#active);
+  }
+
+  async #run(id: string, work: OperationWork): Promise<void> {
     // Store transactions are synchronous, so by now the insert is either committed or rolled back.
     await Promise.resolve();
     if (this.#store.operations.get(id) === undefined) return;
     try {
+      this.#stopping.signal.throwIfAborted();
       this.#store.operations.update(id, { status: 'running', updatedAt: this.#now() });
-      const result = await work();
+      const result = await work(this.#stopping.signal);
       this.#store.operations.update(id, {
         status: 'succeeded',
         updatedAt: this.#now(),
@@ -86,13 +105,18 @@ export class OperationRunner {
       });
     } catch (error) {
       const known = error instanceof ApiError;
-      if (!known) this.#onUnexpectedError(error, id);
+      const interrupted = !known && this.#stopping.signal.aborted;
+      if (!known && !interrupted) this.#onUnexpectedError(error, id);
       try {
         this.#store.operations.update(id, {
           status: 'failed',
           updatedAt: this.#now(),
-          errorCode: known ? error.code : 'internal',
-          errorMessage: known ? error.message : 'The operation failed.',
+          ...(interrupted
+            ? { errorCode: 'interrupted', errorMessage: INTERRUPTED_MESSAGE }
+            : {
+                errorCode: known ? error.code : 'internal',
+                errorMessage: known ? error.message : 'The operation failed.',
+              }),
         });
       } catch (storeError) {
         this.#onUnexpectedError(storeError, id);

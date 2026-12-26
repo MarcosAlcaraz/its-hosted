@@ -75,6 +75,9 @@ export function buildApp(options: AppOptions): FastifyInstance {
     startedAt: options.clock.now(),
   };
 
+  // Closing the app waits for running work, so the store and the server lock outlive it.
+  app.addHook('onClose', () => context.operations.stop());
+
   installErrorHandlers(app);
   app.decorateRequest('auth', null);
 
