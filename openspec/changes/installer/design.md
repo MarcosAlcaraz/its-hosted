@@ -25,9 +25,13 @@ was already active by then, so ordering the services does not solve it.
   traffic is not encrypted), the memory for apps (it offers half of what is available now) and whether to prepare the
   account for SSH clients.
 - Settings are in `deploy/.env` with mode `0600`. Values that the owner changed are kept, and unknown ones are not touched.
-- **SSH:** makes the account and the `sshd_config.d` file of the client guide, for any port. It validates with `sshd -t`
-  before the reload, compares the effective settings of another account before and after, and takes its file away again if
-  either differs. It only touches files with its own marker.
+- **SSH:** makes the account and the `sshd_config.d` file of the client guide, for any port. The file
+  is fixed text: one `Match User` block with the literal name of the dedicated account, closed by `Match all`, and nothing
+  outside it. So by its form it applies to no other account, whatever other `Match` rules exist. The installer refuses if
+  the account exists and is not its own. An earlier rule of the owner can still win for the dedicated account, because
+  `sshd` keeps the first value, so before the reload it runs `sshd -t` and reads the effective settings of that account
+  with `sshd -T -C`. If a limit is missing, it takes its file away and does not reload. It only touches files with its
+  own marker.
 - `client add <name> <public key>` authorises the key with its limits, creates the token and prints it once with the
   fingerprint of the host key. `client remove` does the opposite.
 - **Hold:** a row in the database, set and removed with `its-hosted-admin hold on|off`. Every change is already one
@@ -38,7 +42,8 @@ was already active by then, so ordering the services does not solve it.
   The copy of the database includes the hold, so it is also in force after going back, until the installer removes it.
 - **Update:** builds the new image under its commit, sets the hold, waits until no operation runs (after 10 minutes it
   gives up and changes nothing), stops the server, copies the database, starts the new one, waits for `/healthz` and the
-  panel, and removes the hold. Nothing is accepted between the copy and that moment, so going back loses no change. If that fails, it restores the previous image and the copy together, because an older server may not
+  panel, and removes the hold. Nothing is accepted between the copy and that moment, so going back loses no change.
+  While the server is stopped, a request gets no connection. While it runs under the hold, it gets `503`. If that fails, it restores the previous image and the copy together, because an older server may not
   understand a newer database. The apps keep serving meanwhile. The last 3 copies are kept.
 - **Uninstall** lists what it will remove by this installation's labels and Compose project, and asks for the name of the
   server. It keeps the data unless `--delete-data` is given.
@@ -50,11 +55,11 @@ was already active by then, so ordering the services does not solve it.
   compares it with what the Compose file of this version defines, by equality and not by a list of what is forbidden: the
   id of the image that the configured reference has now, entrypoint, command, user, the environment (the image's own plus
   `CADDY_ADMIN`), mounts, root, capabilities, security options, namespaces, devices and ports. Its networks must be `edge`
-  and `control` of this installation, by id and with their configured addresses, and release networks with its label. A
-  field that Docker reports and the comparison does not know counts as a difference when it is not empty or its default,
+  and `control` of this installation, by id and with their configured addresses, and release networks whose
+  id is the one stored for a release of an app here. Labels are not enough. A field that Docker reports and the comparison does not know counts as a difference when it is not empty or its default,
   as the engine already does for apps. It then starts that immutable id. Docker can change only limits, the restart policy
-  and networks of an existing container, so it reads the networks again after the start and stops the container if one is
-  not expected. On any difference it logs which setting differs, without its value.
+  and networks of an existing container, so it compares the networks again after the start and stops the container if
+  one is not expected. On any difference it logs which setting differs, without its value.
 - **The server does not depend on the gateway.** `depends_on` is removed from the Compose file, and the installer starts the
   server first. It already works without a gateway that answers. So the one that repairs is there also on the first start.
   This needs no change on the host. Setting `net.ipv4.ip_nonlocal_bind` would also work, but changes the whole machine.
