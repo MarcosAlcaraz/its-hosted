@@ -23,7 +23,16 @@ installing the workspace.
 **Exit:** the acceptance test in `PRODUCT.md`, with manual installation and a private address.
 
 ## Milestone 2: panel and control
-`panel-foundation` (owner account, apps, logs, releases), `app-secrets`, `approvals`, `installer`.
+
+| # | Change | Delivers | Depends on | Wave |
+|---|---|---|---|---|
+| 1 | `panel-foundation` | Owner account, panel listener, tokens, audit log | - | 1 |
+| 2 | `panel-apps` | Apps, releases, logs and actions in the panel, memory budget | 1 | 2 |
+| 3 | `installer` | Install, update, connect clients, uninstall, recovery after a restart | 1 | 2 |
+| 4 | `app-secrets` | Secrets written by the owner, never seen by the agent | 2 | 3 |
+| 5 | `client-setup` | `its-hosted connect` | 3 | 3 |
+| 6 | `approvals` | Requests from the agent, decided by the owner; deletion | 4 | 4 |
+
 **Exit:** someone else can install and manage it without help.
 
 ## Milestone 3: public exposure
