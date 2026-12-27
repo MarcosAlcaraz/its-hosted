@@ -30,9 +30,12 @@ was already active by then, so ordering the services does not solve it.
   either differs. It only touches files with its own marker.
 - `client add <name> <public key>` authorises the key with its limits, creates the token and prints it once with the
   fingerprint of the host key. `client remove` does the opposite.
-- **Hold:** a marker file in the data folder, set and removed with `its-hosted-admin hold on|off`. While it exists, API and
-  panel answer `503` with code `updating` to every change, and the server starts no operation, build or clean-up. It only
-  loads the routes, so the apps keep serving. The marker is not part of the database, so restoring that does not affect it.
+- **Hold:** a row in the database, set and removed with `its-hosted-admin hold on|off`. Every change is already one
+  transaction with its audit record (`reply.audited`), and that transaction now reads the hold first. SQLite runs writing
+  transactions one after another, so each change either commits before the hold, and is seen by the wait below, or finds it
+  and answers `503` with code `updating`. Operations are stored in the transaction that accepts them, so none can start
+  unseen. While held, the server starts no build or clean-up of its own. It only loads the routes, so the apps keep serving.
+  The copy of the database includes the hold, so it is also in force after going back, until the installer removes it.
 - **Update:** builds the new image under its commit, sets the hold, waits until no operation runs (after 10 minutes it
   gives up and changes nothing), stops the server, copies the database, starts the new one, waits for `/healthz` and the
   panel, and removes the hold. Nothing is accepted between the copy and that moment, so going back loses no change. If that fails, it restores the previous image and the copy together, because an older server may not
@@ -44,10 +47,14 @@ was already active by then, so ordering the services does not solve it.
   not used, because Caddy never ran. After `docker stop` there is no such error, so the container stays stopped. A crash of
   Caddy itself is left to its restart policy. It waits longer after each failure, up to 30 seconds.
 - **What may be started.** Labels and names can be copied, so the server reads the stored configuration of the container and
-  compares it with a closed list: the configured image, `caddy run` as its command, the admin volume as its only mount apart
-  from the two in memory, a read-only root, `no-new-privileges`, `NET_BIND_SERVICE` as its only capability, no privileged
-  mode, device or host namespace, and ports only on the private address. It then starts that immutable id: Docker cannot
-  change these settings of an existing container. On any difference it starts nothing and logs which setting differs.
+  compares it with what the Compose file of this version defines, by equality and not by a list of what is forbidden: the
+  id of the image that the configured reference has now, entrypoint, command, user, the environment (the image's own plus
+  `CADDY_ADMIN`), mounts, root, capabilities, security options, namespaces, devices and ports. Its networks must be `edge`
+  and `control` of this installation, by id and with their configured addresses, and release networks with its label. A
+  field that Docker reports and the comparison does not know counts as a difference when it is not empty or its default,
+  as the engine already does for apps. It then starts that immutable id. Docker can change only limits, the restart policy
+  and networks of an existing container, so it reads the networks again after the start and stops the container if one is
+  not expected. On any difference it logs which setting differs, without its value.
 - **The server does not depend on the gateway.** `depends_on` is removed from the Compose file, and the installer starts the
   server first. It already works without a gateway that answers. So the one that repairs is there also on the first start.
   This needs no change on the host. Setting `net.ipv4.ip_nonlocal_bind` would also work, but changes the whole machine.

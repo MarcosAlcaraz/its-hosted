@@ -37,8 +37,9 @@ know which secrets exist, because it writes the code that uses them.
   encrypted and marked as old, while a container created with it exists, and is removed from output like a current one. It
   is deleted with the last such container. It is never given to a new container.
 - **Limit of this guarantee:** the server never writes a value anywhere itself. For what an app prints, it covers the exact
-  value and not one that the app encodes, splits or changes. The guide says so, and rule 4 of `AGENTS.md` is worded
-  accordingly in this change.
+  value and not one that the app encodes, splits or changes. No filter can cover
+  those, and the only stricter design is to return no logs of an app that has secrets. **Open decision of the maintainer:**
+  rule 4 of `AGENTS.md` has no such exception today. This change can only be built once the maintainer has accepted it.
 - Errors of Docker while creating a container are already described by type and code only. A test proves it with a secret.
 - Deleting an app deletes its secrets. Values can be set before the first deploy, because that is when they are missing:
   the name of the app is then reserved without a release, and shown as `not_deployed`.

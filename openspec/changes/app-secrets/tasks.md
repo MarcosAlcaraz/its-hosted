@@ -14,5 +14,5 @@
 ## 3. Panel and guides
 
 - [ ] 3.1 Add the secrets of an app to its page, with pasting. Done when component tests cover missing ones, saving and that the field is emptied.
-- [ ] 3.2 Show names in `app_status` and `missing_secrets` in `deploy`, update the guides in both languages, and state the limit of rule 4 in `AGENTS.md`. Done when tool tests pass and no result has a value.
+- [ ] 3.2 Show names in `app_status` and `missing_secrets` in `deploy`, update the guides in both languages with the limit of the filter. Done when tool tests pass and no result has a value.
 - [ ] 3.3 Run every check. Done when `pnpm test`, `pnpm lint`, `pnpm typecheck` and `pnpm build` pass.

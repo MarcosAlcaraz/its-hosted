@@ -12,7 +12,7 @@ After the machine restarts, running apps SHALL be reachable again without help, 
 - **THEN** the server does not start it
 
 #### Scenario: Foreign container
-- **WHEN** the container with the configured name and labels has another mount, capability, command or image than the gateway of this installation
+- **WHEN** the container with the configured name and labels has another image, entrypoint, command, environment, mount, capability or network than the gateway of this installation
 - **THEN** it is not started
 
 #### Scenario: First start without the address
