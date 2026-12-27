@@ -34,15 +34,19 @@ The session MUST NOT be stored or sent in a way that an app on another port of t
 - **THEN** the next request with it answers `401`
 
 ### Requirement: Limited attempts
-The server SHALL delay sign-in and setup attempts from an address after repeated failures.
+The server SHALL delay sign-in attempts from an address, as the gateway sees it, after repeated failures. The owner SHALL always be able to end the wait from the server.
 
 #### Scenario: Guessing
 - **WHEN** an address has failed 5 times
 - **THEN** its next attempt is refused with code `too_many_attempts` and the seconds to wait, even with the right password
 
 #### Scenario: Another address
-- **WHEN** one address is waiting
-- **THEN** the owner can sign in from a different one
+- **WHEN** one address is waiting and the gateway sees the owner at a different one
+- **THEN** the owner can sign in
+
+#### Scenario: Shared address
+- **WHEN** every client is seen at the same address, as with a loopback bind, and it is waiting
+- **THEN** a new setup code from the admin CLI works at once and ends the wait
 
 ### Requirement: Private panel
 The panel SHALL be published only on the configured private address, and an app MUST NOT be able to connect to it.

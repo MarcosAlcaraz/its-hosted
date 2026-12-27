@@ -8,8 +8,12 @@ A client with the `deploy` scope SHALL be able to request an action that needs a
 - **THEN** the app keeps running, and the agent gets the id of the request and where the owner decides
 
 #### Scenario: Asked twice
-- **WHEN** the same deletion is requested while one is pending
+- **WHEN** a token requests the same deletion while its own request is pending
 - **THEN** the existing request is returned
+
+#### Scenario: Two agents
+- **WHEN** two tokens request the same deletion and the first token is revoked
+- **THEN** the request of the second one is still pending and that token can read its state
 
 ### Requirement: Only the owner decides
 Approving SHALL need an owner session and the owner's password in the same request. No client token can approve.

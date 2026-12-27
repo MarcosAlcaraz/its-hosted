@@ -40,8 +40,16 @@ A changed value SHALL reach the app only with a new release that passes the heal
 - **THEN** the current release keeps serving and the failure is shown
 
 ### Requirement: Values are removed from output
-Logs and failure details SHALL have stored values of the app with 8 or more characters replaced before they leave the server.
+Every exact occurrence of a secret value of an app SHALL be replaced in logs, failures, results and errors before they are stored or leave the server. This includes replaced values that a container still has. Values shorter than 8 characters MUST be refused.
 
 #### Scenario: App prints its secret
 - **WHEN** an app logs the value of `STRIPE_SECRET`
 - **THEN** clients and the panel see `[secret STRIPE_SECRET]`
+
+#### Scenario: Value replaced while the app runs
+- **WHEN** the owner replaces a value, and the container created with the old one logs it
+- **THEN** the old value is replaced in the output too
+
+#### Scenario: Short value
+- **WHEN** the owner writes a value of 4 characters
+- **THEN** it is refused, with the advice to use `env` for settings that are not secret

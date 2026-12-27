@@ -35,7 +35,11 @@ the same address the panel will use, and may be compromised.
   Only its hash is stored. Using it sets the password and ends every session. A new code replaces the previous one.
 - **Sessions:** 32 random bytes, stored as SHA-256. They end after 12 hours without use, after 7 days, on sign-out and on a
   password change.
-- **Attempts:** after 5 failures from one address, it waits 1 minute, doubling up to 15. Codes and passwords share the count.
+- **Attempts:** after 5 wrong passwords from one address, it waits 1 minute, doubling up to 15. This slows guessing and is not
+  what protects the account: the length of the password is. Several clients can look like one address. With a loopback bind
+  or through SSH, all do, because Docker translates them, and then they share the wait. So there is always another way in:
+  `owner setup` on the server clears every wait. Codes are 128 random bits and have a count of their own, so wrong passwords
+  cannot block the setup.
   The address is `X-Forwarded-For` as Caddy sets it, and only from the gateway's control address. The gateway overwrites
   what the client sent.
 - **Owner actions in the audit log** have source `panel` and no token name. The routes use the same `reply.audited` and

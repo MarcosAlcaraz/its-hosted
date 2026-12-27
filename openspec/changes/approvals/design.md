@@ -25,8 +25,10 @@ the server cannot tell, so the decision is made elsewhere.
   shows no text from the agent, which could be written to convince.
 - Kinds are a closed list in code, each with a schema for its data, a description in both languages and the function that
   starts it. There is no generic action.
-- One pending request for each app and kind: asking again returns the same one. At most 10 pending for each token.
-  Revoking a token cancels its pending requests.
+- One pending request for each token, app and kind: asking again with the same token returns the same one. Another token
+  gets a request of its own, which it can follow and which does not end with the first token. At most 10 pending for each
+  token. Revoking a token cancels its pending requests. When the owner approves one, the others for the same app and kind
+  become `cancelled` in the same transaction. The panel shows them together.
 - `request_app_deletion` returns at once with the id and where the owner decides. It does not wait. `approval_status` reads
   the state, for requests of the same token only.
 - The deletion itself is the operation that exists already. The admin CLI keeps working without the panel.

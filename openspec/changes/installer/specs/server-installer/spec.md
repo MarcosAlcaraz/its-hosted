@@ -33,6 +33,14 @@ Running the installer again SHALL keep the settings and apps, and update the ser
 - **WHEN** the new version does not become healthy
 - **THEN** the previous version and its database are back, and the apps never stopped serving
 
+#### Scenario: Change during an update
+- **WHEN** an agent deploys or the owner changes something between the copy of the database and the end of the update
+- **THEN** it is refused with code `updating`, so going back discards nothing that was accepted
+
+#### Scenario: Deploy in progress
+- **WHEN** an operation is running when the update starts
+- **THEN** the update waits for it to end before it stops the server
+
 ### Requirement: Connect a client
 The installer SHALL authorise a client's key so that it only reaches the API, and create its token.
 

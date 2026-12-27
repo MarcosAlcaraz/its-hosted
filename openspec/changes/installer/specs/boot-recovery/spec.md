@@ -8,9 +8,13 @@ After the machine restarts, running apps SHALL be reachable again without help, 
 - **THEN** the server starts it again until it works, and the apps answer within 1 minute after the address exists
 
 #### Scenario: Stopped on purpose
-- **WHEN** the owner stops the gateway's container and it ends without an error
+- **WHEN** the owner stops the running gateway's container
 - **THEN** the server does not start it
 
 #### Scenario: Foreign container
-- **WHEN** the configured name belongs to a container that is not the gateway of this installation
+- **WHEN** the container with the configured name and labels has another mount, capability, command or image than the gateway of this installation
 - **THEN** it is not started
+
+#### Scenario: First start without the address
+- **WHEN** the containers are created before the private address exists
+- **THEN** the server starts anyway, and starts the gateway once the address exists

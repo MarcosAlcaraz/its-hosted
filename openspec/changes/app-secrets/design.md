@@ -14,7 +14,8 @@ know which secrets exist, because it writes the code that uses them.
 ## Decisions
 - **Manifest:** `secrets: [STRIPE_SECRET]` in the app or in a service. Names follow the rule of `env`, and the same name in
   both is refused. The message for a name in `env` that looks like a secret now points to `secrets`.
-- **Values:** 1 byte to 32 KiB of UTF-8 without NUL. One value per app and name. The owner can also paste lines in the
+- **Values:** 8 characters to 32 KiB of UTF-8 without NUL. Shorter ones are refused, because they could not be removed from
+  output without spoiling it. Such settings belong in `env`. One value per app and name. The owner can also paste lines in the
   format of a `.env` file, which are split in the browser and shown as names before they are saved.
 - **Write only.** Neither the panel nor the CLI shows a value again, only when it was set. There is no route for client
   tokens and no tool. `app_status` lists the names and whether each is set.
@@ -28,9 +29,16 @@ know which secrets exist, because it writes the code that uses them.
   only names. They are never build arguments.
 - **Changing a value** does nothing to running containers. The panel offers "apply", which makes a new release from the
   current images with the same health gate. A rollback also uses the current values: old values are not kept.
-- **Output:** before logs or failure lines leave the server, each value of that app with 8 characters or more is replaced
-  by `[secret NAME]`, also line by line when it has several lines. This helps with accidents and is no guarantee: an app can
-  print a value in another form.
+- **Output:** every exact occurrence of a value of that app is replaced by `[secret NAME]`, before lines are shortened and
+  also for each line of 8 characters or more of a value with several lines. One function does it for app logs, failure
+  lines, operation results and errors. What is stored, such as the reason of a failure, is cleaned before it is stored, so
+  it stays clean when the value changes later.
+- **Replaced values:** a container keeps the value it was created with. A replaced or removed value therefore stays stored,
+  encrypted and marked as old, while a container created with it exists, and is removed from output like a current one. It
+  is deleted with the last such container. It is never given to a new container.
+- **Limit of this guarantee:** the server never writes a value anywhere itself. For what an app prints, it covers the exact
+  value and not one that the app encodes, splits or changes. The guide says so, and rule 4 of `AGENTS.md` is worded
+  accordingly in this change.
 - Errors of Docker while creating a container are already described by type and code only. A test proves it with a secret.
 - Deleting an app deletes its secrets. Values can be set before the first deploy, because that is when they are missing:
   the name of the app is then reserved without a release, and shown as `not_deployed`.

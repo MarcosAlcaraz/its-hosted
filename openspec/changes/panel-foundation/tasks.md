@@ -1,12 +1,12 @@
 ## 1. Owner
 
 - [ ] 1.1 Add the owner account, setup codes and sessions to the store and the admin CLI. Done when tests cover first setup, reset, an expired code, a used code and the end of sessions.
-- [ ] 1.2 Add the limit of attempts and the single password computation. Done when tests with an injected clock cover the wait, its growth and another address.
+- [ ] 1.2 Add the limit of attempts and the single password computation. Done when tests with an injected clock cover the wait, its growth, another address, and a shared address that a new setup code frees.
 
 ## 2. Listener
 
 - [ ] 2.1 Add the panel listener with sign-in, sign-out, session checks and headers. Done when tests cover a client token on the panel, a session on the API and every header.
-- [ ] 2.2 Publish it through the gateway and `deploy/compose.yaml`. Done when the configuration snapshot and compose tests pass, and a `test:docker` test shows that an app cannot reach it and a client of the host can.
+- [ ] 2.2 Publish it through the gateway and `deploy/compose.yaml`. Done when the configuration snapshot and compose tests pass, and a `test:docker` test shows that an app cannot reach it, a client of the host can, and which address the server sees with a loopback bind and with another one.
 - [ ] 2.3 Serve the built panel from memory and add it to the image. Done when tests cover an unknown path, an encoded `..` and content types.
 
 ## 3. Panel

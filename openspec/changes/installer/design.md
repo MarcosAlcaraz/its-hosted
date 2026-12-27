@@ -30,15 +30,26 @@ was already active by then, so ordering the services does not solve it.
   either differs. It only touches files with its own marker.
 - `client add <name> <public key>` authorises the key with its limits, creates the token and prints it once with the
   fingerprint of the host key. `client remove` does the opposite.
-- **Update:** builds the new image under its commit, stops the server, copies the database, starts and waits for `/healthz`
-  and the panel. If that fails, it restores the previous image and the copy together, because an older server may not
+- **Hold:** a marker file in the data folder, set and removed with `its-hosted-admin hold on|off`. While it exists, API and
+  panel answer `503` with code `updating` to every change, and the server starts no operation, build or clean-up. It only
+  loads the routes, so the apps keep serving. The marker is not part of the database, so restoring that does not affect it.
+- **Update:** builds the new image under its commit, sets the hold, waits until no operation runs (after 10 minutes it
+  gives up and changes nothing), stops the server, copies the database, starts the new one, waits for `/healthz` and the
+  panel, and removes the hold. Nothing is accepted between the copy and that moment, so going back loses no change. If that fails, it restores the previous image and the copy together, because an older server may not
   understand a newer database. The apps keep serving meanwhile. The last 3 copies are kept.
 - **Uninstall** lists what it will remove by this installation's labels and Compose project, and asks for the name of the
   server. It keeps the data unless `--delete-data` is given.
 - **Boot:** the check that runs every 10 seconds already restores the routes of a gateway that answers. It now also starts
-  the gateway's container when it is stopped with an error. It uses the immutable id of the configured container and first
-  checks its Compose project, service and image, as it must be the one of this installation. It waits longer after each failure,
-  up to 1 minute. A container that ended without an error was stopped on purpose and stays so.
+  the gateway's container when Docker could not start it: it is not running and `State.Error` is not empty. The exit code is
+  not used, because Caddy never ran. After `docker stop` there is no such error, so the container stays stopped. A crash of
+  Caddy itself is left to its restart policy. It waits longer after each failure, up to 30 seconds.
+- **What may be started.** Labels and names can be copied, so the server reads the stored configuration of the container and
+  compares it with a closed list: the configured image, `caddy run` as its command, the admin volume as its only mount apart
+  from the two in memory, a read-only root, `no-new-privileges`, `NET_BIND_SERVICE` as its only capability, no privileged
+  mode, device or host namespace, and ports only on the private address. It then starts that immutable id: Docker cannot
+  change these settings of an existing container. On any difference it starts nothing and logs which setting differs.
+- **The server does not depend on the gateway.** `depends_on` is removed from the Compose file, and the installer starts the
+  server first. It already works without a gateway that answers. So the one that repairs is there also on the first start.
   This needs no change on the host. Setting `net.ipv4.ip_nonlocal_bind` would also work, but changes the whole machine.
 - The server itself is published on loopback only, so it always starts.
 - Tests: the decisions of the script run in `pnpm test` with stand-ins for `docker`, `sshd` and `systemctl` in the `PATH`.

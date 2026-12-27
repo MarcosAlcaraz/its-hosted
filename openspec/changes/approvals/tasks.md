@@ -1,6 +1,6 @@
 ## 1. Server
 
-- [ ] 1.1 Add requests with states, expiry and limits. Done when tests with an injected clock cover expiry, a repeated request, the limit and a revoked token.
+- [ ] 1.1 Add requests with states, expiry and limits. Done when tests with an injected clock cover expiry, a repeated request, two tokens asking for the same, the limit and a revoked token.
 - [ ] 1.2 Add approval and rejection for the owner. Done when tests cover a wrong password, a new release since the request, an app deleted and created again, a running operation and two approvals at once.
 - [ ] 1.3 Add direct deletion by the owner, and check that no client route deletes or approves. Done when a test walks every route of the API listener.
 
