@@ -28,9 +28,9 @@ sandbox:
   network:
     - registry.npmjs.org
 pr:
-  # It was on for milestone 1. The maintainer decides again for each milestone.
+  # On for milestone 2, as it was for milestone 1. The maintainer decides again for each milestone.
   # With it on, merges need every check below green and an approved independent review of the same commit.
-  autoMerge: false
+  autoMerge: true
   mergeMethod: merge
 ci:
   # Workflow name, not job names. It includes the Docker tests.
