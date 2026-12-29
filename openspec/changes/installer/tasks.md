@@ -1,7 +1,7 @@
 ## 1. Boot
 
 - [ ] 1.1 Start a gateway that stopped with an error. Done when tests with the fake engine cover the wait between attempts, one stopped on purpose, each setting that differs, an unknown one and stopping the server meanwhile.
-- [ ] 1.2 Remove `depends_on` and add `test:docker` tests: the first start and a later one fail because the address is missing, the address appears, and an app answers without help; and containers with copied labels and another mount, entrypoint, `CADDY_ADMIN` or a foreign network with a copied label are not started. Done when they pass in CI.
+- [ ] 1.2 Remove `depends_on` and add `test:docker` tests: the first start and a later one fail because the address is missing, the address appears, and an app answers without help; and containers with copied labels and another mount, entrypoint, `CADDY_ADMIN` or a foreign network with a copied label are not started. Done when `deploy/compose.yaml` has no `depends_on` and the tests type-check and are in the CI Docker job. That job runs them, and has to pass before the change is merged.
 
 ## 2. Installer
 
@@ -13,6 +13,6 @@
 
 ## 3. Use
 
-- [ ] 3.1 Use the installer in the acceptance test in place of its manual steps, and add update and removal. Done when it passes in CI.
+- [ ] 3.1 Use the installer in the acceptance test in place of its manual steps, and add update and removal. Done when it type-checks and is in the CI Docker job. That job runs it, and has to pass before the change is merged.
 - [ ] 3.2 Rewrite the guide in both languages around the installer, with updates, removal and manual steps at the end. Done when tests find each documented command and setting in the script.
 - [ ] 3.3 Run every check. Done when `pnpm test`, `pnpm lint`, `pnpm typecheck` and `pnpm build` pass.

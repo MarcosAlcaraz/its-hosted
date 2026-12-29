@@ -9,7 +9,7 @@
 - [ ] 2.1 Refuse a deploy with missing secrets before the build. Done when a test shows that no build was queued.
 - [ ] 2.2 Pass values to the containers and add "apply". Done when tests cover a deploy, a rollback, a changed value and a failed "apply" that keeps the current release.
 - [ ] 2.3 Remove values from logs and failures. Done when tests cover one line, several lines, a value cut by the line limit, an engine error, a stored failure, and an old value that a running container still prints.
-- [ ] 2.4 Add a `test:docker` test: the service that declares the secret has it, and the other service and the image do not. Done when it passes in CI.
+- [ ] 2.4 Add a `test:docker` test: the service that declares the secret has it, and the other service and the image do not. Done when it type-checks and is in the CI Docker job. That job runs it, and has to pass before the change is merged.
 
 ## 3. Panel and guides
 

@@ -8,7 +8,7 @@
 
 - [ ] 2.1 Add both tools. Done when an in-memory client lists exactly ten tools and tests cover pending, approved, rejected and expired.
 - [ ] 2.2 Add the page of requests, the count and the deletion dialog. Done when component tests cover each state and a name with markup.
-- [ ] 2.3 Extend the browser test: an agent requests, the owner approves and the app is gone. Done when it passes in CI.
+- [ ] 2.3 Extend the browser test: an agent requests, the owner approves and the app is gone. Done when it type-checks and is in the CI Docker job. That job runs it, and has to pass before the change is merged.
 
 ## 3. Use
 
