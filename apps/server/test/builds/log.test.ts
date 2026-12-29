@@ -82,17 +82,27 @@ describe('BoundedLog', () => {
     expect(() => new BoundedLog(MIN_LOG_BYTES - 1)).toThrow(TypeError);
   });
 
-  it('replaces client tokens, also when one is split between chunks', () => {
-    const token = `ih_${'Ab9_-'.repeat(8)}xyz`;
+  it.each(['ih_', 'ihs_'])('replaces %s values, also when one is split anywhere', (prefix) => {
+    const token = `${prefix}${'Ab9_-'.repeat(8)}xyz`;
     const log = new BoundedLog(1000);
     log.append(Buffer.from(`token: ${token.slice(0, 1)}`));
     log.append(Buffer.from(token.slice(1, 20)));
     // While the output may still continue a token, its start is not shown.
     expect(log.snapshot().text).toBe('token: ');
     log.append(Buffer.from(`${token.slice(20)} done\nsecond ${token}\x1b[0m\n`));
-    log.append(Buffer.from('ih_short'));
+    log.append(Buffer.from(`${prefix}short`));
     log.end();
-    expect(log.snapshot().text).toBe('token: [redacted] done\nsecond [redacted]\nih_short');
+    const redacted = 'token: [redacted] done\nsecond [redacted]\n';
+    expect(log.snapshot().text).toBe(`${redacted}${prefix}short`);
+
+    for (let cut = 1; cut < token.length; cut++) {
+      const split = new BoundedLog(1000);
+      split.append(Buffer.from(`a ${token.slice(0, cut)}`));
+      expect(split.snapshot().text).toBe('a ');
+      split.append(Buffer.from(`${token.slice(cut)} b`));
+      split.end();
+      expect(split.snapshot().text).toBe('a [redacted] b');
+    }
   });
 
   it('keeps a short log whole', () => {

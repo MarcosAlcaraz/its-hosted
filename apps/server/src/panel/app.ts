@@ -109,6 +109,7 @@ export function buildPanel(options: PanelOptions): FastifyInstance {
         store: options.store,
         clock: options.clock,
         source: 'panel',
+        refusedReads: true,
         markUsed: (request) => {
           if (request.owner !== null) owner.touch(request.owner);
         },

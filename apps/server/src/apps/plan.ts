@@ -31,13 +31,13 @@ function invalid(message: string): ApiError {
 
 function holdsToken(where: string): ApiError {
   return invalid(
-    `${where} contains a client token of It's Hosted. Remove it, and revoke the token.`,
+    `${where} contains a client token or an owner session of It's Hosted. Remove it, and revoke the token or sign out.`,
   );
 }
 
 /**
- * Refuses client token values anywhere in the configuration that is kept: routes, paths, and names and values of
- * variables. It is public, and tokens of this server have no use in it.
+ * Refuses client token and owner session values anywhere in the configuration that is kept: routes, paths, and names
+ * and values of variables. It is public, and neither has a use in it.
  */
 function refuseTokens(manifest: Manifest): void {
   const { env = {}, services } = manifest;

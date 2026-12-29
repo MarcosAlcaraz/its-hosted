@@ -23,6 +23,8 @@ export interface AuditContext {
   store: Store;
   clock: Clock;
   source: AuditSource;
+  /** Also records the reads that are refused. Other reads never leave a record. */
+  refusedReads?: boolean;
   /** Marks the last use of what an allowed request came with. It is part of the request's transaction. */
   markUsed(request: FastifyRequest): void;
   /** Runs first in the transaction of each change. Throws when the request is not allowed any more. */
@@ -81,10 +83,10 @@ function append(context: AuditContext, request: FastifyRequest, status: number):
 }
 
 /**
- * Records every state-changing request, refused ones included.
+ * Records every state-changing request, refused ones included, and with `refusedReads` the refused reads too.
  *
  * - Changes are recorded in the same transaction as the change itself (`reply.audited`).
- * - Any other state-changing request (refused, failed, or with nothing to change) is recorded
+ * - Any other of these requests (refused, failed, or with nothing to change) is recorded
  *   before its response is sent. If that record cannot be written, the client gets `500 internal`
  *   instead of the route's answer, so no answer is ever given for an unrecorded request.
  */
@@ -105,8 +107,11 @@ export function installAudit(routes: FastifyInstance, context: AuditContext): vo
     return result;
   });
 
+  const leavesRecord = (request: FastifyRequest, status: number): boolean =>
+    !isRead(request.method) || (context.refusedReads === true && outcomeFor(status) === 'denied');
+
   routes.addHook('onSend', async (request, reply, payload) => {
-    if (isRead(request.method) || recorded.has(request)) return payload;
+    if (recorded.has(request) || !leavesRecord(request, reply.statusCode)) return payload;
     try {
       context.store.transaction(() => append(context, request, reply.statusCode));
       recorded.add(request);

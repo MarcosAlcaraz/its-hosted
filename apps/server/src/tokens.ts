@@ -1,11 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { TokenNameSchema, type Scope } from '@its-hosted/contracts';
+import { TOKEN_VALUE_PATTERN, TokenNameSchema, type Scope } from '@its-hosted/contracts';
 import type { Clock } from './clock.js';
 import type { Store } from './store/store.js';
 import type { TokenRecord } from './store/tokens.js';
 
 export const TOKEN_PREFIX = 'ih_';
-const TOKEN_PATTERN = /^ih_[A-Za-z0-9_-]{43}$/;
 
 /** Who made a request. Never holds the token value. */
 export interface AuthContext {
@@ -79,7 +78,7 @@ export class TokenService {
    */
   authenticate(header: string | undefined): AuthContext | null {
     const token = bearerValue(header);
-    if (token === undefined || !TOKEN_PATTERN.test(token)) return null;
+    if (token === undefined || !TOKEN_VALUE_PATTERN.test(token)) return null;
     const hash = hashToken(token);
     const record = this.#store.tokens.findActiveByHash(hash);
     if (record === undefined) return null;

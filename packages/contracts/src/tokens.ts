@@ -7,6 +7,9 @@ export const TOKEN_NAME_RULE =
 
 export const TokenNameSchema = z.string().regex(TOKEN_NAME_PATTERN, { error: TOKEN_NAME_RULE });
 
+/** A whole client token value. An owner session starts differently, so it never matches. */
+export const TOKEN_VALUE_PATTERN = /^ih_[A-Za-z0-9_-]{43}$/;
+
 /** A client token as the owner sees it. Its value is not part of it: it is shown once, when the token is created. */
 export const ClientTokenSchema = z.object({
   id: z.number().int().positive(),

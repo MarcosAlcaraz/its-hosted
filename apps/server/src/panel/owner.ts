@@ -49,6 +49,8 @@ export class OwnerService {
   readonly #clock: Clock;
   readonly #hasher: PasswordHasher;
   readonly #queue = new PasswordQueue();
+  /** Hash of the setup code whose password is waiting or being computed. */
+  #codeInUse: string | undefined;
 
   constructor(store: Store, clock: Clock, options: OwnerServiceOptions = {}) {
     this.#store = store;
@@ -84,10 +86,30 @@ export class OwnerService {
       this.#refuseDuringWait('code', address);
       return this.#refuse('code', address, record);
     }
+    // One request at a time for each code, so that repeating a right one cannot fill the queue. A new code always gets
+    // its place, whatever is waiting: it is the way back in.
+    if (this.#codeInUse === hash) throw tooManyAttempts(1);
+    this.#codeInUse = hash;
+    try {
+      return await this.#computeAndSetUp(address, hash, password, record);
+    } finally {
+      // A newer code may have taken the place.
+      if (this.#codeInUse === hash) this.#codeInUse = undefined;
+    }
+  }
+
+  #computeAndSetUp(
+    address: string,
+    hash: string,
+    password: string,
+    record: RecordChange,
+  ): Promise<string> {
     return this.#queue.run(
       async () => {
+        // It may have expired or been replaced while this waited. Then nothing is computed for it.
+        if (!this.#isSetupCode(hash)) return this.#refuse('code', address, record);
         const passwordHash = await this.#hasher.hash(password);
-        // Another request may have used the code, or the CLI may have replaced it.
+        // Again: the same can happen during the computation.
         if (!this.#isSetupCode(hash)) return this.#refuse('code', address, record);
         return record(200, () => {
           if (!this.#isSetupCode(hash)) throw wrongCode();

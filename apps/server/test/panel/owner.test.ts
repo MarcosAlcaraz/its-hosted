@@ -101,7 +101,9 @@ describe('setup code', () => {
 
     const answers = await Promise.all([setUp(test, code, 'password number 1'), setUp(test, code)]);
 
-    expect(answers.map((a) => a.statusCode)).toEqual([200, 401]);
+    // The second one finds the code in use or, once the first has ended, used.
+    expect(answers[0]?.statusCode).toBe(200);
+    expect([401, 429]).toContain(answers[1]?.statusCode);
     expect((await signIn(test, 'password number 1')).statusCode).toBe(200);
   });
 
@@ -286,19 +288,35 @@ describe('password computation', () => {
   /** Computations that wait until the test ends them. */
   function heldHasher() {
     const held: (() => void)[] = [];
+    const hashed: string[] = [];
     let running = 0;
     let most = 0;
+    const hold = async () => {
+      most = Math.max(most, ++running);
+      await new Promise<void>((resolve) => held.push(resolve));
+      running--;
+    };
     return {
       held,
       most: () => most,
+      /** The passwords whose hash was computed. */
+      hashed,
+      /** Holds the checks of a password only. */
       hasher: {
         hash: fakeHasher.hash,
         verify: async (password: string, stored: string) => {
-          most = Math.max(most, ++running);
-          await new Promise<void>((resolve) => held.push(resolve));
-          running--;
+          await hold();
           return fakeHasher.verify(password, stored);
         },
+      },
+      /** Holds only the hash of a new password. */
+      setupHasher: {
+        hash: async (password: string) => {
+          hashed.push(password);
+          await hold();
+          return fakeHasher.hash(password);
+        },
+        verify: fakeHasher.verify,
       },
     };
   }
@@ -326,6 +344,50 @@ describe('password computation', () => {
     expect((await Promise.all(answers)).filter((a) => a.statusCode === 200)).toHaveLength(
       MAX_WAITING + 1,
     );
+  });
+
+  it('runs once for a setup code that many requests use, and leaves room for a new code', async () => {
+    const { held, hashed, setupHasher } = heldHasher();
+    const test = testPanel({ hasher: setupHasher });
+    const code = test.newCode();
+
+    const first = setUp(test, code, 'password number 1');
+    await vi.waitUntil(() => held.length === 1);
+    // Answered while the first is still computed, whatever address they come from.
+    const others = await Promise.all(
+      Array.from({ length: 30 }, (_, i) => setUp(test, code, PASSWORD, `192.0.2.${i + 1}`)),
+    );
+    expect(new Set(others.map((a) => a.statusCode))).toEqual(new Set([429]));
+    expect(attempts(test)).toEqual(
+      Array<unknown>(30).fill(['panel', 'owner.set_password', 'denied', 429]),
+    );
+
+    // Codes replaced while they wait are not computed, and the newest still works.
+    const checked = vi.spyOn(test.store.owner, 'setupCode');
+    const replaced = setUp(test, test.newCode(), 'password number 2');
+    // A request is in the queue as soon as its code has been checked.
+    await vi.waitUntil(() => checked.mock.calls.length === 1);
+    const newest = test.newCode();
+    const last = setUp(test, newest, 'password number 3');
+    await vi.waitUntil(() => checked.mock.calls.length === 2);
+    expect((await setUp(test, newest)).statusCode).toBe(429);
+    held[0]?.();
+    await vi.waitUntil(() => held.length === 2);
+    held[1]?.();
+
+    const answers = await Promise.all([first, replaced, last]);
+    expect(answers.map((a) => a.statusCode)).toEqual([401, 401, 200]);
+    expect(hashed).toEqual(['password number 1', 'password number 3']);
+    expect((await signIn(test, 'password number 3')).statusCode).toBe(200);
+  });
+
+  it('can be repeated with the same code when it fails', async () => {
+    const hash = vi.fn(fakeHasher.hash).mockRejectedValueOnce(new Error('no memory'));
+    const test = testPanel({ hasher: { ...fakeHasher, hash } });
+    const code = test.newCode();
+
+    expect((await setUp(test, code)).statusCode).toBe(500);
+    expect((await setUp(test, code)).statusCode).toBe(200);
   });
 
   it('ends before the panel has closed, and nothing else starts', async () => {

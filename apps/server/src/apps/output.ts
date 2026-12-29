@@ -18,9 +18,10 @@ export interface RecentOutput {
 }
 
 /**
- * Collects the last lines a service printed, at most `limit`, without terminal escapes and client token values. They
- * stay untrusted text. The output is read as it comes, in chunks of any size, and only the start of the current line
- * and the lines to return are held, so its size never matters. A carriage return ends a line, as a line feed does.
+ * Collects the last lines a service printed, at most `limit`, without terminal escapes and values of client tokens and
+ * owner sessions. They stay untrusted text. The output is read as it comes, in chunks of any size, and only the start
+ * of the current line and the lines to return are held, so its size never matters. A carriage return ends a line, as a
+ * line feed does.
  *
  * A line is cleaned as a whole, so a token that is split between two chunks is still found. When a line is too long to
  * be read whole, what could be the start of a token at the cut is left out with the rest.

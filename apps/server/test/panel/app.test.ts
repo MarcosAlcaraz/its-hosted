@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
 import { AuditPageSchema, CreatedTokenSchema, TokenListSchema } from '@its-hosted/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SECURITY_HEADERS } from '../../src/panel/app.js';
 import { readPanelFiles } from '../../src/panel/files.js';
 import { TokenService } from '../../src/tokens.js';
@@ -33,6 +33,7 @@ describe('separation of owner and clients', () => {
 
     const answers = [
       await test.send('GET', '/server', { session: token }),
+      await test.send('GET', '/tokens', { session: token }),
       await test.send('GET', '/audit', { session: token }),
       await test.send('POST', '/tokens', { session: token, body: { name: 'more', scope } }),
       await test.send('DELETE', '/tokens/1', { session: token }),
@@ -44,9 +45,34 @@ describe('separation of owner and clients', () => {
       expect(answer.json().error.code).toBe('unauthorized');
     }
     expect(test.store.tokens.list()).toEqual(before);
-    expect(test.store.audit.list().map((r) => [r.source, r.outcome])).toEqual(
-      Array<unknown>(3).fill(['panel', 'denied']),
-    );
+    const records = test.store.audit.list().reverse();
+    expect(records.map((r) => [r.source, r.action, r.target, r.outcome, r.status])).toEqual([
+      ['panel', 'GET /panel/v1/server', '/panel/v1/server', 'denied', 401],
+      ['panel', 'GET /panel/v1/tokens', '/panel/v1/tokens', 'denied', 401],
+      ['panel', 'GET /panel/v1/audit', '/panel/v1/audit', 'denied', 401],
+      ['panel', 'token.create', '(invalid name)', 'denied', 401],
+      ['panel', 'token.revoke', 'agent', 'denied', 401],
+      ['panel', 'owner.sign_out', 'owner', 'denied', 401],
+    ]);
+    expect(JSON.stringify(records)).not.toContain(token);
+  });
+
+  it('records no read that is allowed, and gives no answer to a refused one without its record', async () => {
+    const test = testPanel();
+    const session = await test.signedIn();
+    const before = test.store.audit.list();
+    for (const path of ['/server', '/tokens', '/audit']) {
+      expect((await test.send('GET', path, { session })).statusCode).toBe(200);
+    }
+    // Failed, but not refused.
+    expect((await test.send('GET', '/audit?before=x', { session })).statusCode).toBe(400);
+    expect((await test.send('GET', '/unknown', { session })).statusCode).toBe(404);
+    expect(test.store.audit.list()).toEqual(before);
+
+    vi.spyOn(test.store.audit, 'append').mockImplementation(() => {
+      throw new Error('disk I/O error');
+    });
+    expect((await test.send('GET', '/server')).statusCode).toBe(500);
   });
 
   it('has no owner route on the API, and refuses an owner session there', async () => {

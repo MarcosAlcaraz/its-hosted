@@ -12,7 +12,10 @@ export class PasswordQueue {
   #unfinished = 0;
   #stopped = false;
 
-  /** Refuses the work when too much is waiting, unless it is `essential`. */
+  /**
+   * Refuses the work when too much is waiting, unless it is `essential`. Whoever adds essential work limits how much of
+   * it can wait.
+   */
   async run<T>(work: () => Promise<T>, { essential = false } = {}): Promise<T> {
     if (!essential && this.#unfinished > MAX_WAITING) {
       throw tooManyAttempts(1);
