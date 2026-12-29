@@ -52,6 +52,14 @@ server, and there is no public exposure.
 **D8. Own Cloudflare tunnel.** It's Hosted creates and manages its own tunnel. It never edits an existing `cloudflared`
 configuration, so other published services are not at risk.
 
+**D9. The panel has its own listener (milestone 2).** Clients and the owner use different ports, routes and credentials. The
+panel is published by the gateway, so apps cannot reach it, and an agent's SSH tunnel cannot either.
+
+**D10. No cookies in the panel (milestone 2).** Browsers send cookies to every port of a host, and apps are served on other
+ports of the same address.
+
+**D11. Approvals need the password (milestone 2).** An open session is not enough to approve or to delete.
+
 ## Trust boundaries
 - **Server:** has the Docker socket, which equals root on the host. It validates everything and is never exposed to the internet.
 - **MCP client and agent:** limited by the token scopes `read` and `deploy`.
