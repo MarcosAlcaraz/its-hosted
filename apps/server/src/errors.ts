@@ -2,27 +2,34 @@ import type { ErrorBody, ErrorCode } from '@its-hosted/contracts';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { describeError } from './logging.js';
 
+/** What some error codes add to the body. */
+export interface ErrorDetails {
+  /** With `app_busy`: the operation that is changing the app. */
+  operationId?: string;
+  /** With `too_many_attempts`: how long to wait. */
+  retryAfterSeconds?: number;
+}
+
 /** An error meant for the client. Its message must never contain secret values. */
 export class ApiError extends Error {
   readonly statusCode: number;
   readonly code: ErrorCode;
   readonly hint: string | undefined;
-  /** With `app_busy`: the operation that is changing the app. */
-  readonly operationId: string | undefined;
+  readonly details: ErrorDetails;
 
   constructor(
     statusCode: number,
     code: ErrorCode,
     message: string,
     hint?: string,
-    operationId?: string,
+    details: ErrorDetails = {},
   ) {
     super(message);
     this.name = 'ApiError';
     this.statusCode = statusCode;
     this.code = code;
     this.hint = hint;
-    this.operationId = operationId;
+    this.details = details;
   }
 }
 
@@ -30,14 +37,14 @@ export function errorBody(
   code: ErrorCode,
   message: string,
   hint?: string,
-  operationId?: string,
+  details: ErrorDetails = {},
 ): ErrorBody {
   return {
     error: {
       code,
       message,
       ...(hint === undefined ? {} : { hint }),
-      ...(operationId === undefined ? {} : { operationId }),
+      ...details,
     },
   };
 }
@@ -62,9 +69,11 @@ export function installErrorHandlers(app: FastifyInstance): void {
 
   app.setErrorHandler((error: FastifyError | ApiError, request, reply) => {
     if (error instanceof ApiError) {
+      const { retryAfterSeconds } = error.details;
+      if (retryAfterSeconds !== undefined) void reply.header('retry-after', retryAfterSeconds);
       return reply
         .code(error.statusCode)
-        .send(errorBody(error.code, error.message, error.hint, error.operationId));
+        .send(errorBody(error.code, error.message, error.hint, error.details));
     }
     const status = error.statusCode ?? 500;
     const known = BY_STATUS[status];

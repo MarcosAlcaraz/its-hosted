@@ -212,13 +212,13 @@ describe('gateway from deploy/compose.yaml', () => {
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it('publishes the private ports on IPv6 loopback when that is the private bind', async () => {
+  it('publishes the panel and the private ports on IPv6 loopback when that is the private bind', async () => {
     const { stdout } = await compose(['config', '--format', 'json'], { privateBind: '::1' });
     const ipv6 = JSON.parse(stdout) as ComposeModel;
 
     // Compose splits `::1:<port>:<port>` at the last two colons, so the address needs no brackets.
     expect(ipv6.services['gateway']?.ports?.map((port) => port.host_ip)).toEqual(
-      Array<string>(5).fill('::1'),
+      Array<string>(6).fill('::1'),
     );
     expect(checkCompose(ipv6)).toEqual([]);
   });
@@ -451,6 +451,8 @@ describe('gateway from deploy/compose.yaml', () => {
         ITS_HOSTED_API_PORT: String(await freePort()),
         ITS_HOSTED_DATA_DIR: dataDir,
         ITS_HOSTED_PRIVATE_PORTS: changedPorts,
+        // This server runs on the host, without an address on control. `panel.docker.test.ts` checks the panel.
+        ITS_HOSTED_SERVER_CONTROL_ADDRESS: '',
       },
       stderr: (text) => process.stderr.write(text),
       gatewayAdmin: {

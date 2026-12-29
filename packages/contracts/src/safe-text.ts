@@ -5,10 +5,10 @@ import { isSecret } from './secret.js';
 
 export const REDACTED = '[redacted]';
 
-/** Client token values, wherever they appear in a text. */
-const TOKEN_VALUES = /ih_[A-Za-z0-9_-]{43}/g;
+/** Values of client tokens (`ih_`) and owner sessions (`ihs_`), wherever they appear in a text. */
+const TOKEN_VALUES = /ihs?_[A-Za-z0-9_-]{43}/g;
 
-/** Replaces client token values in a text, whatever its length. */
+/** Replaces client token and owner session values in a text, whatever its length. */
 export function replaceTokenValues(text: string): string {
   return text.replace(TOKEN_VALUES, REDACTED);
 }
@@ -22,7 +22,7 @@ const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 
 /**
  * The text without escapes and control characters, with `\n` as the only line break, and without
- * client token values, also those that removing a control character joined together.
+ * client token and owner session values, also those that removing a control character joined together.
  */
 export function sanitize(text: string): string {
   return replaceTokenValues(

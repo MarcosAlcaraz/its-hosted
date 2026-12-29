@@ -287,6 +287,28 @@ describe('buildCaddyConfig', () => {
     expect(JSON.stringify(loopback)).not.toContain('remote_ip');
   });
 
+  describe('the panel', () => {
+    const PANEL = { address: '10.237.11.3', port: 8471 };
+    const EMPTY = { apps: [], probes: [] };
+    const lan = { ...SETTINGS, privateBind: '192.168.1.20', panel: PANEL };
+
+    it('is served without any app, and closed to connections from the edge subnet', () => {
+      const server = buildCaddyConfig(lan, INSTANCE, EMPTY).apps.http.servers['panel'];
+
+      expect(server).toMatchSnapshot();
+      // On loopback, Docker gives every client the edge network's address, and apps cannot reach it.
+      const loopback = buildCaddyConfig({ ...SETTINGS, panel: PANEL }, INSTANCE, EMPTY);
+      expect(loopback.apps.http.servers['panel']?.routes).toEqual(server?.routes.slice(1));
+    });
+
+    it('never shares its port with an app, and needs a specific address', () => {
+      const route = { path: '/', upstream: upstream('r1', 'web', 80) };
+      expectInvalid({ apps: [{ app: 'shop', port: 8471, routes: [route] }], probes: [] }, lan);
+      expectInvalid(EMPTY, { ...lan, panel: { ...PANEL, address: '0.0.0.0' } });
+      expectInvalid(EMPTY, { ...lan, panel: { ...PANEL, port: 0 } });
+    });
+  });
+
   it('never names apps, releases or services in its errors', () => {
     // Valid names can still carry something the client should not see repeated.
     const app = 'token-sk-live-4242';

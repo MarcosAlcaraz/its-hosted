@@ -1,7 +1,7 @@
+import type { AuditOutcome, AuditSource } from '@its-hosted/contracts';
 import type { DatabaseSync } from 'node:sqlite';
 
-export type AuditSource = 'api' | 'cli';
-export type AuditOutcome = 'succeeded' | 'accepted' | 'denied' | 'failed';
+export type { AuditOutcome, AuditSource } from '@its-hosted/contracts';
 
 /** One record of the audit log. `input` must already be redacted. */
 export interface AuditEntry {
@@ -57,11 +57,11 @@ export class AuditRepository {
       );
   }
 
-  /** Most recent records first. */
-  list(limit = 100): AuditRecord[] {
+  /** Most recent records first: those older than the record `before`, when it is given. */
+  list(limit = 100, before = Number.MAX_SAFE_INTEGER): AuditRecord[] {
     const rows = this.#db
-      .prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT ?')
-      .all(limit) as unknown as AuditRow[];
+      .prepare('SELECT * FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?')
+      .all(before, limit) as unknown as AuditRow[];
     return rows.map((row) => ({
       id: row.id,
       time: row.time,

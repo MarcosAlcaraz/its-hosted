@@ -16,6 +16,7 @@ describe('loadConfig', () => {
       logLevel: 'info',
       privatePorts: { first: 20000, last: 20099 },
       gateway: null,
+      panel: null,
       appsMemoryMiB: null,
       sources: { maxUploadBytes: 524_288_000, maxExtractedBytes: 2_147_483_648, maxFiles: 50_000 },
       builds: {
@@ -46,6 +47,7 @@ describe('loadConfig', () => {
       logLevel: 'warn',
       privatePorts: { first: 20000, last: 20099 },
       gateway: null,
+      panel: null,
       appsMemoryMiB: null,
       sources: { ...DEFAULT_SOURCE_LIMITS, maxFiles: 100 },
       builds: { ...DEFAULT_BUILD_SETTINGS, cpus: 1.5, concurrency: 2 },
@@ -171,6 +173,30 @@ describe('loadConfig gateway addresses', () => {
       expect(message).not.toContain(value);
     },
   );
+
+  it('has a panel where the server has an address on control', () => {
+    const env = {
+      ITS_HOSTED_GATEWAY_SOCKET: '/run/its-hosted-gateway/admin.sock',
+      ITS_HOSTED_SERVER_CONTROL_ADDRESS: '10.237.11.3',
+    };
+    const config = loadConfig({ ...env, ITS_HOSTED_PRIVATE_BIND: '::1' });
+
+    expect(config.panel).toEqual({ host: '10.237.11.3', port: 8471, url: 'http://[::1]:8471/' });
+    expect(config.gateway?.panel).toEqual({ address: '10.237.11.3', port: 8471 });
+    expect(loadConfig({ ...env, ITS_HOSTED_GATEWAY_SOCKET: '' }).panel).toBeNull();
+    expect(loadConfig({ ...env, ITS_HOSTED_SERVER_CONTROL_ADDRESS: '' }).gateway?.panel).toBe(
+      undefined,
+    );
+    expect(issues({ ITS_HOSTED_SERVER_CONTROL_ADDRESS: '0.0.0.0' })).toEqual([
+      'ITS_HOSTED_SERVER_CONTROL_ADDRESS',
+    ]);
+  });
+
+  it.each(['8470', '20000', '20099'])('refuses the panel port %s, which is in use', (value) => {
+    expect(
+      issues({ ITS_HOSTED_SERVER_CONTROL_ADDRESS: '10.237.11.3', ITS_HOSTED_PANEL_PORT: value }),
+    ).toEqual(['ITS_HOSTED_PANEL_PORT']);
+  });
 
   it('refuses an edge address outside the edge subnet', () => {
     expect(issues({ ITS_HOSTED_EDGE_SUBNET: '10.9.0.0/24' })).toEqual([

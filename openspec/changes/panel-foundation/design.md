@@ -30,7 +30,9 @@ the same address the panel will use, and may be compromised.
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. There is no inline script or style and nothing
   from other hosts. ESLint forbids `dangerouslySetInnerHTML`.
 - **Password:** 12 to 128 characters, stored with scrypt from `node:crypto` (N=2^15, r=8, p=3, 16 random bytes of salt).
-  One is computed at a time, with a short queue, so sign-in attempts cannot use up the memory.
+  One is computed at a time, with a short queue, so sign-in attempts cannot use up the memory. A setup does not depend on
+  how full that queue is, but only one request per code may be in it: others with the same code get `too_many_attempts`.
+  A new code always has its place, and one that stopped being valid while it waited computes nothing.
 - **Setup and reset** are the same: `its-hosted-admin owner setup` prints a random code valid for 15 minutes and one use.
   Only its hash is stored. Using it sets the password and ends every session. A new code replaces the previous one.
 - **Sessions:** 32 random bytes, stored as SHA-256. They end after 12 hours without use, after 7 days, on sign-out and on a
@@ -39,11 +41,14 @@ the same address the panel will use, and may be compromised.
   what protects the account: the length of the password is. Several clients can look like one address. With a loopback bind
   or through SSH, all do, because Docker translates them, and then they share the wait. So there is always another way in:
   `owner setup` on the server clears every wait. Codes are 128 random bits and have a count of their own, so wrong passwords
-  cannot block the setup.
+  cannot block the setup. Wrong codes cannot either: a right one is accepted also during their wait. An address is
+  forgotten a day after its last failure.
   The address is `X-Forwarded-For` as Caddy sets it, and only from the gateway's control address. The gateway overwrites
   what the client sent.
 - **Owner actions in the audit log** have source `panel` and no token name. The routes use the same `reply.audited` and
-  `config.body` as the API, so records and redaction are the same code.
+  `config.body` as the API, so records and redaction are the same code. The panel also records the reads it refuses,
+  which the API does not: only the owner has something to read there, so each one is somebody else or an ended session.
+  Redaction covers the values of sessions like those of client tokens.
 - **Static files** are read into memory at start from a fixed folder of the image and served by exact name, so no request
   path ever becomes a file path. No new server dependency.
 - **Panel:** React and Vite, one style sheet with variables, light and dark by the system's setting, no component library

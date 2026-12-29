@@ -17,6 +17,38 @@ Cada app recibe un puerto privado que no cambia entre despliegues. Solo se publi
 Abre `http://<ITS_HOSTED_PRIVATE_BIND>:<puerto>/` desde un equipo que llegue a esa dirección. No hacen falta DNS ni
 certificados.
 
+## Abrir el panel
+
+El panel es el lugar donde tú, como propietario, ves el servidor, los tokens y el registro de auditoría. Está en
+`http://<ITS_HOSTED_PRIVATE_BIND>:8471/`.
+
+1. Obtén un código en el servidor. Sirve una sola vez, durante 15 minutos:
+
+   ```sh
+   docker compose -f deploy/compose.yaml exec server its-hosted-admin owner setup
+   ```
+
+2. Abre el panel, elige «¿Es la primera vez, o has olvidado la contraseña?» y escribe el código y una contraseña de 12
+   caracteres o más.
+
+Con el valor por defecto de `ITS_HOSTED_PRIVATE_BIND`, solo el propio servidor puede abrir esa dirección. Desde tu
+ordenador, usa SSH con tu propia cuenta, no con la que usan tus agentes para conectarse, y después abre
+`http://127.0.0.1:8471/`:
+
+```sh
+ssh -L 8471:127.0.0.1:8471 usuario@servidor
+```
+
+- **El panel usa HTTP sin cifrar.** SSH y Tailscale cifran la conexión. En una LAN normal, otras personas de la misma red
+  podrían leer tu contraseña, así que usa una de esas dos opciones.
+- ¿Has olvidado la contraseña? Obtén un código nuevo y úsalo igual. Eso cierra todas tus sesiones.
+- Tras 5 contraseñas incorrectas desde una dirección, el panel la hace esperar: 1 minuto al principio y hasta 15. Por SSH,
+  o con una dirección de loopback, todos tienen la misma dirección y comparten la espera. Un código nuevo termina todas
+  las esperas al momento.
+- Tu sesión pertenece a una pestaña. Termina cuando cierras la pestaña, tras 12 horas sin uso y a los 7 días.
+- Quien tenga acceso de root o a Docker en el servidor puede crear un código y convertirse así en el propietario. A un
+  agente que se ejecute ahí con esos permisos no lo limita nada de esto.
+
 ## Ajustes
 
 Defínelos en el entorno o en un archivo de entorno junto a `compose.yaml`. Todos tienen un valor por defecto.
@@ -27,10 +59,12 @@ Defínelos en el entorno o en un archivo de entorno junto a `compose.yaml`. Todo
 | `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Rango de puertos privados, como mucho 1000. Cambiarlo obliga a reiniciar la pasarela y el servidor. Al arrancar, las apps fuera del nuevo rango pasan a puertos libres dentro de él; si no hay suficientes, el servidor no arranca y no mueve ninguna. |
 | `ITS_HOSTED_APPS_MEMORY_MIB` | tres cuartos de la memoria del equipo | Memoria, en MiB, que pueden usar juntos los contenedores de todas las apps. |
 | `ITS_HOSTED_API_PORT` | `8470` | Puerto de la API en `127.0.0.1` del servidor. |
+| `ITS_HOSTED_PANEL_PORT` | `8471` | Puerto del panel en `ITS_HOSTED_PRIVATE_BIND`. Debe estar fuera del rango de puertos privados y no puede ser `8470`. |
 | `ITS_HOSTED_EDGE_SUBNET` | `10.237.10.0/24` | Subred de la red `edge` (escuchas publicadas de la pasarela). |
 | `ITS_HOSTED_CONTROL_SUBNET` | `10.237.11.0/24` | Subred de la red `control` (servidor y escucha de sondeos). |
 | `ITS_HOSTED_GATEWAY_EDGE_ADDRESS` | `10.237.10.2` | Dirección de la pasarela en `edge`. Debe estar dentro de la subred edge. Se rechazan `0.0.0.0` y `::`. |
 | `ITS_HOSTED_GATEWAY_CONTROL_ADDRESS` | `10.237.11.2` | Dirección de la pasarela en `control`. Debe estar dentro de la subred control. Se rechazan `0.0.0.0` y `::`. |
+| `ITS_HOSTED_SERVER_CONTROL_ADDRESS` | `10.237.11.3` | Dirección del servidor en `control`, donde la pasarela encuentra el panel. Debe estar dentro de la subred control. Se rechazan `0.0.0.0` y `::`. |
 | `ITS_HOSTED_SERVER_IMAGE` | `its-hosted/server:dev` | Imagen del servidor. |
 
 Cambia las subredes solo si chocan con una red que ya usas.

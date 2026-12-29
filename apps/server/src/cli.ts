@@ -1,13 +1,20 @@
-import { NameSchema, SCOPES, type Scope } from '@its-hosted/contracts';
+import {
+  NameSchema,
+  SCOPES,
+  TOKEN_NAME_RULE,
+  TokenNameSchema,
+  type Scope,
+} from '@its-hosted/contracts';
 import { Command, CommanderError, Option } from 'commander';
 import { awaitDeletion, DELETE_KIND, requestDeletion } from './apps/deletion.js';
 import { systemTimer, type Clock, type Timer } from './clock.js';
 import { ConfigError, loadConfig } from './config.js';
+import { OwnerService, SETUP_CODE_MINUTES } from './panel/owner.js';
 import { openDataStore } from './start.js';
 import type { AuditOutcome } from './store/audit.js';
 import type { Store } from './store/store.js';
 import type { TokenRecord } from './store/tokens.js';
-import { TOKEN_NAME_RULE, TokenNameSchema, TokenNameTakenError, TokenService } from './tokens.js';
+import { TokenNameTakenError, TokenService } from './tokens.js';
 
 export interface CliIo {
   env: Readonly<Record<string, string | undefined>>;
@@ -150,6 +157,28 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         throw new CliFailure(`There is no active token named "${name}".`);
       }
       io.stderr(`Revoked token "${name}".\n`);
+    });
+
+  const owner = program.command('owner').description('Manage the owner of the panel.');
+
+  owner
+    .command('setup')
+    .description(
+      'Print a one-time code to set the password in the panel, the first time or after it was forgotten.',
+    )
+    .action(() => {
+      const store = openStore();
+      const { panel } = loadConfig(io.env);
+      const code = store.transaction(() => {
+        const created = new OwnerService(store, clock).createSetupCode();
+        record('owner.setup_code', 'owner', 'succeeded', null);
+        return created;
+      });
+      io.stdout(`${code}\n`);
+      io.stderr(
+        `Enter this code in the panel within ${SETUP_CODE_MINUTES} minutes to set the password. It works once and replaces any earlier code.\n`,
+      );
+      if (panel !== null) io.stderr(`The panel is at ${panel.url}\n`);
     });
 
   const app = program.command('app').description('Manage apps.');

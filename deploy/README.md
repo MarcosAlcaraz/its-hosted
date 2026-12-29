@@ -16,6 +16,36 @@ Each app gets a private port that stays the same across deploys. It is published
 Open `http://<ITS_HOSTED_PRIVATE_BIND>:<port>/` from a device that can reach that address. You do not need DNS or
 certificates.
 
+## Open the panel
+
+The panel is where you, the owner, see the server, the tokens and the audit log. It is at
+`http://<ITS_HOSTED_PRIVATE_BIND>:8471/`.
+
+1. Get a setup code on the server. It works once, for 15 minutes:
+
+   ```sh
+   docker compose -f deploy/compose.yaml exec server its-hosted-admin owner setup
+   ```
+
+2. Open the panel, choose “First time here, or forgot the password?” and enter the code and a password of 12 characters
+   or more.
+
+With the default `ITS_HOSTED_PRIVATE_BIND`, only the server itself can open that address. From your computer, use SSH with
+your own account, not the one that your agents connect with, and then open `http://127.0.0.1:8471/`:
+
+```sh
+ssh -L 8471:127.0.0.1:8471 you@server
+```
+
+- **The panel uses plain HTTP.** SSH and Tailscale encrypt the connection. On a plain LAN, others on the same network
+  could read your password, so use one of those two.
+- Forgot the password? Get a new code and use it the same way. That signs you out everywhere.
+- After 5 wrong passwords from one address, the panel makes it wait: 1 minute at first, up to 15. Through SSH, or with a
+  loopback bind, everybody has the same address and shares the wait. A new setup code ends every wait at once.
+- Your session belongs to one tab. It ends when you close the tab, after 12 hours without use and after 7 days.
+- Whoever has root or Docker access on the server can create a setup code, and so become the owner. An agent that runs
+  there with those rights is not limited by anything here.
+
 ## Settings
 
 Set them in the environment or in an env file next to `compose.yaml`. Every setting has a default.
@@ -26,10 +56,12 @@ Set them in the environment or in an env file next to `compose.yaml`. Every sett
 | `ITS_HOSTED_PRIVATE_PORTS` | `20000-20099` | Range of private ports, at most 1000. Changing it means restarting the gateway and the server. At start, apps outside the new range move to free ports in it; if there are not enough, the server refuses to start and moves none. |
 | `ITS_HOSTED_APPS_MEMORY_MIB` | three quarters of the machine's memory | Memory, in MiB, that the containers of all apps may use together. |
 | `ITS_HOSTED_API_PORT` | `8470` | Port of the API on the server's `127.0.0.1`. |
+| `ITS_HOSTED_PANEL_PORT` | `8471` | Port of the panel on `ITS_HOSTED_PRIVATE_BIND`. It must be outside the range of private ports and cannot be `8470`. |
 | `ITS_HOSTED_EDGE_SUBNET` | `10.237.10.0/24` | Subnet of the `edge` network (published gateway listeners). |
 | `ITS_HOSTED_CONTROL_SUBNET` | `10.237.11.0/24` | Subnet of the `control` network (server and probe listener). |
 | `ITS_HOSTED_GATEWAY_EDGE_ADDRESS` | `10.237.10.2` | Gateway address on `edge`. It must be inside the edge subnet. `0.0.0.0` and `::` are refused. |
 | `ITS_HOSTED_GATEWAY_CONTROL_ADDRESS` | `10.237.11.2` | Gateway address on `control`. It must be inside the control subnet. `0.0.0.0` and `::` are refused. |
+| `ITS_HOSTED_SERVER_CONTROL_ADDRESS` | `10.237.11.3` | Server address on `control`, where the gateway finds the panel. It must be inside the control subnet. `0.0.0.0` and `::` are refused. |
 | `ITS_HOSTED_SERVER_IMAGE` | `its-hosted/server:dev` | Server image. |
 
 Change the subnets only if they clash with a network you already use.

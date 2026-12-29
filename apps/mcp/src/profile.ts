@@ -1,6 +1,6 @@
 import { BlockList, isIP } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
-import { describeIssue, REDACTED, replaceTokenValues } from '@its-hosted/contracts';
+import { describeIssue, TOKEN_VALUE_PATTERN } from '@its-hosted/contracts';
 import type { BoundFolder, FileIdentity } from '@its-hosted/packer';
 import { z } from 'zod';
 import { openConfigFolder, UnsafeFolderError } from './config-folder.js';
@@ -207,7 +207,7 @@ export async function readToken(profile: Profile): Promise<string> {
     throw new ClientError('token_file', 'The configuration folder was replaced.', 'Try again.');
   }
   const token = text.trim();
-  if (replaceTokenValues(token) !== REDACTED) {
+  if (!TOKEN_VALUE_PATTERN.test(token)) {
     throw new ClientError(
       'token_file',
       `The token file of profile "${profile.name}" does not hold a token.`,

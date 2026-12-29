@@ -14,10 +14,12 @@ export { describeIssue, REDACTED, replaceTokenValues } from '@its-hosted/contrac
 export const UNKNOWN_FIELDS = '(unknown fields)';
 const MAX_STRING = 256;
 
-/** The end of a text that more text could still turn into a token value. */
-const TOKEN_START = /i(?:h(?:_[A-Za-z0-9_-]{0,42})?)?$/;
+/* A token value here is that of a client token (`ih_`) or of an owner session (`ihs_`). */
 
-/** Whether a text has a client token value somewhere in it. */
+/** The end of a text that more text could still turn into a token value. */
+const TOKEN_START = /i(?:h(?:s|s?_[A-Za-z0-9_-]{0,42})?)?$/;
+
+/** Whether a text has a token value somewhere in it. */
 export function hasTokenValue(text: string): boolean {
   return replaceTokenValues(text) !== text;
 }

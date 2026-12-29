@@ -16,6 +16,7 @@ export const GATEWAY_FAILED = 'failed';
 
 export const PROBE_PREFIX = '/probe';
 export const PROBE_SERVER = 'probe';
+export const PANEL_SERVER = 'panel';
 const APP_SERVER_PREFIX = 'app-';
 
 /** Where the gateway listens. Fixed per installation. */
@@ -39,6 +40,11 @@ export interface GatewaySettings {
    * after it was recreated. Not part of Caddy's configuration.
    */
   container?: string;
+  /**
+   * The server's panel: its address on `control`, and its port, which is also the one the gateway publishes on the
+   * private bind. Without it the gateway serves no panel.
+   */
+  panel?: { address: string; port: number };
 }
 
 /**
@@ -234,6 +240,9 @@ function hostPort(address: string, port: number): string {
  * - When the private ports are published on an address other than loopback, apps can reach that address. Docker
  *   masquerades their traffic behind the edge network's own address, so connections from the edge subnet are closed
  *   without an answer. Clients on the LAN or the tailnet keep their own address and are served.
+ * - The panel, when the settings have one, gets a listener on the edge address, with the same rule for connections from
+ *   the edge subnet. It depends on no app. The gateway tells the server the client's address, in place of any that the
+ *   client sent.
  * - The probe listener binds to the control address only. Its own answers carry `GATEWAY_HEADER`.
  * - The admin API stays on its Unix socket: a configuration without `admin` would move it to a TCP port.
  * - Caddy's log leaves out the loggers that write request URIs and headers (`UNTRUSTED_LOGGERS`).
@@ -261,6 +270,10 @@ export function buildCaddyConfig(
     ports.add(app.port);
     if (app.routes.length === 0) continue;
     servers[APP_SERVER_PREFIX + app.app] = appServer(settings, instanceId, app);
+  }
+  if (settings.panel !== undefined) {
+    if (ports.has(settings.panel.port)) throw invalidConfig('An app has the port of the panel.');
+    servers[PANEL_SERVER] = panelServer(settings, settings.panel);
   }
   servers[PROBE_SERVER] = probeServer(settings, instanceId, state.probes);
   return {
@@ -291,6 +304,12 @@ function checkSettings(settings: GatewaySettings): void {
   if (!inSubnet(settings.edgeAddress, settings.edgeSubnet)) {
     throw invalidConfig('The edge address must be inside the edge subnet.');
   }
+  if (settings.panel !== undefined) {
+    if (!isListenerAddress(settings.panel.address)) {
+      throw invalidConfig('The address of the panel must be a specific IP address.');
+    }
+    if (!isPort(settings.panel.port)) throw invalidConfig('The port of the panel is not valid.');
+  }
 }
 
 /** Checks the routes of one app: valid paths, each once, and valid upstreams. */
@@ -319,18 +338,48 @@ function appServer(settings: GatewaySettings, instanceId: string, app: AppRoutes
   if (!paths.has('/')) {
     routes.push({ handle: [{ handler: 'static_response', status_code: 404 }], terminal: true });
   }
-  if (!isLoopback(settings.privateBind)) {
-    // Apps reach the published address through Docker's NAT, which gives them the edge network's address.
-    routes.unshift({
-      match: [{ remote_ip: { ranges: [settings.edgeSubnet] } }],
-      handle: [{ handler: 'static_response', abort: true }],
-      terminal: true,
-    });
-  }
   return {
     listen: [hostPort(settings.edgeAddress, app.port)],
     automatic_https: { disable: true },
-    routes,
+    routes: [...refuseApps(settings), ...routes],
+  };
+}
+
+/**
+ * Apps reach a published address other than loopback through Docker's NAT, which gives them the edge network's address.
+ * Their connections are closed without an answer.
+ */
+function refuseApps(settings: GatewaySettings): CaddyRoute[] {
+  if (isLoopback(settings.privateBind)) return [];
+  return [
+    {
+      match: [{ remote_ip: { ranges: [settings.edgeSubnet] } }],
+      handle: [{ handler: 'static_response', abort: true }],
+      terminal: true,
+    },
+  ];
+}
+
+function panelServer(
+  settings: GatewaySettings,
+  panel: NonNullable<GatewaySettings['panel']>,
+): CaddyServer {
+  return {
+    listen: [hostPort(settings.edgeAddress, panel.port)],
+    automatic_https: { disable: true },
+    routes: [
+      ...refuseApps(settings),
+      {
+        handle: [
+          {
+            handler: 'reverse_proxy',
+            upstreams: [{ dial: hostPort(panel.address, panel.port) }],
+            headers: { request: { set: { 'X-Forwarded-For': ['{http.request.remote.host}'] } } },
+          },
+        ],
+        terminal: true,
+      },
+    ],
   };
 }
 

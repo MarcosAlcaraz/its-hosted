@@ -1,10 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { ServerContext } from './app.js';
+import type { Clock } from './clock.js';
 import { errorBody } from './errors.js';
 import { describeError } from './logging.js';
 import { redact, redactTokens } from './redact.js';
-import type { AuditEntry, AuditOutcome } from './store/audit.js';
-import { runSync, type SyncWork } from './store/store.js';
+import type { AuditEntry, AuditOutcome, AuditSource } from './store/audit.js';
+import { runSync, type Store, type SyncWork } from './store/store.js';
 
 declare module 'fastify' {
   interface FastifyReply {
@@ -18,6 +18,19 @@ declare module 'fastify' {
   }
 }
 
+/** What the audit log needs to know about the listener whose requests it records. */
+export interface AuditContext {
+  store: Store;
+  clock: Clock;
+  source: AuditSource;
+  /** Also records the reads that are refused. Other reads never leave a record. */
+  refusedReads?: boolean;
+  /** Marks the last use of what an allowed request came with. It is part of the request's transaction. */
+  markUsed(request: FastifyRequest): void;
+  /** Runs first in the transaction of each change. Throws when the request is not allowed any more. */
+  confirm?(request: FastifyRequest): void;
+}
+
 const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 export function isRead(method: string): boolean {
@@ -28,7 +41,7 @@ export function isRead(method: string): boolean {
 const UNKNOWN_ROUTE = '(unknown route)';
 
 function outcomeFor(status: number): AuditOutcome {
-  if (status === 401 || status === 403) return 'denied';
+  if (status === 401 || status === 403 || status === 429) return 'denied';
   if (status === 202) return 'accepted';
   return status < 400 ? 'succeeded' : 'failed';
 }
@@ -47,12 +60,12 @@ function targetOf(request: FastifyRequest): string {
   }
 }
 
-function entryFor(context: ServerContext, request: FastifyRequest, status: number): AuditEntry {
+function entryFor(context: AuditContext, request: FastifyRequest, status: number): AuditEntry {
   const config = request.routeOptions.config;
   const schema = config.body;
   return {
     time: context.clock.now().toISOString(),
-    source: 'api',
+    source: context.source,
     tokenName: request.auth?.tokenName ?? null,
     action: config.action ?? `${request.method} ${request.routeOptions.url ?? UNKNOWN_ROUTE}`,
     target: targetOf(request),
@@ -62,28 +75,29 @@ function entryFor(context: ServerContext, request: FastifyRequest, status: numbe
   };
 }
 
-/** Writes the audit record. The token's last use is part of the change, so call it in a transaction. */
-function append(context: ServerContext, request: FastifyRequest, status: number): void {
+/** Writes the audit record. The last use of the token or session is part of the change, so call it in a transaction. */
+function append(context: AuditContext, request: FastifyRequest, status: number): void {
   const entry = entryFor(context, request, status);
-  if (request.auth !== null && entry.outcome !== 'denied') context.tokens.markUsed(request.auth);
+  if (entry.outcome !== 'denied') context.markUsed(request);
   context.store.audit.append(entry);
 }
 
 /**
- * Records every state-changing request, refused ones included.
+ * Records every state-changing request, refused ones included, and with `refusedReads` the refused reads too.
  *
  * - Changes are recorded in the same transaction as the change itself (`reply.audited`).
- * - Any other state-changing request (refused, failed, or with nothing to change) is recorded
+ * - Any other of these requests (refused, failed, or with nothing to change) is recorded
  *   before its response is sent. If that record cannot be written, the client gets `500 internal`
  *   instead of the route's answer, so no answer is ever given for an unrecorded request.
  */
-export function installAudit(v1: FastifyInstance, context: ServerContext): void {
+export function installAudit(routes: FastifyInstance, context: AuditContext): void {
   const recorded = new WeakSet<FastifyRequest>();
 
-  v1.decorateReply('audited', function audited<T>(this: FastifyReply, work: SyncWork<T>): T {
+  routes.decorateReply('audited', function audited<T>(this: FastifyReply, work: SyncWork<T>): T {
     const request = this.request;
     if (recorded.has(request)) throw new Error('This request already has an audit record.');
     const recordedWork = (): T => {
+      context.confirm?.(request);
       const value = runSync(work);
       append(context, request, this.statusCode);
       return value;
@@ -93,8 +107,11 @@ export function installAudit(v1: FastifyInstance, context: ServerContext): void 
     return result;
   });
 
-  v1.addHook('onSend', async (request, reply, payload) => {
-    if (isRead(request.method) || recorded.has(request)) return payload;
+  const leavesRecord = (request: FastifyRequest, status: number): boolean =>
+    !isRead(request.method) || (context.refusedReads === true && outcomeFor(status) === 'denied');
+
+  routes.addHook('onSend', async (request, reply, payload) => {
+    if (recorded.has(request) || !leavesRecord(request, reply.statusCode)) return payload;
     try {
       context.store.transaction(() => append(context, request, reply.statusCode));
       recorded.add(request);

@@ -352,6 +352,59 @@ exports[`buildCaddyConfig > routes one service on its private port, bound to the
 }
 `;
 
+exports[`buildCaddyConfig > the panel > is served without any app, and closed to connections from the edge subnet 1`] = `
+{
+  "automatic_https": {
+    "disable": true,
+  },
+  "listen": [
+    "10.237.10.2:8471",
+  ],
+  "routes": [
+    {
+      "handle": [
+        {
+          "abort": true,
+          "handler": "static_response",
+        },
+      ],
+      "match": [
+        {
+          "remote_ip": {
+            "ranges": [
+              "10.237.10.0/24",
+            ],
+          },
+        },
+      ],
+      "terminal": true,
+    },
+    {
+      "handle": [
+        {
+          "handler": "reverse_proxy",
+          "headers": {
+            "request": {
+              "set": {
+                "X-Forwarded-For": [
+                  "{http.request.remote.host}",
+                ],
+              },
+            },
+          },
+          "upstreams": [
+            {
+              "dial": "10.237.11.3:8471",
+            },
+          ],
+        },
+      ],
+      "terminal": true,
+    },
+  ],
+}
+`;
+
 exports[`buildCaddyConfig > tries the longest of two routes first and keeps the path 1`] = `
 {
   "admin": {

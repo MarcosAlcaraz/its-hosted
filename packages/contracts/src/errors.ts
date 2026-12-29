@@ -26,6 +26,7 @@ export const ERROR_CODES = [
   'unhealthy',
   'engine_failed',
   'gateway_failed',
+  'too_many_attempts',
 ] as const;
 
 export const ErrorCodeSchema = z.enum(ERROR_CODES);
@@ -33,7 +34,7 @@ export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
 
 /**
  * Body of every error response: `{ error: { code, message, hint? } }`. With `app_busy`, `operationId` is the operation
- * that is changing the app.
+ * that is changing the app. With `too_many_attempts`, `retryAfterSeconds` is how long to wait.
  */
 export const ErrorBodySchema = z.object({
   error: z.object({
@@ -41,6 +42,7 @@ export const ErrorBodySchema = z.object({
     message: z.string(),
     hint: z.string().optional(),
     operationId: z.string().optional(),
+    retryAfterSeconds: z.number().int().positive().optional(),
   }),
 });
 export type ErrorBody = z.infer<typeof ErrorBodySchema>;

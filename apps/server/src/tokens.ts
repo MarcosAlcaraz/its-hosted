@@ -1,19 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { Scope } from '@its-hosted/contracts';
-import { z } from 'zod';
+import { TOKEN_VALUE_PATTERN, TokenNameSchema, type Scope } from '@its-hosted/contracts';
 import type { Clock } from './clock.js';
 import type { Store } from './store/store.js';
 import type { TokenRecord } from './store/tokens.js';
 
 export const TOKEN_PREFIX = 'ih_';
-const TOKEN_PATTERN = /^ih_[A-Za-z0-9_-]{43}$/;
-
-export const TOKEN_NAME_RULE =
-  'use 1 to 63 lowercase letters, digits or hyphens, starting with a letter or digit';
-
-export const TokenNameSchema = z
-  .string()
-  .regex(/^[a-z0-9][a-z0-9-]{0,62}$/, { error: TOKEN_NAME_RULE });
 
 /** Who made a request. Never holds the token value. */
 export interface AuthContext {
@@ -34,6 +25,11 @@ export function generateToken(): string {
 /** SHA-256 is enough for random values of this length; no salt or slow hash is needed. */
 export function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
+}
+
+/** The value of an `Authorization: Bearer <value>` header. */
+export function bearerValue(header: string | undefined): string | undefined {
+  return /^Bearer +(\S+) *$/i.exec(header ?? '')?.[1];
 }
 
 export class TokenService {
@@ -71,14 +67,18 @@ export class TokenService {
     return this.#store.tokens.revoke(name, this.#clock.now().toISOString());
   }
 
+  /** Revokes this very token, whatever other token has its name now. Returns whether it was active. */
+  revokeById(id: number): boolean {
+    return this.#store.tokens.revokeById(id, this.#clock.now().toISOString());
+  }
+
   /**
    * Resolves an `Authorization` header. Returns `null` for a missing, unknown or revoked token.
    * It changes nothing: call `markUsed` once the request is allowed.
    */
   authenticate(header: string | undefined): AuthContext | null {
-    const match = /^Bearer +(\S+) *$/i.exec(header ?? '');
-    const token = match?.[1];
-    if (token === undefined || !TOKEN_PATTERN.test(token)) return null;
+    const token = bearerValue(header);
+    if (token === undefined || !TOKEN_VALUE_PATTERN.test(token)) return null;
     const hash = hashToken(token);
     const record = this.#store.tokens.findActiveByHash(hash);
     if (record === undefined) return null;

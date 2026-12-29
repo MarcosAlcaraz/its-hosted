@@ -67,8 +67,8 @@ function keepEnd(text: Buffer, budget: number): Buffer {
 
 /**
  * Collects a build's output in bounded memory: the first quarter of the limit and the most recent
- * rest. What falls between them is only counted. Client token values are replaced as the output
- * comes, before anything is kept, also when a token is split between chunks.
+ * rest. What falls between them is only counted. Client token and owner session values are replaced
+ * as the output comes, before anything is kept, also when one is split between chunks.
  */
 export class BoundedLog {
   readonly #maxBytes: number;

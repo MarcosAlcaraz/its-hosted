@@ -14,7 +14,9 @@ import { Gateway, NO_NETWORKS, engineNetworks, type ReleaseProber } from './gate
 import { PortAllocator } from './gateway/ports.js';
 import { Prober } from './gateway/probe.js';
 import { ServerLock, ServerLockedError } from './lock.js';
-import { describeError, unexpectedFailure, type LogStream } from './logging.js';
+import { describeError, unexpectedFailure, type LogOptions, type LogStream } from './logging.js';
+import { buildPanel } from './panel/app.js';
+import { PANEL_DIR, readPanelFiles } from './panel/files.js';
 import { Store } from './store/store.js';
 import { hostSystem, type SystemInfo } from './system.js';
 import { readVersion } from './version.js';
@@ -62,10 +64,14 @@ export interface PrepareOptions {
   builder?: (instanceId: string) => Builder;
   /** Replaces the probes through the gateway. For tests. */
   prober?: ReleaseProber;
+  /** The folder of the built panel. Defaults to where the image has it. */
+  panelDir?: string;
 }
 
 export interface PreparedServer {
   app: FastifyInstance;
+  /** The listener of the panel. `null` when it is not configured. */
+  panel: FastifyInstance | null;
   store: Store;
   /** `null` when no gateway is configured. Started by `startServer`. */
   gateway: Gateway | null;
@@ -137,11 +143,21 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       docker === null
         ? undefined
         : { ...docker, timer, memoryBudgetMiB: appsMemoryBudget(config, system) };
+    const version = readVersion();
+    const log: { log?: LogOptions } =
+      options.log === true
+        ? {
+            log: {
+              level: config.logLevel,
+              ...(options.logStream === undefined ? {} : { stream: options.logStream }),
+            },
+          }
+        : {};
     const app = buildApp({
       store,
       clock,
       system,
-      version: readVersion(),
+      version,
       sources: { dir: join(config.dataDir, SOURCES_DIR), limits: config.sources },
       builds: {
         builder,
@@ -151,26 +167,33 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
           minFreeDiskBytes: builds.minFreeDiskMiB * MIB,
         },
       },
-      ...(options.log === true
-        ? {
-            log: {
-              level: config.logLevel,
-              ...(options.logStream === undefined ? {} : { stream: options.logStream }),
-            },
-          }
-        : {}),
+      ...log,
       ...(options.routes === undefined ? {} : { routes: options.routes }),
       privatePorts: config.privatePorts,
       gateway,
       ...(apps === undefined ? {} : { apps }),
     });
+    const panel =
+      config.panel === null || config.gateway === null
+        ? null
+        : buildPanel({
+            store,
+            clock,
+            system,
+            version,
+            gatewayAddress: config.gateway.controlAddress,
+            files: readPanelFiles(options.panelDir ?? PANEL_DIR),
+            ...log,
+          });
     if (moved > 0) {
       app.log.warn({ apps: moved }, 'apps moved to a private port inside ITS_HOSTED_PRIVATE_PORTS');
     }
     const settle = async (): Promise<void> => docker?.engine.settle();
     const close = async (): Promise<void> => {
       try {
-        await app.close();
+        // Both have ended before anything else goes on, also when one of them failed to stop.
+        const ended = await Promise.allSettled([app.close(), panel?.close()]);
+        for (const result of ended) if (result.status === 'rejected') throw result.reason;
       } finally {
         // Also when something failed to stop: what it was changing in Docker still has to end first.
         await settle();
@@ -179,7 +202,7 @@ export function prepareServer(config: Config, options: PrepareOptions = {}): Pre
       }
     };
     let closing: Promise<void> | undefined;
-    return { app, store: opened, gateway, settle, close: () => (closing ??= close()) };
+    return { app, panel, store: opened, gateway, settle, close: () => (closing ??= close()) };
   } catch (error) {
     store?.close();
     lock.release();
@@ -262,6 +285,9 @@ export async function startServer(options: StartOptions): Promise<StartResult> {
     server = prepareServer(config, options);
     options.onPrepared?.(server);
     await server.app.listen({ host: config.api.host, port: config.api.port });
+    if (config.panel !== null) {
+      await server.panel?.listen({ host: config.panel.host, port: config.panel.port });
+    }
     // Loads the routes of every running app, also when Caddy started empty, and keeps checking in the background.
     void server.gateway?.start();
     return { ok: true, server };

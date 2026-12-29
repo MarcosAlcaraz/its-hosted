@@ -6,7 +6,7 @@ export default defineConfig({
   ssr: { resolve: { conditions: ['source'] } },
   test: {
     environment: 'node',
-    include: ['{apps,packages}/*/test/**/*.test.ts', 'test/*.test.ts'],
+    include: ['{apps,packages}/*/test/**/*.test.{ts,tsx}', 'test/*.test.ts'],
     exclude: ['**/*.docker.test.ts', '**/node_modules/**'],
   },
 });

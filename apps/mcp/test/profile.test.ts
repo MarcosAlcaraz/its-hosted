@@ -224,11 +224,13 @@ describe('the token file', () => {
     const dir = profiles({ profiles: { home: { url: 'http://10.0.0.1' } } });
     expect((await failure(readToken(await loadProfile(dir)))).message).toContain('does not exist');
     const path = join(dir, 'home.token');
-    for (const content of ['', 'hunter2', `${TOKEN} ${TOKEN}`, `x${TOKEN}`, 'x'.repeat(5000)]) {
+    const session = TOKEN.replace('ih_', 'ihs_');
+    const others = ['', 'hunter2', `${TOKEN} ${TOKEN}`, `x${TOKEN}`, session, 'x'.repeat(5000)];
+    for (const content of others) {
       writeFileSync(path, content, { mode: 0o600 });
       const error = await failure(readToken(await loadProfile(dir)));
       expect(error.code).toBe('token_file');
-      expect(`${error.message} ${error.hint}`).not.toMatch(/hunter2|ih_t/);
+      expect(`${error.message} ${error.hint}`).not.toMatch(/hunter2|ihs?_t/);
     }
   });
 });

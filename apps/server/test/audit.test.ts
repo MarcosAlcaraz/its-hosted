@@ -172,6 +172,29 @@ describe('audit log', () => {
     ]);
   });
 
+  it('never keeps an owner session from valid or invalid input', async () => {
+    const { app, store, bearer } = testServer([deployRoute]);
+    const authorization = bearer('laptop', 'deploy');
+    const session = generateToken().replace('ih_', 'ihs_');
+
+    for (const services of [[], 'invalid']) {
+      await app.inject({
+        method: 'POST',
+        url: `/v1/apps/${session}/deploy`,
+        headers: { authorization },
+        payload: { app: `x ${session}`, services },
+      });
+    }
+
+    const records = store.audit.list().reverse();
+    expect(records.map((r) => [r.status, r.target])).toEqual([
+      [200, REDACTED],
+      [400, REDACTED],
+    ]);
+    for (const { input } of records) expect(input).toMatchObject({ app: `x ${REDACTED}` });
+    expect(JSON.stringify(records)).not.toContain(session);
+  });
+
   it('redacts a piped field when either side is secret or it is transformed', async () => {
     const PipedBody = z.object({
       output: z.string().pipe(secret(z.string())),
