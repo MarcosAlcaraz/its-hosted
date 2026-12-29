@@ -161,7 +161,10 @@ export class Gateway {
       throw invalidConfig('The instance id is not valid.');
     // Refuses invalid settings now rather than at the first load.
     buildCaddyConfig(options.settings, options.instanceId, { apps: [], probes: [] });
-    this.settings = Object.freeze({ ...options.settings });
+    this.settings = Object.freeze({
+      ...options.settings,
+      ...(options.settings.panel === undefined ? {} : { panel: { ...options.settings.panel } }),
+    });
     this.#instanceId = options.instanceId;
     this.#admin = options.admin;
     this.#networks = options.networks;
@@ -200,10 +203,12 @@ export class Gateway {
    * Joins Caddy to the release networks of the stored routes and probe targets, then loads the configuration unless
    * Caddy already runs exactly this one, for example after Caddy was recreated empty. Returns whether it loaded. A
    * network that cannot be joined does not hold back the others' traffic: the configuration is still loaded, and the
-   * call then rejects with the join failure.
+   * call then rejects with the join failure. An empty Caddy gets the panel first, so the owner reaches it whatever
+   * happens to the networks and routes of the apps.
    */
   ensureLoaded(): Promise<boolean> {
     return this.#serial(async (signal) => {
+      const opened = await this.#openPanel(signal);
       const state = this.state();
       const desired = this.#build(state);
       const joined = await this.#joinAll(upstreamNetworks(state), signal);
@@ -211,8 +216,17 @@ export class Gateway {
       const loaded = !isDeepStrictEqual(running, desired);
       if (loaded) await this.#admin.load(desired, signal);
       if (joined !== undefined) throw joined.error;
-      return loaded;
+      return loaded || opened;
     });
+  }
+
+  /** Loads the panel alone when Caddy runs nothing. Otherwise apps are served, and they keep their routes. */
+  async #openPanel(signal: AbortSignal): Promise<boolean> {
+    if (this.settings.panel === undefined || (await this.#admin.config(signal)) !== null) {
+      return false;
+    }
+    await this.#admin.load(this.#build({ apps: [], probes: [] }), signal);
+    return true;
   }
 
   /**

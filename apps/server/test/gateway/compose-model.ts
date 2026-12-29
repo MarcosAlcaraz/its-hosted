@@ -123,6 +123,7 @@ export function checkCompose(model: ComposeModel): string[] {
   }
   for (const port of server.ports ?? []) {
     if (port.host_ip !== '127.0.0.1') fail('the API must be published on 127.0.0.1 only');
+    if (port.target !== 8470) fail('the server must publish nothing but the API');
   }
 
   // The server's settings must describe this gateway.
@@ -139,6 +140,11 @@ export function checkCompose(model: ComposeModel): string[] {
   if (settings.controlAddress !== control?.ipv4_address) {
     fail('the control address must be the gateway one');
   }
+  // The panel: only on the server's fixed address on control, and published by the gateway.
+  if (config.panel === null) fail('the server must have the panel');
+  else if (config.panel.host !== server.networks?.['control']?.ipv4_address) {
+    fail('the panel must listen on the address of the server on control');
+  }
   // The server joins this container to release networks, also after it was recreated.
   if (settings.container !== `${model.name ?? ''}-gateway-1`) {
     fail('the server must name the gateway container');
@@ -149,12 +155,13 @@ export function checkCompose(model: ComposeModel): string[] {
     fail('the edge subnet must be the one of the edge network');
   }
   const published = (gateway.ports ?? []).map((port) => port.target).sort((a, b) => a - b);
-  const expected: number[] = [];
+  const expected: number[] = config.panel === null ? [] : [config.panel.port];
   for (let port = config.privatePorts.first; port <= config.privatePorts.last; port++) {
     expected.push(port);
   }
+  expected.sort((a, b) => a - b);
   if (published.join() !== expected.join())
-    fail('the gateway must publish exactly the private ports');
+    fail('the gateway must publish exactly the panel and the private ports');
   return problems;
 }
 

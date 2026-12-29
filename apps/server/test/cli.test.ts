@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli.js';
 import { loadConfig } from '../src/config.js';
-import { DATABASE_FILE, prepareServer } from '../src/start.js';
+import { OwnerService, type RecordChange } from '../src/panel/owner.js';
+import { DATABASE_FILE, openDataStore, prepareServer } from '../src/start.js';
 import { generateToken, hashToken } from '../src/tokens.js';
 import { fakeClock, fakeSystem, tempDir } from './helpers.js';
 
@@ -59,6 +60,37 @@ describe('token create', () => {
     expect(badName).toMatchObject({ code: 1, stdout: '' });
     expect(badScope.code).not.toBe(0);
     expect(badScope.stdout).toBe('');
+  });
+});
+
+describe('owner setup', () => {
+  it('prints a new code that sets the password, and stores only its hash', async () => {
+    const dataDir = tempDir();
+    const first = await cli(dataDir, 'owner', 'setup');
+    const second = await cli(dataDir, 'owner', 'setup');
+    const code = second.stdout.trim();
+
+    expect(second.code).toBe(0);
+    expect(code).toMatch(/^[0-9A-F]{4}(-[0-9A-F]{4}){7}$/);
+    expect(second.stderr).toContain('within 15 minutes');
+    const store = openDataStore(dataDir);
+    try {
+      const owner = new OwnerService(store, fakeClock());
+      const record = <T>(_status: number, change: () => T) => store.transaction(change as never);
+      const setUp = (value: string) =>
+        owner.setUp('192.0.2.1', value, 'a long password', record as RecordChange);
+      await expect(setUp(first.stdout.trim())).rejects.toThrow('not valid');
+      expect(await setUp(code)).toMatch(/^ihs_/);
+      expect(store.audit.list()).toMatchObject([
+        { source: 'cli', action: 'owner.setup_code', target: 'owner', outcome: 'succeeded' },
+        { source: 'cli', action: 'owner.setup_code', target: 'owner', outcome: 'succeeded' },
+      ]);
+    } finally {
+      store.close();
+    }
+    const stored = readFileSync(join(dataDir, DATABASE_FILE)).toString('latin1');
+    expect(stored).not.toContain(code);
+    expect(stored).not.toContain(code.replaceAll('-', ''));
   });
 });
 

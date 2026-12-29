@@ -7,6 +7,8 @@ const DOCKER_MODULES = '^(dockerode|docker-modem)($|\\x2F)';
 const DOCKER_MESSAGE =
   'Only apps/server/src/engine may use dockerode. Go through the ContainerEngine interface.';
 
+const HTML_MESSAGE = 'Names, messages and logs are untrusted text. Let React write them as text.';
+
 const restrictDocker = (allowTypeImports) => [
   'error',
   { patterns: [{ regex: DOCKER_MODULES, message: DOCKER_MESSAGE, allowTypeImports }] },
@@ -34,6 +36,18 @@ export default tseslint.config(
         {
           selector: `CallExpression[callee.name='require'][arguments.0.value=/${DOCKER_MODULES}/]`,
           message: DOCKER_MESSAGE,
+        },
+        {
+          selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']",
+          message: HTML_MESSAGE,
+        },
+        {
+          selector: "Property[key.name='dangerouslySetInnerHTML']",
+          message: HTML_MESSAGE,
+        },
+        {
+          selector: "Property[key.value='dangerouslySetInnerHTML']",
+          message: HTML_MESSAGE,
         },
       ],
     },

@@ -24,11 +24,15 @@ describe('deploy/compose.yaml', () => {
     expect(checkCompose(fixture.config)).toEqual([]);
   });
 
-  it('publishes the private ports on 127.0.0.1 by default and binds the gateway to fixed addresses', () => {
+  it('publishes the panel and the private ports on 127.0.0.1 by default and binds the gateway to fixed addresses', () => {
     const gateway = fixture.config.services['gateway'];
 
     expect(new Set(gateway?.ports?.map((port) => port.host_ip))).toEqual(new Set(['127.0.0.1']));
-    expect(gateway?.ports).toHaveLength(100);
+    expect(gateway?.ports).toHaveLength(101);
+    expect(gateway?.ports?.map((port) => port.target)).toContain(8471);
+    expect(fixture.config.services['server']?.networks?.['control']).toEqual({
+      ipv4_address: '10.237.11.3',
+    });
     expect(gateway?.networks).toEqual({
       edge: { ipv4_address: '10.237.10.2', gw_priority: 100 },
       control: { ipv4_address: '10.237.11.2' },
@@ -48,6 +52,19 @@ describe('deploy/compose.yaml', () => {
           ITS_HOSTED_PRIVATE_BIND: '192.0.2.10',
         }),
       'the private bind must be the published address',
+    ],
+    [
+      'a panel that the server publishes itself',
+      (model) => model.services['server']?.ports?.push({ host_ip: '127.0.0.1', target: 8471 }),
+      'the server must publish nothing but the API',
+    ],
+    [
+      'a panel on another address than the one of the server on control',
+      (model) =>
+        Object.assign(model.services['server']?.environment ?? {}, {
+          ITS_HOSTED_SERVER_CONTROL_ADDRESS: '0.0.0.1',
+        }),
+      'the panel must listen on the address of the server on control',
     ],
     [
       'a control network with outside access',

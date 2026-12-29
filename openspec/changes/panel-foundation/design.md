@@ -39,7 +39,8 @@ the same address the panel will use, and may be compromised.
   what protects the account: the length of the password is. Several clients can look like one address. With a loopback bind
   or through SSH, all do, because Docker translates them, and then they share the wait. So there is always another way in:
   `owner setup` on the server clears every wait. Codes are 128 random bits and have a count of their own, so wrong passwords
-  cannot block the setup.
+  cannot block the setup. Wrong codes cannot either: a right one is accepted also during their wait. An address is
+  forgotten a day after its last failure.
   The address is `X-Forwarded-For` as Caddy sets it, and only from the gateway's control address. The gateway overwrites
   what the client sent.
 - **Owner actions in the audit log** have source `panel` and no token name. The routes use the same `reply.audited` and

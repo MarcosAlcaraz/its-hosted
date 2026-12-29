@@ -998,7 +998,7 @@ export class AppService {
         'app_busy',
         `Operation ${active.id} is changing this app.`,
         'Wait until that operation has ended and try again.',
-        active.id,
+        { operationId: active.id },
       );
     }
     if (this.#store.apps.get(app)?.state === 'deleting') {

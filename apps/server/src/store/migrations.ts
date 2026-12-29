@@ -195,4 +195,60 @@ export const MIGRATIONS: readonly Migration[] = [
     ],
     sql: '',
   },
+  {
+    version: 8,
+    name: 'owner and panel',
+    sql: `
+      -- SQLite cannot change a CHECK, so the table is made again with 'panel' as a source. The records keep their ids.
+      DROP TRIGGER audit_log_no_update;
+      DROP TRIGGER audit_log_no_delete;
+      ALTER TABLE audit_log RENAME TO audit_log_7;
+      CREATE TABLE audit_log (
+        id INTEGER PRIMARY KEY,
+        time TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('api', 'cli', 'panel')),
+        token_name TEXT,
+        action TEXT NOT NULL,
+        target TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('succeeded', 'accepted', 'denied', 'failed')),
+        status INTEGER,
+        input TEXT
+      ) STRICT;
+      INSERT INTO audit_log (id, time, source, token_name, action, target, outcome, status, input)
+        SELECT id, time, source, token_name, action, target, outcome, status, input FROM audit_log_7;
+      DROP TABLE audit_log_7;
+      CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+      CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log
+        BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+
+      -- One row each: the owner's password and the setup code that was not used yet. Only hashes.
+      CREATE TABLE owner (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        password_hash TEXT NOT NULL,
+        password_set_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE owner_setup_code (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE TABLE owner_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT NOT NULL
+      ) STRICT;
+
+      -- Wrong passwords and wrong codes of each address, counted apart. In the database, because the admin CLI clears them.
+      CREATE TABLE owner_attempts (
+        kind TEXT NOT NULL CHECK (kind IN ('password', 'code')),
+        address TEXT NOT NULL,
+        failures INTEGER NOT NULL,
+        last_failed_at TEXT NOT NULL,
+        PRIMARY KEY (kind, address)
+      ) STRICT;
+    `,
+  },
 ];

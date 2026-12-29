@@ -47,6 +47,7 @@ jobs:
           node-version-file: .nvmrc
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @its-hosted/panel exec playwright install --with-deps --only-shell chromium
       - run: pnpm test:docker
         env:
           ITS_HOSTED_DISPOSABLE_DOCKER: '1'

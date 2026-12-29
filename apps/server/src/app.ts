@@ -4,6 +4,7 @@ import type { z } from 'zod';
 import { appRoutes } from './apps/routes.js';
 import { AppService, type AppServiceOptions } from './apps/service.js';
 import { installAudit, isRead } from './audit.js';
+import { validateBody } from './body.js';
 import { buildRoutes } from './builds/routes.js';
 import { BuildService, type BuildServiceOptions } from './builds/service.js';
 import type { Clock } from './clock.js';
@@ -12,7 +13,6 @@ import type { Gateway } from './gateway/gateway.js';
 import { PortAllocator, type PortRange } from './gateway/ports.js';
 import { describeError, loggerOptions, SafeLogController, type LogOptions } from './logging.js';
 import { OperationRunner } from './operations.js';
-import { describeIssue } from './redact.js';
 import { operationRoutes } from './routes/operations.js';
 import { serverRoutes } from './routes/server.js';
 import { sourceRoutes } from './sources/routes.js';
@@ -192,7 +192,14 @@ export function buildApp(options: AppOptions): FastifyInstance {
       requireDeclaredScopes(v1);
       authenticate(v1, context);
       validateBody(v1);
-      installAudit(v1, context);
+      installAudit(v1, {
+        store: context.store,
+        clock: context.clock,
+        source: 'api',
+        markUsed: ({ auth }) => {
+          if (auth !== null) context.tokens.markUsed(auth);
+        },
+      });
       // Its own handler, so unknown routes also need a token and leave an audit record.
       v1.setNotFoundHandler(notFound);
       const builtIn = [
@@ -243,18 +250,5 @@ function authenticate(v1: FastifyInstance, context: ServerContext): void {
     }
     // Other requests are marked together with their audit record.
     if (isRead(request.method)) context.tokens.markUsed(auth);
-  });
-}
-
-function validateBody(v1: FastifyInstance): void {
-  v1.addHook('preValidation', async (request) => {
-    const schema = request.routeOptions.config.body;
-    if (schema === undefined) return;
-    const parsed = schema.safeParse(request.body ?? {}, { reportInput: false });
-    if (!parsed.success) {
-      const details = parsed.error.issues.map((issue) => describeIssue(schema, issue)).join('; ');
-      throw new ApiError(400, 'invalid_request', 'The request body is not valid.', details);
-    }
-    request.body = parsed.data;
   });
 }

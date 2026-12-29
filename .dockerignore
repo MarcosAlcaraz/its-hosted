@@ -5,6 +5,13 @@
 !pnpm-workspace.yaml
 !tsconfig.base.json
 !apps/*/package.json
+!apps/panel/index.html
+!apps/panel/public/icon.svg
+!apps/panel/src/**/*.css
+!apps/panel/src/**/*.ts
+!apps/panel/src/**/*.tsx
+!apps/panel/tsconfig.json
+!apps/panel/vite.config.ts
 !apps/server/tsconfig.build.json
 !apps/server/tsconfig.json
 !apps/server/src/**/*.ts

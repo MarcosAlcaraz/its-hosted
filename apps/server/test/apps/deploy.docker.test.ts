@@ -163,6 +163,8 @@ describe('a front end and a back end', { timeout: TIMEOUT_MS }, () => {
       ITS_HOSTED_API_HOST: '127.0.0.1',
       ITS_HOSTED_API_PORT: String(await freePort()),
       ITS_HOSTED_DATA_DIR: dataDir,
+      // This server runs on the host, without an address on control, so it has no panel.
+      ITS_HOSTED_SERVER_CONTROL_ADDRESS: '',
       ITS_HOSTED_BUILD_MIN_FREE_DISK_MIB: '512',
       ITS_HOSTED_BUILD_MEMORY_MIB: '1024',
     };

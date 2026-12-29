@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { writeFileSync } from 'node:fs';
 import { get } from 'node:http';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -9,7 +10,13 @@ import { FakeContainerEngine, FakeDockerHost } from '../../src/engine/fake.js';
 import { ownLabels } from '../../src/engine/labels.js';
 import { networkName, serviceAlias } from '../../src/engine/policy.js';
 import { CaddyAdminClient } from '../../src/gateway/admin.js';
-import type { ProbeTarget, Route, Upstream, UpstreamNetwork } from '../../src/gateway/config.js';
+import type {
+  GatewaySettings,
+  ProbeTarget,
+  Route,
+  Upstream,
+  UpstreamNetwork,
+} from '../../src/gateway/config.js';
 import { GatewayError } from '../../src/gateway/errors.js';
 import {
   DEFAULT_RESTORE_TIMEOUT_MS,
@@ -164,6 +171,7 @@ interface SetupOptions {
   prober?: (timer: FakeTimer) => ReleaseProber;
   /** Replaces the fake networks. */
   networks?: GatewayNetworks;
+  settings?: Partial<GatewaySettings>;
 }
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -179,7 +187,7 @@ async function setup(options: SetupOptions = {}): Promise<Setup> {
   const networks = new FakeNetworks(() => caddy.loads.length);
   const prober = new FakeProber();
   const gateway = new Gateway({
-    settings: SETTINGS,
+    settings: { ...SETTINGS, ...options.settings },
     instanceId: INSTANCE,
     admin: caddy.client(),
     networks: options.networks ?? networks,
@@ -338,6 +346,31 @@ describe('Gateway', () => {
     await expectGatewayError(gateway.ensureLoaded(), 'GATEWAY_NO_NETWORKS');
 
     expect(caddy.config).toEqual(gateway.configuration());
+  });
+
+  it('opens the panel in an empty Caddy before it joins the networks of apps, and never closes it', async () => {
+    const { networks, caddy, store, timer, gateway } = await setup({
+      settings: { panel: { address: '10.237.11.3', port: 8471 } },
+    });
+    runningApp(store, timer, 'blog');
+    const servers = (config: unknown) =>
+      Object.keys((config as { apps: { http: { servers: object } } }).apps.http.servers);
+    networks.failure = new GatewayError('GATEWAY_NO_NETWORKS', 'No networks.');
+
+    await expectGatewayError(gateway.ensureLoaded(), 'GATEWAY_NO_NETWORKS');
+
+    expect(caddy.loads.map(servers)).toEqual([
+      ['panel', 'probe'],
+      ['app-blog', 'panel', 'probe'],
+    ]);
+    expect(networks.loadsBefore).toEqual([1]);
+
+    // A Caddy that serves apps keeps them: their routes are not taken away for the panel.
+    networks.failure = null;
+    caddy.config = { apps: {} };
+    expect(await gateway.ensureLoaded()).toBe(true);
+    expect(caddy.loads.slice(2).map(servers)).toEqual([['app-blog', 'panel', 'probe']]);
+    expect(await gateway.ensureLoaded()).toBe(false);
   });
 
   describe('after Caddy was recreated, before the next check', () => {
@@ -997,6 +1030,55 @@ describe('server start', () => {
     cleanups.push(() => result.server.close());
 
     expect(JSON.stringify(await loaded)).toContain('app-blog');
+  });
+
+  it('listens for the panel apart from the API, tells the gateway about it and stops both', async () => {
+    const caddy = await FakeCaddy.start();
+    cleanups.push(() => caddy.close());
+    const panelDir = tempDir();
+    writeFileSync(join(panelDir, 'index.html'), 'the panel');
+    const [api, panel] = [await freePort(), await freePort()];
+    const loaded = caddy.nextLoad();
+    const env = {
+      ITS_HOSTED_DATA_DIR: tempDir(),
+      ITS_HOSTED_GATEWAY_SOCKET: SETTINGS.adminSocket,
+      ITS_HOSTED_API_PORT: String(api),
+      ITS_HOSTED_SERVER_CONTROL_ADDRESS: '127.0.0.1',
+      ITS_HOSTED_PANEL_PORT: String(panel),
+    };
+    const result = await startServer({
+      ...{ env, stderr: () => {}, system: fakeSystem, timer: fakeTimer(), panelDir },
+      gatewayAdmin: caddy.client(),
+    });
+    if (!result.ok) throw new Error('The server did not start.');
+    cleanups.push(() => result.server.close());
+
+    const get = async (port: number, path: string) => {
+      const answer = await fetch(`http://127.0.0.1:${port}${path}`);
+      return [answer.status, await answer.text()];
+    };
+    expect(await get(panel, '/')).toEqual([200, 'the panel']);
+    expect((await get(panel, '/panel/v1/server'))[0]).toBe(401);
+    expect((await get(panel, '/healthz'))[0]).toBe(404);
+    expect((await get(api, '/'))[0]).toBe(404);
+    expect((await get(api, '/panel/v1/server'))[0]).toBe(404);
+    expect(JSON.stringify(await loaded)).toContain(`"dial":"127.0.0.1:${panel}"`);
+
+    await result.server.close();
+    await expect(get(panel, '/')).rejects.toThrow();
+    await expect(get(api, '/healthz')).rejects.toThrow();
+  });
+
+  it('does not start with a panel it cannot serve, and releases the data directory', async () => {
+    const env = {
+      ITS_HOSTED_DATA_DIR: tempDir(),
+      ITS_HOSTED_GATEWAY_SOCKET: SETTINGS.adminSocket,
+      ITS_HOSTED_SERVER_CONTROL_ADDRESS: '127.0.0.1',
+    };
+    expect(() =>
+      prepareServer(loadConfig(env), { system: fakeSystem, panelDir: tempDir() }),
+    ).toThrow('no index.html');
+    await prepareServer({ ...loadConfig(env), panel: null }, { system: fakeSystem }).close();
   });
 
   /** Lets the server work until `done` holds, or for long enough to show that it does not. */

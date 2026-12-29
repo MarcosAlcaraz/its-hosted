@@ -113,6 +113,9 @@ export const DEFAULT_BUILD_SETTINGS = Object.freeze({
 /** The part of the server's memory that apps may use together, unless `ITS_HOSTED_APPS_MEMORY_MIB` is set. */
 export const DEFAULT_APPS_MEMORY_SHARE = 0.75;
 
+/** Outside the default range of the private ports of apps. */
+export const DEFAULT_PANEL_PORT = 8471;
+
 const ConfigSchema = z.object({
   ITS_HOSTED_API_HOST: ip.default('127.0.0.1'),
   ITS_HOSTED_API_PORT: port.default(8470),
@@ -139,6 +142,9 @@ const ConfigSchema = z.object({
   // Where the private ports are published, and the edge network. They decide which clients the gateway refuses.
   ITS_HOSTED_PRIVATE_BIND: privateBindAddress.default('127.0.0.1'),
   ITS_HOSTED_EDGE_SUBNET: subnet.default('10.237.10.0/24'),
+  // The server's own address on `control`, where only the gateway reaches the panel. No panel without it.
+  ITS_HOSTED_SERVER_CONTROL_ADDRESS: listenerAddress.optional(),
+  ITS_HOSTED_PANEL_PORT: port.default(DEFAULT_PANEL_PORT),
   ITS_HOSTED_SOURCE_MAX_BYTES: count(DEFAULT_SOURCE_LIMITS.maxUploadBytes),
   ITS_HOSTED_SOURCE_MAX_EXTRACTED_BYTES: count(DEFAULT_SOURCE_LIMITS.maxExtractedBytes),
   ITS_HOSTED_SOURCE_MAX_FILES: count(DEFAULT_SOURCE_LIMITS.maxFiles),
@@ -164,10 +170,20 @@ export interface Config {
   privatePorts: PortRange;
   /** `null` when no gateway is configured. */
   gateway: GatewaySettings | null;
+  /** `null` without a gateway or an address of the server on `control`. */
+  panel: PanelConfig | null;
   sources: SourceLimits;
   builds: BuildConfig;
   /** The most memory all apps may use together. `null` for the default share of the server's memory. */
   appsMemoryMiB: number | null;
+}
+
+/** The panel's listener. The gateway publishes it on the private bind, with the same port. */
+export interface PanelConfig {
+  host: string;
+  port: number;
+  /** Where the owner opens it. */
+  url: string;
 }
 
 /** How images are built. */
@@ -241,11 +257,13 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
       },
     ]);
   }
+  const panel = panelConfig(values);
   return {
     api: { host: values.ITS_HOSTED_API_HOST, port: values.ITS_HOSTED_API_PORT },
     dataDir: values.ITS_HOSTED_DATA_DIR,
     logLevel: values.ITS_HOSTED_LOG_LEVEL,
     privatePorts: values.ITS_HOSTED_PRIVATE_PORTS,
+    panel,
     gateway:
       values.ITS_HOSTED_GATEWAY_SOCKET === undefined
         ? null
@@ -256,6 +274,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
             probePort: values.ITS_HOSTED_GATEWAY_PROBE_PORT,
             privateBind: values.ITS_HOSTED_PRIVATE_BIND,
             edgeSubnet: values.ITS_HOSTED_EDGE_SUBNET,
+            ...(panel === null ? {} : { panel: { address: panel.host, port: panel.port } }),
             ...(values.ITS_HOSTED_GATEWAY_CONTAINER === undefined
               ? {}
               : { container: values.ITS_HOSTED_GATEWAY_CONTAINER }),
@@ -275,4 +294,23 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>): C
     },
     appsMemoryMiB: values.ITS_HOSTED_APPS_MEMORY_MIB ?? null,
   };
+}
+
+/** The panel needs the gateway, which publishes it, and a port that nothing else uses. */
+function panelConfig(values: z.output<typeof ConfigSchema>): PanelConfig | null {
+  const host = values.ITS_HOSTED_SERVER_CONTROL_ADDRESS;
+  const port = values.ITS_HOSTED_PANEL_PORT;
+  if (values.ITS_HOSTED_GATEWAY_SOCKET === undefined || host === undefined) return null;
+  const apps = values.ITS_HOSTED_PRIVATE_PORTS;
+  const refuse = (message: string): never => {
+    throw new ConfigError([{ variable: 'ITS_HOSTED_PANEL_PORT', message }]);
+  };
+  if (port >= apps.first && port <= apps.last) {
+    refuse('expected a port outside ITS_HOSTED_PRIVATE_PORTS');
+  }
+  if (port === values.ITS_HOSTED_API_PORT) {
+    refuse('expected another port than the one of the API inside the server');
+  }
+  const bind = values.ITS_HOSTED_PRIVATE_BIND;
+  return { host, port, url: `http://${bind.includes(':') ? `[${bind}]` : bind}:${port}/` };
 }

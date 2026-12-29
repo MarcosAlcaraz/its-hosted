@@ -7,6 +7,7 @@ export { ApiError, errorBody } from './errors.js';
 export * from './gateway/index.js';
 export { ServerLockedError } from './lock.js';
 export { OperationRunner } from './operations.js';
+export { buildPanel, type PanelOptions } from './panel/app.js';
 export { prepareServer, startServer, type PreparedServer, type StartResult } from './start.js';
 export { Store, StoreError } from './store/store.js';
 export { hostSystem, type SystemInfo } from './system.js';

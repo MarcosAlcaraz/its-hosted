@@ -24,6 +24,9 @@ services:
       ITS_HOSTED_GATEWAY_EDGE_ADDRESS: ${ITS_HOSTED_GATEWAY_EDGE_ADDRESS:-10.237.10.2}
       ITS_HOSTED_GATEWAY_CONTROL_ADDRESS: ${ITS_HOSTED_GATEWAY_CONTROL_ADDRESS:-10.237.11.2}
       ITS_HOSTED_GATEWAY_PROBE_PORT: '8480'
+      # The panel listens on the server's address on control only. The gateway publishes it.
+      ITS_HOSTED_SERVER_CONTROL_ADDRESS: ${ITS_HOSTED_SERVER_CONTROL_ADDRESS:-10.237.11.3}
+      ITS_HOSTED_PANEL_PORT: ${ITS_HOSTED_PANEL_PORT:-8471}
       # Caddy's container. The server joins it to the release networks of the routes it serves, also after it was
       # recreated.
       ITS_HOSTED_GATEWAY_CONTAINER: ${COMPOSE_PROJECT_NAME}-gateway-1
@@ -41,7 +44,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       api: {}
-      control: {}
+      control:
+        ipv4_address: ${ITS_HOSTED_SERVER_CONTROL_ADDRESS:-10.237.11.3}
     depends_on:
       - gateway
 
@@ -62,7 +66,8 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      # Private addresses: one port per app, only on ITS_HOSTED_PRIVATE_BIND (a LAN or Tailscale address).
+      # The panel and the private addresses, one port per app: only on ITS_HOSTED_PRIVATE_BIND (a LAN or Tailscale address).
+      - ${ITS_HOSTED_PRIVATE_BIND:-127.0.0.1}:${ITS_HOSTED_PANEL_PORT:-8471}:${ITS_HOSTED_PANEL_PORT:-8471}
       - ${ITS_HOSTED_PRIVATE_BIND:-127.0.0.1}:${ITS_HOSTED_PRIVATE_PORTS:-20000-20099}:${ITS_HOSTED_PRIVATE_PORTS:-20000-20099}
     volumes:
       - gateway-admin:/run/its-hosted-gateway
@@ -83,7 +88,7 @@ networks:
     ipam:
       config:
         - subnet: ${ITS_HOSTED_EDGE_SUBNET:-10.237.10.0/24}
-  # The server and the gateway's probe listener. No outside access.
+  # The server, with the panel, and the gateway's probe listener. No outside access.
   control:
     internal: true
     ipam:

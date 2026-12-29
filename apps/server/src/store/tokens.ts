@@ -71,6 +71,14 @@ export class TokenRepository {
     return row === undefined ? undefined : { ...toRecord(row), hash: row.hash };
   }
 
+  /** Any token, revoked ones too. */
+  get(id: number): TokenRecord | undefined {
+    const row = this.#db
+      .prepare(`SELECT ${PUBLIC_COLUMNS} FROM tokens WHERE id = ?`)
+      .get(id) as unknown as Omit<TokenRow, 'hash'> | undefined;
+    return row === undefined ? undefined : toRecord(row);
+  }
+
   touch(id: number, time: string): void {
     this.#db.prepare('UPDATE tokens SET last_used_at = ? WHERE id = ?').run(time, id);
   }
@@ -87,6 +95,13 @@ export class TokenRepository {
     const result = this.#db
       .prepare('UPDATE tokens SET revoked_at = ? WHERE name = ? AND revoked_at IS NULL')
       .run(time, name);
+    return Number(result.changes) > 0;
+  }
+
+  revokeById(id: number, time: string): boolean {
+    const result = this.#db
+      .prepare('UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(time, id);
     return Number(result.changes) > 0;
   }
 }

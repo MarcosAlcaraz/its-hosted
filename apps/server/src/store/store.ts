@@ -5,6 +5,7 @@ import { BuildRepository } from './builds.js';
 import { InstallationRepository } from './installation.js';
 import { MIGRATIONS, type Migration } from './migrations.js';
 import { OperationRepository } from './operations.js';
+import { OwnerRepository } from './owner.js';
 import { RoutingRepository } from './routing.js';
 import { SourceRepository } from './sources.js';
 import { TokenRepository } from './tokens.js';
@@ -37,6 +38,7 @@ export class Store {
   readonly sources: SourceRepository;
   readonly builds: BuildRepository;
   readonly apps: AppRepository;
+  readonly owner: OwnerRepository;
   readonly #db: DatabaseSync;
 
   private constructor(db: DatabaseSync) {
@@ -49,6 +51,7 @@ export class Store {
     this.sources = new SourceRepository(db);
     this.builds = new BuildRepository(db);
     this.apps = new AppRepository(db);
+    this.owner = new OwnerRepository(db);
   }
 
   /** Opens or creates the database at `path` (or `:memory:`) and applies pending migrations. */

@@ -33,6 +33,10 @@ describe('Store', () => {
       'gateway_routes',
       'installation',
       'operations',
+      'owner',
+      'owner_attempts',
+      'owner_sessions',
+      'owner_setup_code',
       'releases',
       'sources',
       'sqlite_sequence',
@@ -60,6 +64,29 @@ describe('Store', () => {
     expect(reopened.tokens.list().map((t) => t.name)).toEqual(['laptop']);
     reopened.close();
     expect(tables(path)).toContain('notes');
+  });
+
+  it('keeps the audit log, still append-only, when it adds the panel as a source', () => {
+    const path = join(tempDir(), 'version-7.db');
+    const before = Store.open(path, { migrations: MIGRATIONS.slice(0, 7) });
+    const entry = {
+      ...{ time: TIME, tokenName: 'laptop', action: 'app.deploy', target: 'shop' },
+      ...{ outcome: 'accepted' as const, status: 202, input: { a: 1 } },
+    };
+    before.audit.append({ ...entry, source: 'api' });
+    before.audit.append({ ...entry, source: 'cli' });
+    const records = before.audit.list();
+    before.close();
+
+    const store = Store.open(path);
+    expect(store.audit.list()).toEqual(records);
+    store.audit.append({ ...entry, source: 'panel' });
+    expect(store.audit.list(1)).toEqual([{ ...entry, source: 'panel', id: 3 }]);
+    store.close();
+    const db = new DatabaseSync(path);
+    expect(() => db.exec("UPDATE audit_log SET outcome = 'failed'")).toThrow(/append-only/);
+    expect(() => db.exec('DELETE FROM audit_log')).toThrow(/append-only/);
+    db.close();
   });
 
   it('rolls back a failing migration', () => {

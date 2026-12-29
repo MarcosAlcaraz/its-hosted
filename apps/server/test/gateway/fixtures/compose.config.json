@@ -1,5 +1,5 @@
 {
-  "source": "74f09c3890e8f6983d6c3f0d0842358d16935680b41eb0b602966e8e43eca4ad",
+  "source": "bf6f3cf88b8bcf5786082ae12f28959a378ef86a1f71e9998f1325b50d3f0eda",
   "config": {
     "name": "its-hosted",
     "networks": {
@@ -73,6 +73,13 @@
           }
         ],
         "ports": [
+          {
+            "mode": "ingress",
+            "host_ip": "127.0.0.1",
+            "target": 8471,
+            "published": "8471",
+            "protocol": "tcp"
+          },
           {
             "mode": "ingress",
             "host_ip": "127.0.0.1",
@@ -790,14 +797,18 @@
           "ITS_HOSTED_GATEWAY_EDGE_ADDRESS": "10.237.10.2",
           "ITS_HOSTED_GATEWAY_PROBE_PORT": "8480",
           "ITS_HOSTED_GATEWAY_SOCKET": "/run/its-hosted-gateway/admin.sock",
+          "ITS_HOSTED_PANEL_PORT": "8471",
           "ITS_HOSTED_PRIVATE_BIND": "127.0.0.1",
-          "ITS_HOSTED_PRIVATE_PORTS": "20000-20099"
+          "ITS_HOSTED_PRIVATE_PORTS": "20000-20099",
+          "ITS_HOSTED_SERVER_CONTROL_ADDRESS": "10.237.11.3"
         },
         "image": "its-hosted/server:dev",
         "init": true,
         "networks": {
           "api": {},
-          "control": {}
+          "control": {
+            "ipv4_address": "10.237.11.3"
+          }
         },
         "stop_grace_period": "2m0s",
         "volumes": [
