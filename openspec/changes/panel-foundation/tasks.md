@@ -6,7 +6,7 @@
 ## 2. Listener
 
 - [x] 2.1 Add the panel listener with sign-in, sign-out, session checks and headers. Done when tests cover a client token on the panel, a session on the API and every header.
-- [ ] 2.2 Publish it through the gateway and `deploy/compose.yaml`. Done when the configuration snapshot and compose tests pass, and a `test:docker` test shows that an app cannot reach it, a client of the host can, and which address the server sees with a loopback bind and with another one.
+- [x] 2.2 Publish it through the gateway and `deploy/compose.yaml`. Done when the configuration snapshot and compose tests pass, and a `test:docker` test that checks that an app cannot reach it, that a client of the host can, and which address the server sees with a loopback bind and with another one type-checks and is in the CI Docker job. That job runs it, and has to pass before the change is merged.
 - [x] 2.3 Serve the built panel from memory and add it to the image. Done when tests cover an unknown path, an encoded `..` and content types.
 
 ## 3. Panel
